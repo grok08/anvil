@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+out/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local databases & caches
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.cache/
+
+# Eval run outputs
+evals/runs/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
