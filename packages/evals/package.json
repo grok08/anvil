@@ -1,0 +1,23 @@
+{
+  "name": "@anvil/evals",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "anvil-eval": "./src/cli.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "eval": "bun run src/cli.ts"
+  },
+  "dependencies": {
+    "@anvil/models": "workspace:*",
+    "@anvil/protocol": "workspace:*",
+    "ai": "^7.0.184",
+    "zod": "^4.6.7"
+  }
+}

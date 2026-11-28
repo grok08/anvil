@@ -1,0 +1,21 @@
+{
+  "name": "@anvil/models",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./providers/opencode-go": "./src/providers/opencode-go.ts",
+    "./providers/openai-compatible": "./src/providers/openai-compatible.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "^3.0.96",
+    "@anvil/protocol": "workspace:*",
+    "ai": "^7.0.184",
+    "zod": "^4.6.7"
+  }
+}
