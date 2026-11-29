@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createMemoryCurator, InMemoryStore } from "@anvil/memory";
 import { createModelGateway } from "@anvil/models";
 import {
   DEFAULT_EXPERIMENT_FLAGS,
@@ -458,5 +459,102 @@ describe("@anvil/engine", () => {
     }
     await instant.done;
     expect(researchCalls).toBe(callsBefore);
+  });
+
+  test("curates memory, emits memory/applied, honors incognito, and extracts mid-thread supersession", async () => {
+    const skills = await createBuiltinSkillRegistry();
+    const store = new InMemoryStore();
+    store.insertFact({
+      id: "fact_chicago",
+      userId: "u_mem",
+      bucket: "SAVED_MEMORY",
+      entity: "home_city",
+      statement: "Lives in Chicago, Illinois.",
+      confidence: 0.95,
+      validFrom: "2025-04-01T00:00:00.000Z",
+      validTo: null,
+      supersededById: null,
+      sourceTurnId: null,
+      pinned: false,
+    });
+    const memory = createMemoryCurator({ store });
+
+    const seenSystems: string[] = [];
+    const streamExecutor: ModelStreamExecutor = (req) => {
+      seenSystems.push(req.system);
+      async function* chunks(): AsyncIterable<ModelStreamChunk> {
+        yield { type: "text-delta", text: "Acknowledged." };
+      }
+      return {
+        chunks: chunks(),
+        async getUsage() {
+          return {
+            inputTokens: 50,
+            outputTokens: 10,
+            reasoningTokens: 0,
+            cachedInputTokens: 0,
+            totalTokens: 60,
+          };
+        },
+      };
+    };
+
+    const engine = new TurnEngine({
+      gateway: createFakeGateway(),
+      skills,
+      memory,
+      streamExecutor,
+    });
+
+    // Turn 1: user relocates from Chicago to Denver (triggers extraction + supersession)
+    const turn1 = engine.runTurn({
+      threadId: "thr_mem",
+      userId: "u_mem",
+      memoryMode: "full",
+      awaitMemoryExtraction: true,
+      input: "Quick update: I relocated from Chicago to Denver last week.",
+      flags: DEFAULT_EXPERIMENT_FLAGS,
+    });
+    for await (const _ of turn1.events) {
+      // drain
+    }
+    await turn1.done;
+
+    // Turn 2: asks about elevation where they live -> must emit memory/applied with Denver only
+    const turn2 = engine.runTurn({
+      threadId: "thr_mem",
+      userId: "u_mem",
+      memoryMode: "full",
+      input: "What is the approximate elevation where I live now?",
+      flags: DEFAULT_EXPERIMENT_FLAGS,
+    });
+    const turn2Events: TurnEvent[] = [];
+    for await (const ev of turn2.events) {
+      turn2Events.push(parseTurnEvent(ev));
+    }
+    const turn2Result = await turn2.done;
+
+    expect(turn2Events.some((e) => e.type === "turn/stage" && e.stage === "curating_memory")).toBe(true);
+    expect(turn2Events.some((e) => e.type === "memory/applied")).toBe(true);
+    expect(turn2Result.memoryCitations.some((c) => c.summary.includes("Denver"))).toBe(true);
+    expect(seenSystems.at(-1)).toContain("Denver");
+    expect(seenSystems.at(-1)).not.toContain("Chicago");
+
+    // Incognito turn: emits no memory/applied and injects no memory block
+    const incognito = engine.runTurn({
+      threadId: "thr_incog",
+      userId: "u_mem",
+      memoryMode: "incognito",
+      input: "What is the approximate elevation where I live now?",
+      flags: DEFAULT_EXPERIMENT_FLAGS,
+    });
+    const incogEvents: TurnEvent[] = [];
+    for await (const ev of incognito.events) {
+      incogEvents.push(parseTurnEvent(ev));
+    }
+    const incogResult = await incognito.done;
+    expect(incogEvents.some((e) => e.type === "memory/applied")).toBe(false);
+    expect(incogResult.memoryCitations).toHaveLength(0);
+    expect(seenSystems.at(-1)).not.toContain("Denver");
   });
 });

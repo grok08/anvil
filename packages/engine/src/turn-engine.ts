@@ -1,3 +1,4 @@
+import type { MemoryCurator } from "@anvil/memory";
 import {
   DEFAULT_CHAT_MODEL,
   createModelGateway,
@@ -9,9 +10,12 @@ import {
   type AttemptRecord,
   type EffortTier,
   type ExperimentFlags,
+  type MemoryCitation,
+  type MemoryProposal,
   type ModelProfile,
   type RouteDecision,
   type SourceRecord,
+  type ThreadMemoryMode,
   type TokenUsage,
   type TurnCompletionStatus,
   type TurnError,
@@ -47,6 +51,7 @@ export interface TurnEngineOptions {
   skills?: SkillRegistry;
   router?: TurnRouter;
   researcher?: TurnResearcher;
+  memory?: MemoryCurator;
   defaultModelId?: string;
   defaultFlags?: ExperimentFlags;
   streamExecutor?: ModelStreamExecutor;
@@ -55,6 +60,8 @@ export interface TurnEngineOptions {
 
 interface ActiveTurnRecord {
   threadId: string;
+  userId: string;
+  memoryMode: ThreadMemoryMode;
   turnId: string;
   userInput: string;
   history: readonly ConversationMessage[];
@@ -181,6 +188,7 @@ export class TurnEngine {
   private readonly skills: SkillRegistry;
   private readonly router: TurnRouter;
   private readonly researcher?: TurnResearcher;
+  private readonly memory?: MemoryCurator;
   private readonly defaultModelId: string;
   private readonly defaultFlags: ExperimentFlags;
   private readonly streamExecutor: ModelStreamExecutor;
@@ -192,6 +200,7 @@ export class TurnEngine {
     this.skills = options.skills ?? new SkillRegistry();
     this.router = options.router ?? createHeuristicRouter();
     this.researcher = options.researcher;
+    this.memory = options.memory;
     this.defaultModelId = options.defaultModelId ?? DEFAULT_CHAT_MODEL;
     this.defaultFlags = options.defaultFlags ?? { ...DEFAULT_EXPERIMENT_FLAGS };
     this.streamExecutor =
@@ -270,6 +279,11 @@ export class TurnEngine {
 
     return this.runTurn({
       threadId: input.threadId,
+      userId: input.userId ?? active.userId,
+      memoryMode: input.memoryMode ?? active.memoryMode,
+      lastPassiveContextHash: input.lastPassiveContextHash,
+      memoryTokenBudget: input.memoryTokenBudget,
+      awaitMemoryExtraction: input.awaitMemoryExtraction,
       turnId: input.turnId,
       clientMessageId: input.clientMessageId,
       input: input.input,
@@ -290,6 +304,8 @@ export class TurnEngine {
     }
 
     const threadId = input.threadId;
+    const userId = input.userId ?? "local";
+    const memoryMode: ThreadMemoryMode = input.memoryMode ?? "full";
     const turnId = input.turnId ?? this.nextId("trn");
     const clientMessageId = input.clientMessageId ?? this.nextId("msg");
     const modelId = input.modelId ?? this.defaultModelId;
@@ -324,6 +340,8 @@ export class TurnEngine {
 
     const activeRecord: ActiveTurnRecord = {
       threadId,
+      userId,
+      memoryMode,
       turnId,
       userInput: input.input,
       history,
@@ -379,6 +397,10 @@ export class TurnEngine {
     let reasoningText = "";
     let assistantText = "";
     const registeredSources: SourceRecord[] = [];
+    const appliedMemoryCitations: MemoryCitation[] = [];
+    let passiveContextHash: string | undefined;
+    let passiveContextUnchanged = false;
+    let memoryExtractionPromise: Promise<MemoryProposal[]> | undefined;
     const recordedAttempts: AttemptRecord[] = [];
     let ttftMs: number | null = null;
     let status: TurnCompletionStatus = "completed";
@@ -608,6 +630,67 @@ export class TurnEngine {
         }
       }
 
+      let combinedMemoryBlock = input.memoryPromptBlock?.trim() ?? "";
+
+      if (
+        flags.memoryCuration &&
+        this.memory &&
+        active.memoryMode !== "incognito"
+      ) {
+        const memStart = performance.now();
+        const skipFactGating =
+          isFastPathRoute(route) && route.memoryDepth === "none";
+        if (!skipFactGating) {
+          queue.push({
+            type: "turn/stage",
+            threadId,
+            turnId,
+            stage: "curating_memory",
+          });
+        }
+
+        try {
+          const curated = await this.memory.curate({
+            userId: active.userId,
+            threadId,
+            query: input.input,
+            mode: active.memoryMode,
+            depth: route.memoryDepth,
+            skipFactGating,
+            tokenBudget: input.memoryTokenBudget,
+            lastPassiveContextHash: input.lastPassiveContextHash,
+            abortSignal: abortController.signal,
+          });
+          passiveContextHash = curated.passiveContextHash;
+          passiveContextUnchanged = curated.passiveContextUnchanged;
+          if (curated.promptBlock.trim().length > 0) {
+            combinedMemoryBlock = combinedMemoryBlock
+              ? `${curated.promptBlock.trim()}\n\n${combinedMemoryBlock}`
+              : curated.promptBlock.trim();
+          }
+          if (curated.citations.length > 0) {
+            appliedMemoryCitations.push(...curated.citations);
+            queue.push({
+              type: "memory/applied",
+              threadId,
+              turnId,
+              citations: curated.citations,
+            });
+          }
+        } catch (memErr) {
+          if (abortController.signal.aborted || isAbortError(memErr)) {
+            throw memErr;
+          }
+          recordAttempt({
+            subsystem: "memory",
+            target: "memory_curator",
+            outcome: "failed",
+            reason: memErr instanceof Error ? memErr.message : String(memErr),
+            durationMs: Math.round((performance.now() - memStart) * 100) / 100,
+          });
+        }
+      }
+
       if (abortController.signal.aborted) {
         status = "interrupted";
         return;
@@ -622,7 +705,7 @@ export class TurnEngine {
         profile: resolved.profile,
         flags,
         skill: matchedSkill,
-        memoryPromptBlock: input.memoryPromptBlock,
+        memoryPromptBlock: combinedMemoryBlock || undefined,
         evidencePromptBlock: combinedEvidenceBlock || undefined,
       });
 
@@ -749,6 +832,27 @@ export class TurnEngine {
       });
       queue.close();
 
+      if (
+        status === "completed" &&
+        flags.memoryCuration &&
+        this.memory &&
+        active.memoryMode === "full"
+      ) {
+        memoryExtractionPromise = this.memory
+          .extractFromTurn({
+            userId: active.userId,
+            threadId,
+            turnId,
+            userText: input.input,
+            assistantText,
+            memoryMode: active.memoryMode,
+          })
+          .catch(() => []);
+        if (input.awaitMemoryExtraction) {
+          await memoryExtractionPromise;
+        }
+      }
+
       resolveDone({
         threadId,
         turnId,
@@ -760,6 +864,10 @@ export class TurnEngine {
         reasoningText,
         assistantText,
         sources: registeredSources,
+        memoryCitations: appliedMemoryCitations,
+        passiveContextHash,
+        passiveContextUnchanged,
+        memoryExtractionPromise,
         attempts: recordedAttempts,
         usage,
         error,

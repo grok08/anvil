@@ -310,6 +310,30 @@ function neutralDefaultRoute(
   });
 }
 
+function inferHeuristicMemoryDepth(
+  query: string,
+  taskType: TaskType,
+): MemoryDepth {
+  const lower = query.toLowerCase();
+  if (
+    /\b(my\b|from\s+home\b|where\s+i\s+live\b|i\s+(?:relocated|moved|live|switched|prefer|use)\b|we\s+discussed|last\s+time|previous\s+(?:chat|conversation|thread))\b/i.test(
+      lower,
+    )
+  ) {
+    return "full_curated";
+  }
+  if (
+    taskType === "coding" ||
+    taskType === "debugging" ||
+    taskType === "comparison" ||
+    taskType === "writing" ||
+    taskType === "deep_research"
+  ) {
+    return "profile_only";
+  }
+  return "none";
+}
+
 export function classifyHeuristicRoute(input: {
   query: string;
   history: readonly ConversationMessage[];
@@ -334,7 +358,7 @@ export function classifyHeuristicRoute(input: {
             ? decomposeSearchQueriesHeuristic(query)
             : [],
           needsCodeSandbox: rule.needsCodeSandbox,
-          memoryDepth: "none",
+          memoryDepth: inferHeuristicMemoryDepth(query, rule.taskType),
           candidateSkillNames: selectAvailableSkill(
             rule.skillName,
             input.availableSkills,
@@ -350,15 +374,16 @@ export function classifyHeuristicRoute(input: {
   }
 
   const isShortPrompt = query.length < 140 && input.history.length <= 2;
+  const fallbackTaskType: TaskType = isShortPrompt ? "quick_fact" : "general";
   return enforceRouteInvariants(
     {
-      taskType: isShortPrompt ? "quick_fact" : "general",
+      taskType: fallbackTaskType,
       effort: isShortPrompt ? "instant" : "grounded",
       answerShape: isShortPrompt ? "concise_direct" : "structured_guide",
       needsWebSearch: false,
       searchQueries: [],
       needsCodeSandbox: false,
-      memoryDepth: "none",
+      memoryDepth: inferHeuristicMemoryDepth(query, fallbackTaskType),
       candidateSkillNames: selectAvailableSkill(
         "structured-explainer",
         input.availableSkills,
@@ -482,11 +507,11 @@ function buildDecisionQuestions(
     memory_depth: {
       type: "choice",
       instructions:
-        "How much personal user memory should be consulted? Use 'none' for pure factual/technical lookups unrelated to personal setup.",
+        "How much personal user memory should be consulted? Use 'none' for pure generic factual, math, or protocol queries unrelated to the user. Use 'profile_only' when general coding, writing, or style preferences may help without pulling personal trivia. Use 'full_curated' when the user references themselves ('my ...', personal location/environment/preferences, recent updates) or past conversations.",
       criteria: {
-        none: "Generic technical, factual, or self-contained query needing no personal memory",
-        profile_only: "Benefits from basic style, OS, or tooling preferences",
-        full_curated: "Explicitly references user history, personal life, home city, or past conversations",
+        none: "Generic factual, math, protocol, or self-contained query needing no personal memory",
+        profile_only: "General coding, writing, or technical query benefiting from saved style or tooling preferences",
+        full_curated: "Personal request referencing the user's own setup, location, constraints, life, or past conversations",
       },
     },
   };

@@ -1,10 +1,13 @@
 import type {
   AttemptRecord,
   ExperimentFlags,
+  MemoryCitation,
+  MemoryProposal,
   ModelProfile,
   RouteDecision,
   SkillSummary,
   SourceRecord,
+  ThreadMemoryMode,
   TokenUsage,
   TurnCompletionStatus,
   TurnError,
@@ -94,6 +97,11 @@ export type ModelStreamExecutor = (
 
 export interface RunTurnInput {
   threadId: string;
+  userId?: string;
+  memoryMode?: ThreadMemoryMode;
+  lastPassiveContextHash?: string;
+  memoryTokenBudget?: number;
+  awaitMemoryExtraction?: boolean;
   turnId?: string;
   clientMessageId?: string;
   input: string;
@@ -108,6 +116,11 @@ export interface RunTurnInput {
 
 export interface SteerTurnInput {
   threadId: string;
+  userId?: string;
+  memoryMode?: ThreadMemoryMode;
+  lastPassiveContextHash?: string;
+  memoryTokenBudget?: number;
+  awaitMemoryExtraction?: boolean;
   expectedTurnId: string;
   turnId?: string;
   clientMessageId?: string;
@@ -132,6 +145,10 @@ export interface TurnExecutionResult {
   reasoningText: string;
   assistantText: string;
   sources: readonly SourceRecord[];
+  memoryCitations: readonly MemoryCitation[];
+  passiveContextHash?: string;
+  passiveContextUnchanged?: boolean;
+  memoryExtractionPromise?: Promise<MemoryProposal[]>;
   attempts: readonly AttemptRecord[];
   usage?: TokenUsage;
   error?: TurnError;
