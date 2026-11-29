@@ -12,6 +12,7 @@ out/
 !.env.example
 
 # Local databases & caches
+.anvil/
 *.db
 *.db-wal
 *.db-shm

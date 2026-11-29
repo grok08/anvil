@@ -4,12 +4,16 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "apps/*"
   ],
   "scripts": {
     "test": "bun test",
     "typecheck": "bun run --filter '*' typecheck",
-    "eval": "bun run packages/evals/src/cli.ts"
+    "eval": "bun run packages/evals/src/cli.ts",
+    "dev:server": "bun run --filter @anvil/server dev",
+    "dev:web": "bun run --filter @anvil/web dev",
+    "build:web": "bun run --filter @anvil/web build"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",

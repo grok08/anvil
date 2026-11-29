@@ -11,7 +11,10 @@ import {
   RAW_BASELINE_FLAGS,
   RouteDecisionSchema,
   serializeTurnEvent,
+  SkillSummarySchema,
   SourceRecordSchema,
+  StartTurnRequestSchema,
+  SteerTurnRequestSchema,
   type RouteDecision,
   type TurnEvent,
 } from "../src/index.ts";
@@ -252,5 +255,36 @@ describe("@anvil/protocol", () => {
     expect(Object.values(RAW_BASELINE_FLAGS).every((v) => v === false)).toBe(
       true,
     );
+  });
+
+  test("validates M1 API and skill boundary schemas", () => {
+    expect(
+      SkillSummarySchema.parse({
+        name: "code-debug",
+        description: "Fix code bugs. Do not use for prose.",
+      }),
+    ).toEqual({
+      name: "code-debug",
+      description: "Fix code bugs. Do not use for prose.",
+    });
+
+    expect(
+      StartTurnRequestSchema.parse({
+        input: "  Explain WAL mode  ",
+      }).input,
+    ).toBe("Explain WAL mode");
+
+    expect(() =>
+      StartTurnRequestSchema.parse({
+        input: "   ",
+      }),
+    ).toThrow();
+
+    expect(
+      SteerTurnRequestSchema.parse({
+        expectedTurnId: "trn_1",
+        input: "Use bun:sqlite instead",
+      }).expectedTurnId,
+    ).toBe("trn_1");
   });
 });
