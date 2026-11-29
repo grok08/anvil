@@ -1,6 +1,6 @@
-# Anvil engineering lessons from Milestone 0
+# Anvil engineering lessons
 
-This document records technical pitfalls, wire-protocol facts, and benchmark lessons verified during Milestone 0. Read it before building Milestone 1 through Milestone 4 so you do not repeat the same mistakes.
+This document records technical pitfalls, wire-protocol facts, and benchmark lessons verified across Milestones 0 and 1. Read it before building Milestone 2 through Milestone 4 so you do not repeat the same mistakes.
 
 ## Model gateway and OpenCode Go wire facts
 
@@ -21,6 +21,20 @@ Live calls against OpenCode Go proved that `jev-1.14` with `{ model, state, ques
 Live responses for `noul` questions return a continuous probability in `{ type: "noul", noul: 0.78 }`, not a boolean `value` field. `packages/models/src/providers/opencode-go.ts` normalizes `noul >= 0.5` to `value: boolean` while keeping the raw probability in `score` and `confidence`.
 
 Always omit `x-opencode-session` on decision, embedding, and `/v1/usage` calls. Always require a non-empty `sessionId` on chat calls.
+
+### Use AI SDK v7 top-level `reasoning` and `.text` stream deltas
+
+In `ai@^7.0.184`, `streamText(...).fullStream` emits `{ type: "reasoning-delta", text }` and `{ type: "text-delta", text }` (the field is `text`, not `delta`). Passing top-level `reasoning` (`"low"`, `"medium"`, `"provider-default"`) maps through `@ai-sdk/openai-compatible` to `reasoning_effort`. Mapping `RouteDecision.effort` to `reasoning` in `packages/engine/src/turn-engine.ts` cut `deepseek-v4.1-flash` reasoning tokens by 56.0% (61,287 to 26,970) across the 15 M1 eval cases.
+
+## Frontend streaming and UI rules
+
+### Declare Tailwind v4 `@source` and shadcn design tokens for Streamdown v2
+
+Tailwind v4 skips `node_modules` by default. Without explicit `@source "../../node_modules/streamdown/dist/*.js"` (and matching `@source` lines for `@streamdown/code` and `@streamdown/math`) plus `@theme inline` shadcn CSS variables (`--background`, `--card`, `--muted`, `--border`, etc.) in `apps/web/src/styles/index.css`, Streamdown renders unstyled (our built CSS was 20.00 kB without them vs. 76.05 kB with them). Keep `animated={false}` on `<Streamdown />` so `apps/web/src/stream/scheduler.ts` remains the single pacing queue.
+
+### Do not abort the active SSE `fetch` before posting `/steer`
+
+In `apps/server/src/app.ts`, `stream.onAbort` interrupts the active turn on client disconnect. If `apps/web` aborts the active SSE request before calling `POST /api/threads/:id/steer`, the server can clear the active turn before `/steer` checks `expectedTurnId`, returning HTTP 409 `SteerConflictError`. Post `/steer` directly, let `TurnEngine.steerTurn` abort the prior turn cleanly on the server, and discard late events from superseded streams using a monotonic sequence counter. Render a dedicated steer form while streaming because `@assistant-ui/react`'s `ComposerPrimitive.Send` locks when `isRunning` is true.
 
 ## Bun workspaces, TypeScript 7, and Zod v4 rules
 
@@ -68,9 +82,10 @@ Running `reference-frontier` (`opencode-go/qwen4-max`) across 33 cases cost $0.4
 
 ## Empirical findings that shape Milestone 1 through Milestone 4
 
-The Milestone 0 baseline (`2026-11-28_18-05-41-735_baseline-raw.json` vs. `2026-11-28_18-11-06-958_reference-frontier.json`) surfaced four concrete design constraints:
+The Milestone 0 baseline (`2026-11-28_18-05-41-735_baseline-raw.json` vs. `2026-11-28_18-11-06-958_reference-frontier.json`) and Milestone 1 verification (`2026-11-29_08-14-35-329_anvil-flash.json` + `2026-11-29_08-17-21-328_pairwise.json`) established five concrete constraints:
 
-1. **Hidden reasoning latency is the main UX bottleneck on `deepseek-v4.1-flash`.** Across 33 cases, `deepseek-v4.1-flash` generated 120,880 reasoning tokens and 18,308 visible text tokens (86.8% hidden reasoning). Median time to first text token was 8.7 seconds and p95 was 136.4 seconds. Milestone 1 must stream reasoning chunks immediately into `item/reasoningSummary/delta` and lower reasoning effort on `instant` turns.
-2. **Cost advantage validates the Anvil thesis.** Raw `deepseek-v4.1-flash` cost $0.00247 per turn compared to $0.01314 per turn for `qwen4-max` (5.3 times cheaper) and won 19 of 33 blind pairwise matchups when `qwen4-max` was overly verbose (33,840 visible text tokens vs. 18,308).
-3. **Largest accuracy gaps sit in grounding, personalization, and strict coding constraints.** Raw `deepseek-v4.1-flash` scored 0% on `current_events`, 0% on `deep_research`, 0% on `personalization_recall`, 33.3% on `memory_contradiction`, and 33.3% on `coding_debug`.
-4. **Live tests beat mocked HTTP tests.** Testing against real `Bun.serve` endpoints and live OpenCode Go routes caught two real bugs (`User-Agent` overwrite and `/systemone/v1/systemone` wire shape) before any downstream milestone depended on `@anvil/models`.
+1. **Hidden reasoning latency is controllable via effort routing and live streaming.** In M0, `deepseek-v4.1-flash` burned 86.8% of its output tokens in hidden reasoning (120,880 reasoning vs. 18,308 visible text across 33 cases). In M1, streaming `reasoning-delta` immediately into `item/reasoningSummary/delta` and lowering `reasoning` on `instant`/`grounded` turns cut reasoning tokens by 56.0% (61,287 to 26,970), median TTFT by 36.3% (8,546 ms to 5,445 ms), and total cost by 48.5% ($0.04143 to $0.02134) across the 15 M1 cases.
+2. **M1 lifted `deepseek-v4.1-flash` past `qwen4-max` on non-web/non-memory categories.** Across the 15 M1-targeted cases (`quick_fact`, `coding_debug`, `comparison_decision`, `writing_polish`, `ambiguous`) graded by `opencode-go/gpt-6-luna`, `anvil-flash` reached 15/15 (100.0% case pass, 100.0% rubric pass, 0.0% forbidden violations) vs. 10/15 (66.7%) raw and 12/15 (80.0%) for `qwen4-max`, winning 13W / 2L / 0T (86.7%) in blind A/B pairwise judging at 9.8x lower cost ($0.02134 vs. $0.20828).
+3. **Remaining accuracy gaps sit in grounding and personalization (M2 and M3).** Raw `deepseek-v4.1-flash` scored 0% on `current_events`, 0% on `deep_research`, 0% on `personalization_recall`, and 33.3% on `memory_contradiction`.
+4. **Heuristic router rules break easily on overlapping prose keywords.** Broad substrings (`rewrite this`, `write a `, `abort`) in `packages/engine/src/router.ts` misrouted all three `writing_polish` cases into `code-debug` until fixed and locked with regression tests in `packages/engine/test/engine.test.ts`. Milestone 2's `jev-1.14` classifier should replace brittle regexes while keeping regression tests on overlapping prompts.
+5. **Live tests beat mocked HTTP tests.** Testing against real `Bun.serve` endpoints and live OpenCode Go routes caught real bugs (`User-Agent` overwrite, `/systemone/v1/systemone` wire shape, and `apps/server/src/index.ts` working-directory resolution) before downstream milestones depended on them.
