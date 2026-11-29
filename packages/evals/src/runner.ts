@@ -1,6 +1,9 @@
 import {
+  createAdaptiveRouter,
   TurnEngine,
   type ConversationMessage,
+  type TurnResearcher,
+  type TurnRouter,
 } from "@anvil/engine";
 import {
   DEFAULT_CHAT_MODEL,
@@ -11,11 +14,13 @@ import {
   DEFAULT_EXPERIMENT_FLAGS,
   RAW_BASELINE_FLAGS,
   type ExperimentFlags,
+  type SourceRecord,
 } from "@anvil/protocol";
 import {
   createBuiltinSkillRegistry,
   type SkillRegistry,
 } from "@anvil/skills";
+import { createResearchPipelineFromEnv } from "@anvil/tools";
 import { streamText, type LanguageModel, type ModelMessage } from "ai";
 import { analyzeCitations, computeCaseCitationAccuracy } from "./citations.ts";
 import { createHeuristicJudge, createModelJudge, type EvalJudge } from "./judge.ts";
@@ -159,10 +164,20 @@ export function createRawModelExecutor(
 export function createAnvilEngineExecutor(options: {
   gateway: ModelGateway;
   skills: SkillRegistry;
+  router?: TurnRouter;
+  researcher?: TurnResearcher;
 }): ArmExecutor {
+  const router =
+    options.router ?? createAdaptiveRouter({ gateway: options.gateway });
+  const researcher =
+    options.researcher !== undefined
+      ? options.researcher
+      : createResearchPipelineFromEnv();
   const engine = new TurnEngine({
     gateway: options.gateway,
     skills: options.skills,
+    router,
+    researcher,
   });
 
   return async ({ evalCase, modelId, flags, sessionId }) => {
@@ -178,10 +193,10 @@ export function createAnvilEngineExecutor(options: {
         flags,
       });
 
-      let sourceCount = 0;
+      const registeredSources: SourceRecord[] = [];
       for await (const event of handle.events) {
         if (event.type === "source/registered") {
-          sourceCount += 1;
+          registeredSources.push(event.source);
         }
       }
 
@@ -216,7 +231,11 @@ export function createAnvilEngineExecutor(options: {
         reasoningTokens,
         textTokens,
         costUsd,
-        citationStats: analyzeCitations(result.assistantText, sourceCount),
+        citationStats: analyzeCitations(
+          result.assistantText,
+          registeredSources.length,
+        ),
+        sources: registeredSources.length > 0 ? registeredSources : undefined,
       });
     }
 

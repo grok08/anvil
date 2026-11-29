@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type {
   RouteDecision,
+  SourceRecord,
   TokenUsage,
   TurnError,
   TurnStage,
@@ -16,8 +17,10 @@ import {
   GitBranch,
   Split,
 } from "lucide-react";
-import { Streamdown } from "streamdown";
+import { Streamdown, type Components } from "streamdown";
 import type { BranchInfo } from "../state/dag.ts";
+import { linkifyValidCitations, parseCitationTitle } from "./citations.ts";
+import { SourcesDrawer } from "./SourcesDrawer.tsx";
 import { WorkTimeline } from "./WorkTimeline.tsx";
 
 const STREAMDOWN_PLUGINS = { code, math };
@@ -27,6 +30,7 @@ export interface AssistantAnswerProps {
   text: string;
   reasoningText: string;
   toolOutputText?: string;
+  sources?: readonly SourceRecord[];
   stage?: TurnStage | null;
   route?: RouteDecision | null;
   status: TurnStatus;
@@ -44,6 +48,7 @@ export function AssistantAnswer({
   text,
   reasoningText,
   toolOutputText,
+  sources = [],
   stage,
   route,
   status,
@@ -56,6 +61,58 @@ export function AssistantAnswer({
   onForkThread,
 }: AssistantAnswerProps) {
   const [copied, setCopied] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [highlightedSourceId, setHighlightedSourceId] = useState<number | null>(
+    null,
+  );
+
+  const sourceById = useMemo(
+    () => new Map(sources.map((src) => [src.id, src])),
+    [sources],
+  );
+
+  const renderedMarkdown = useMemo(
+    () => linkifyValidCitations(text, sources),
+    [text, sources],
+  );
+
+  const streamdownComponents = useMemo<Components>(
+    () => ({
+      a: ({ href, title, children, ...rest }) => {
+        const citeId = parseCitationTitle(title);
+        if (citeId !== null) {
+          const src = sourceById.get(citeId);
+          return (
+            <a
+              href={src?.url ?? href}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={src ? `[${src.id}] ${src.title} (${src.domain})` : `[${citeId}]`}
+              onClick={() => {
+                setSourcesOpen(true);
+                setHighlightedSourceId(citeId);
+              }}
+              className="mx-0.5 inline-flex -translate-y-0.5 items-center rounded bg-amber-500/15 px-1 py-0.25 align-baseline font-mono text-[10px] font-semibold leading-none text-amber-500 no-underline transition-colors hover:bg-amber-500/25"
+            >
+              {citeId}
+            </a>
+          );
+        }
+        return (
+          <a
+            href={href}
+            title={title}
+            target="_blank"
+            rel="noopener noreferrer"
+            {...rest}
+          >
+            {children}
+          </a>
+        );
+      },
+    }),
+    [sourceById],
+  );
 
   const handleCopy = async () => {
     try {
@@ -89,10 +146,11 @@ export function AssistantAnswer({
             animated={false}
             parseIncompleteMarkdown={true}
             plugins={STREAMDOWN_PLUGINS}
+            components={streamdownComponents}
             shikiTheme={["github-light", "github-dark"]}
             controls={true}
           >
-            {text}
+            {renderedMarkdown}
           </Streamdown>
         </div>
       ) : isStreaming ? (
@@ -102,6 +160,13 @@ export function AssistantAnswer({
           <span className="inline-block h-1.5 w-1.5 animate-bounce rounded-full bg-muted-foreground/60" />
         </div>
       ) : null}
+
+      <SourcesDrawer
+        sources={sources}
+        open={sourcesOpen}
+        highlightedSourceId={highlightedSourceId}
+        onToggle={() => setSourcesOpen((prev) => !prev)}
+      />
 
       {status === "interrupted" && !isStreaming && (
         <div className="mt-2.5 inline-flex items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-xs text-amber-500">

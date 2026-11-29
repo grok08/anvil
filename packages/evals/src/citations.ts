@@ -1,14 +1,21 @@
 import type { CitationStats } from "./types.ts";
 
-const BRACKET_CITATION_RE = /(?<!\[)\[(\d{1,3})\](?!\()/g;
+const BRACKET_CITATION_RE = /(?<![A-Za-z0-9_$)\[])\[(\d{1,3})\](?!\()/g;
 const URL_RE = /https?:\/\/[^\s)>"'`]+/g;
+
+function stripCodeForCitationScan(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\n]+`/g, " ");
+}
 
 export function analyzeCitations(
   text: string,
   registeredSourceCount: number = 0,
 ): CitationStats {
+  const proseOnly = stripCodeForCitationScan(text);
   const bracketMarkers: number[] = [];
-  for (const match of text.matchAll(BRACKET_CITATION_RE)) {
+  for (const match of proseOnly.matchAll(BRACKET_CITATION_RE)) {
     const id = Number.parseInt(match[1] ?? "", 10);
     if (Number.isInteger(id) && id > 0) {
       bracketMarkers.push(id);

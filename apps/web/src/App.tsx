@@ -4,6 +4,7 @@ import type {
   ProviderQuotaSummary,
   RouteDecision,
   SkillSummary,
+  SourceRecord,
   ThreadSnapshot,
   ThreadSummary,
   TokenUsage,
@@ -57,6 +58,7 @@ interface LiveTurnState {
   reasoningText: string;
   assistantText: string;
   toolOutputText: string;
+  sources: SourceRecord[];
   stage: TurnStage | null;
   route: RouteDecision | null;
   status: TurnStatus;
@@ -70,6 +72,7 @@ interface DisplayTurn {
   reasoningText: string;
   assistantText: string;
   toolOutputText: string;
+  sources: SourceRecord[];
   stage: TurnStage | null;
   route: RouteDecision | null;
   status: TurnStatus;
@@ -313,6 +316,7 @@ export function App() {
         reasoningText: "",
         assistantText: "",
         toolOutputText: "",
+        sources: [],
         stage: "routing",
         route: null,
         status: "running",
@@ -367,6 +371,20 @@ export function App() {
               break;
             case "item/toolOutput/delta":
               scheduler.pushToolOutput(event.itemId, event.delta);
+              break;
+            case "source/registered":
+              setLiveTurn((prev) => {
+                if (!prev) return prev;
+                if (prev.sources.some((s) => s.id === event.source.id)) {
+                  return prev;
+                }
+                return {
+                  ...prev,
+                  sources: [...prev.sources, event.source].sort(
+                    (a, b) => a.id - b.id,
+                  ),
+                };
+              });
               break;
             case "turn/completed":
               scheduler.drainBefore(() => {
@@ -486,9 +504,10 @@ export function App() {
           .map((item) => item.content.text)
           .join(""),
         toolOutputText: turn.items
-          .filter((item) => item.kind === "toolCall")
+          .filter((item) => item.kind === "toolCall" || item.kind === "webSearch")
           .map((item) => item.content.text)
           .join(""),
+        sources: turn.sources,
         stage: null,
         route: turn.route,
         status: turn.status,
@@ -504,6 +523,7 @@ export function App() {
         reasoningText: liveTurn.reasoningText,
         assistantText: liveTurn.assistantText,
         toolOutputText: liveTurn.toolOutputText,
+        sources: liveTurn.sources,
         stage: liveTurn.stage,
         route: liveTurn.route,
         status: liveTurn.status,
@@ -729,6 +749,7 @@ export function App() {
                             text={turn.assistantText}
                             reasoningText={turn.reasoningText}
                             toolOutputText={turn.toolOutputText}
+                            sources={turn.sources}
                             stage={turn.stage}
                             route={turn.route}
                             status={turn.status}

@@ -17,6 +17,7 @@
     "@anvil/models": "workspace:*",
     "@anvil/protocol": "workspace:*",
     "@anvil/skills": "workspace:*",
+    "@anvil/tools": "workspace:*",
     "drizzle-orm": "^0.44.7",
     "hono": "^4.10.6",
     "zod": "^4.6.7"

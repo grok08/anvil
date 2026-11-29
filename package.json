@@ -11,7 +11,8 @@
     "test": "bun test",
     "typecheck": "bun run --filter '*' typecheck",
     "eval": "bun run packages/evals/src/cli.ts",
-    "dev:server": "bun run --filter @anvil/server dev",
+    "dev": "bun run scripts/dev.ts",
+    "dev:server": "bun --watch apps/server/src/index.ts",
     "dev:web": "bun run --filter @anvil/web dev",
     "build:web": "bun run --filter @anvil/web build"
   },

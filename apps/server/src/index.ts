@@ -1,8 +1,9 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { TurnEngine } from "@anvil/engine";
+import { createAdaptiveRouter, TurnEngine } from "@anvil/engine";
 import { createModelGateway, DEFAULT_CHAT_MODEL } from "@anvil/models";
 import { createBuiltinSkillRegistry } from "@anvil/skills";
+import { createResearchPipelineFromEnv } from "@anvil/tools";
 import { createAnvilServerApp } from "./app.ts";
 import { DagRepository } from "./db/repository.ts";
 
@@ -16,10 +17,17 @@ const staticDir =
 
 const gateway = createModelGateway();
 const skills = await createBuiltinSkillRegistry();
+const router = createAdaptiveRouter({
+  gateway,
+  fallbackModelId: defaultModelId,
+});
+const researcher = createResearchPipelineFromEnv();
 const repo = new DagRepository(dbPath);
 const engine = new TurnEngine({
   gateway,
   skills,
+  router,
+  researcher,
   defaultModelId,
 });
 
@@ -39,5 +47,5 @@ const server = Bun.serve({
 });
 
 process.stdout.write(
-  `Anvil server listening on http://${server.hostname}:${server.port} (db: ${dbPath}, model: ${defaultModelId})\n`,
+  `Anvil server listening on http://${server.hostname}:${server.port} (db: ${dbPath}, model: ${defaultModelId}, search: ${researcher?.providerName ?? "disabled"})\n`,
 );

@@ -83,6 +83,15 @@ function buildJudgePrompt(
     const turn = turnResponses[i]!;
     sections.push(`Turn ${i + 1} User: ${turn.prompt}`);
     sections.push(`Turn ${i + 1} Assistant: ${turn.response}`);
+    if (turn.sources && turn.sources.length > 0) {
+      sections.push(
+        `Turn ${i + 1} Verified Grounding Sources (backing inline [n] citations):`,
+        ...turn.sources.map(
+          (src) =>
+            `  [${src.id}] ${src.title} — ${src.url}${src.publishedAt ? ` (${src.publishedAt})` : ""}`,
+        ),
+      );
+    }
   }
 
   sections.push(

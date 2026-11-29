@@ -81,6 +81,38 @@ describe("@anvil/server", () => {
     const engine = new TurnEngine({
       gateway,
       skills,
+      researcher: {
+        providerName: "stub-search",
+        async research(req) {
+          req.onStage?.("searching", req.queries.join(" | "));
+          return {
+            sources: [
+              {
+                source: {
+                  id: 1,
+                  url: "https://bun.com/blog/bun-v1.4",
+                  title: "Bun 1.4 Release",
+                  domain: "bun.com",
+                  publishedAt: "2026-10-20",
+                  snippet: "Bun 1.4 adds isolated installs.",
+                  extractedChars: 120,
+                  kind: "web",
+                },
+                markdown: "Bun 1.4 adds isolated installs.",
+              },
+            ],
+            attempts: [
+              {
+                subsystem: "search",
+                target: "stub-search:bun",
+                outcome: "succeeded",
+                durationMs: 5,
+              },
+            ],
+            evidencePromptBlock: "[1] Bun 1.4 Release — https://bun.com/blog/bun-v1.4",
+          };
+        },
+      },
       streamExecutor,
     });
 
@@ -250,5 +282,33 @@ describe("@anvil/server", () => {
     expect(finalSnap.turns[1]!.status).toBe("completed");
     expect(finalSnap.turns[1]!.parentTurnId).toBe(runningTurnId);
     pauseFirstSteerStream = false;
+  });
+
+  test("persists source/registered events and webSearch work items into SQLite ThreadSnapshot", async () => {
+    const createRes = await fetch(`${baseUrl}/api/threads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Grounded test" }),
+    });
+    const { thread } = (await createRes.json()) as { thread: { id: string } };
+
+    const turnRes = await fetch(`${baseUrl}/api/threads/${thread.id}/turns`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        input: "What is the latest stable Bun 1.4 release as of November 2026?",
+      }),
+    });
+    expect(turnRes.status).toBe(200);
+    const events = await readSseTurnEvents(turnRes);
+    expect(events.some((e) => e.type === "source/registered")).toBe(true);
+
+    const snap = ThreadSnapshotSchema.parse(
+      await (await fetch(`${baseUrl}/api/threads/${thread.id}`)).json(),
+    );
+    expect(snap.turns).toHaveLength(1);
+    expect(snap.turns[0]!.sources).toHaveLength(1);
+    expect(snap.turns[0]!.sources[0]!.url).toBe("https://bun.com/blog/bun-v1.4");
+    expect(snap.turns[0]!.items.some((i) => i.kind === "webSearch")).toBe(true);
   });
 });

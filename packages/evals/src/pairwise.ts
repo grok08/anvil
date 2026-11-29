@@ -65,10 +65,19 @@ function formatTranscript(result: CaseExecutionResult): string {
     return `[ERROR: ${result.error}]`;
   }
   return result.turnResponses
-    .map(
-      (turn, idx) =>
-        `Turn ${idx + 1} User: ${turn.prompt}\nTurn ${idx + 1} Assistant: ${turn.response}`,
-    )
+    .map((turn, idx) => {
+      const base = `Turn ${idx + 1} User: ${turn.prompt}\nTurn ${idx + 1} Assistant: ${turn.response}`;
+      if (!turn.sources || turn.sources.length === 0) {
+        return base;
+      }
+      const sourceLines = turn.sources
+        .map(
+          (src) =>
+            `  [${src.id}] ${src.title} — ${src.url}${src.publishedAt ? ` (${src.publishedAt})` : ""}`,
+        )
+        .join("\n");
+      return `${base}\nTurn ${idx + 1} Verified Grounding Sources:\n${sourceLines}`;
+    })
     .join("\n\n");
 }
 

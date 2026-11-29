@@ -1,5 +1,6 @@
 import {
   ExperimentFlagsSchema,
+  SourceRecordSchema,
   TemporalFactSchema,
   UserProfileSchema,
 } from "@anvil/protocol";
@@ -73,6 +74,7 @@ export const TurnResponseRecordSchema = z.object({
   textTokens: z.number().int().nonnegative(),
   costUsd: z.number().nonnegative(),
   citationStats: CitationStatsSchema,
+  sources: z.array(SourceRecordSchema).optional(),
 });
 export type TurnResponseRecord = z.infer<typeof TurnResponseRecordSchema>;
 
