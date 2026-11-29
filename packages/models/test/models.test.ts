@@ -369,5 +369,22 @@ describe("@anvil/models", () => {
       input: "test",
     });
     expect(embedResult.embeddings).toHaveLength(2);
+
+    // ModelGateway.embed falls back to configured OpenAI-compatible/Ollama provider when OpenCode Go is absent
+    const byokOnlyGateway = createModelGateway({
+      providers: {
+        local: {
+          baseUrl: `${baseUrl}/byok/v1`,
+          apiKey: "byok-key",
+        },
+      },
+      env: {},
+    });
+    expect(byokOnlyGateway.hasEmbedder()).toBe(true);
+    const gwEmbed = await byokOnlyGateway.embed({ input: ["hello", "world"] });
+    expect(gwEmbed.provider).toBe("local");
+    expect(gwEmbed.embeddings).toHaveLength(2);
+
+    expect(unconfiguredGateway.hasEmbedder()).toBe(false);
   });
 });

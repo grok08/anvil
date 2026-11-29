@@ -64,3 +64,80 @@ export const TemporalFactSchema = z.object({
   pinned: z.boolean(),
 });
 export type TemporalFact = z.infer<typeof TemporalFactSchema>;
+
+export const EpisodicSummaryMetaSchema = z.object({
+  id: z.string().min(1),
+  userId: z.string().min(1),
+  threadId: z.string().min(1),
+  topicTags: z.array(z.string().min(1)),
+  summary: z.string().min(1),
+  createdAt: z.string().min(1),
+});
+export type EpisodicSummaryMeta = z.infer<typeof EpisodicSummaryMetaSchema>;
+
+export interface EpisodicSummary extends EpisodicSummaryMeta {
+  embedding: Float32Array;
+}
+
+export const MemoryFeedbackVerdictSchema = z.enum([
+  "helpful",
+  "unhelpful",
+  "wrong",
+  "creepy",
+]);
+export type MemoryFeedbackVerdict = z.infer<typeof MemoryFeedbackVerdictSchema>;
+
+export const MemoryFeedbackSchema = z.object({
+  id: z.string().min(1),
+  userId: z.string().min(1),
+  memoryId: z.string().min(1),
+  turnId: z.string().min(1).nullable(),
+  verdict: MemoryFeedbackVerdictSchema,
+  note: z.string().nullable(),
+  createdAt: z.string().min(1),
+});
+export type MemoryFeedback = z.infer<typeof MemoryFeedbackSchema>;
+
+export const MemoryProposalSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("upsert_fact"),
+    bucket: FactBucketSchema,
+    entity: z.string().min(1),
+    statement: z.string().min(1),
+    confidence: z.number().min(0).max(1),
+    pinned: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal("update_profile"),
+    customInstructions: z.string().optional(),
+    expertiseMap: z.record(z.string(), ExpertiseLevelSchema).optional(),
+    stylePreferences: StylePreferencesSchema.partial().optional(),
+  }),
+  z.object({
+    kind: z.literal("create_episode"),
+    topicTags: z.array(z.string().min(1)).min(1),
+    summary: z.string().min(1),
+  }),
+]);
+export type MemoryProposal = z.infer<typeof MemoryProposalSchema>;
+
+export const DEFAULT_STYLE_PREFERENCES: StylePreferences = {
+  conciseness: "balanced",
+  codeFirst: false,
+  tone: "neutral",
+  units: "auto",
+};
+
+export function createDefaultUserProfile(
+  userId: string = "local",
+  now: string = new Date().toISOString(),
+): UserProfile {
+  return {
+    userId,
+    customInstructions: "",
+    expertiseMap: {},
+    stylePreferences: { ...DEFAULT_STYLE_PREFERENCES },
+    updatedAt: now,
+  };
+}
+

@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import {
   AttemptRecordSchema,
+  createDefaultUserProfile,
+  CreateMemoryFeedbackRequestSchema,
+  CreateTemporalFactRequestSchema,
   DEFAULT_EXPERIMENT_FLAGS,
   ExperimentFlagsSchema,
   isFastPathRoute,
   MemoryCitationSchema,
+  MemoryInspectorSnapshotSchema,
+  MemoryProposalSchema,
   ModelProfileSchema,
   parseTurnEvent,
   parseTurnEventLine,
@@ -15,6 +20,7 @@ import {
   SourceRecordSchema,
   StartTurnRequestSchema,
   SteerTurnRequestSchema,
+  UpdateThreadMemoryModeRequestSchema,
   type RouteDecision,
   type TurnEvent,
 } from "../src/index.ts";
@@ -286,5 +292,46 @@ describe("@anvil/protocol", () => {
         input: "Use bun:sqlite instead",
       }).expectedTurnId,
     ).toBe("trn_1");
+  });
+
+  test("validates M3 memory proposals and Memory Inspector schemas", () => {
+    const profile = createDefaultUserProfile("local", "2026-11-29T00:00:00.000Z");
+    expect(profile.stylePreferences.units).toBe("auto");
+
+    const factReq = CreateTemporalFactRequestSchema.parse({
+      entity: "primary_editor",
+      statement: "Primary code editor is Zed.",
+    });
+    expect(factReq.bucket).toBe("SAVED_MEMORY");
+    expect(factReq.confidence).toBe(0.95);
+
+    const proposal = MemoryProposalSchema.parse({
+      kind: "upsert_fact",
+      bucket: "SAVED_MEMORY",
+      entity: "home_city",
+      statement: "Lives in Denver, Colorado.",
+      confidence: 0.94,
+    });
+    expect(proposal.kind).toBe("upsert_fact");
+
+    expect(
+      UpdateThreadMemoryModeRequestSchema.parse({ memoryMode: "incognito" })
+        .memoryMode,
+    ).toBe("incognito");
+
+    expect(
+      CreateMemoryFeedbackRequestSchema.parse({
+        memoryId: "fact_1",
+        verdict: "creepy",
+      }).verdict,
+    ).toBe("creepy");
+
+    const snapshot = MemoryInspectorSnapshotSchema.parse({
+      profile,
+      facts: [],
+      episodes: [],
+      feedback: [],
+    });
+    expect(snapshot.profile.userId).toBe("local");
   });
 });

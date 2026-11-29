@@ -50,6 +50,7 @@ export const AttemptSubsystemSchema = z.enum([
   "sandbox",
   "skill",
   "model",
+  "memory",
 ]);
 export type AttemptSubsystem = z.infer<typeof AttemptSubsystemSchema>;
 

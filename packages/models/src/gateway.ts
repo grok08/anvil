@@ -1,6 +1,10 @@
 import type { LanguageModel } from "ai";
 import type { ModelProfile } from "@anvil/protocol";
-import { ANVIL_USER_AGENT, OPENCODE_GO_BASE_URL } from "./constants.ts";
+import {
+  ANVIL_USER_AGENT,
+  DEFAULT_EMBEDDING_MODEL,
+  OPENCODE_GO_BASE_URL,
+} from "./constants.ts";
 import type { FetchLike } from "./providers/fetch-headers.ts";
 import {
   createOpenAICompatibleAdapter,
@@ -33,9 +37,29 @@ export interface ModelGatewayConfig {
   fetch?: FetchLike;
 }
 
+export interface GatewayEmbedRequest {
+  model?: string;
+  input: string | string[];
+  dimensions?: number;
+  signal?: AbortSignal;
+}
+
+export interface GatewayEmbedResponse {
+  provider: string;
+  model: string;
+  embeddings: Float32Array[];
+  usage?: {
+    inputTokens: number;
+    totalTokens: number;
+    costUsd?: number;
+  };
+}
+
 export interface ModelGateway {
   readonly registry: ModelProfileRegistry;
   getOpenCodeGo(): OpenCodeGoAdapter | undefined;
+  hasEmbedder(modelId?: string): boolean;
+  embed(request: GatewayEmbedRequest): Promise<GatewayEmbedResponse>;
   resolveChatModel(
     modelId: string,
     options: { sessionId: string },
@@ -105,6 +129,20 @@ export function createModelGateway(config: ModelGatewayConfig = {}): ModelGatewa
     );
   }
 
+  if (env.OLLAMA_BASE_URL?.trim()) {
+    const rawOllama = env.OLLAMA_BASE_URL.trim().replace(/\/+$/, "");
+    const ollamaV1 = rawOllama.endsWith("/v1") ? rawOllama : `${rawOllama}/v1`;
+    compatibleProviders.set(
+      "ollama",
+      createOpenAICompatibleAdapter({
+        name: "ollama",
+        baseUrl: ollamaV1,
+        userAgent: ANVIL_USER_AGENT,
+        fetch: config.fetch,
+      }),
+    );
+  }
+
   if (config.providers) {
     for (const [name, providerConfig] of Object.entries(config.providers)) {
       compatibleProviders.set(
@@ -118,11 +156,100 @@ export function createModelGateway(config: ModelGatewayConfig = {}): ModelGatewa
     }
   }
 
+  const defaultEnvEmbeddingModel = env.ANVIL_EMBEDDING_MODEL?.trim() || undefined;
+
+  function pickFallbackCompatibleProvider(): OpenAICompatibleAdapter | undefined {
+    return (
+      compatibleProviders.get("openai") ??
+      compatibleProviders.get("ollama") ??
+      compatibleProviders.get("openai-compatible") ??
+      compatibleProviders.values().next().value
+    );
+  }
+
+  function resolveEmbedTarget(modelId?: string):
+    | { kind: "opencode-go"; model: string }
+    | { kind: "compatible"; adapter: OpenAICompatibleAdapter; model: string }
+    | null {
+    const requested = modelId?.trim() || defaultEnvEmbeddingModel;
+    if (requested && requested.includes("/")) {
+      const { provider, model } = splitModelId(requested);
+      if (provider === "opencode-go") {
+        return openCodeGo ? { kind: "opencode-go", model } : null;
+      }
+      const adapter =
+        compatibleProviders.get(provider) ??
+        compatibleProviders.get("openai-compatible");
+      return adapter ? { kind: "compatible", adapter, model } : null;
+    }
+
+    if (openCodeGo) {
+      return {
+        kind: "opencode-go",
+        model: requested || DEFAULT_EMBEDDING_MODEL,
+      };
+    }
+
+    const fallback = pickFallbackCompatibleProvider();
+    if (!fallback) {
+      return null;
+    }
+
+    const fallbackDefaultModel =
+      fallback.name === "ollama"
+        ? "nomic-embed-text"
+        : "text-embedding-3-small";
+    return {
+      kind: "compatible",
+      adapter: fallback,
+      model: requested || fallbackDefaultModel,
+    };
+  }
+
   return {
     registry,
 
     getOpenCodeGo() {
       return openCodeGo;
+    },
+
+    hasEmbedder(modelId?: string): boolean {
+      return resolveEmbedTarget(modelId) !== null;
+    },
+
+    async embed(request: GatewayEmbedRequest): Promise<GatewayEmbedResponse> {
+      const target = resolveEmbedTarget(request.model);
+      if (!target) {
+        throw new Error(
+          `No embedding provider configured${request.model ? ` for "${request.model}"` : ""}. Set OPENCODE_API_KEY, OPENAI_API_KEY, OLLAMA_BASE_URL, or OPENAI_COMPATIBLE_BASE_URL.`,
+        );
+      }
+      if (target.kind === "opencode-go") {
+        const res = await openCodeGo!.embed({
+          model: target.model,
+          input: request.input,
+          dimensions: request.dimensions,
+          signal: request.signal,
+        });
+        return {
+          provider: "opencode-go",
+          model: res.model,
+          embeddings: res.embeddings,
+          usage: res.usage,
+        };
+      }
+      const res = await target.adapter.embed({
+        model: target.model,
+        input: request.input,
+        dimensions: request.dimensions,
+        signal: request.signal,
+      });
+      return {
+        provider: target.adapter.name,
+        model: res.model,
+        embeddings: res.embeddings,
+        usage: res.usage,
+      };
     },
 
     resolveChatModel(

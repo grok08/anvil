@@ -9,7 +9,18 @@ import {
   type TurnCompletionStatus,
 } from "./events.ts";
 import { ExperimentFlagsSchema } from "./flags.ts";
-import { ThreadMemoryModeSchema } from "./memory.ts";
+import {
+  EpisodicSummaryMetaSchema,
+  ExpertiseLevelSchema,
+  FactBucketSchema,
+  MemoryCitationSchema,
+  MemoryFeedbackSchema,
+  MemoryFeedbackVerdictSchema,
+  StylePreferencesSchema,
+  TemporalFactSchema,
+  ThreadMemoryModeSchema,
+  UserProfileSchema,
+} from "./memory.ts";
 import { RouteDecisionSchema } from "./route.ts";
 
 export const SkillSummarySchema = z.object({
@@ -83,6 +94,7 @@ export const TurnRecordSchema = z.object({
   completedAt: z.string().min(1).nullable(),
   items: z.array(TurnItemRecordSchema),
   sources: z.array(SourceRecordSchema),
+  memoryCitations: z.array(MemoryCitationSchema).default([]),
 });
 export type TurnRecord = z.infer<typeof TurnRecordSchema>;
 
@@ -147,5 +159,64 @@ export const ProviderQuotaSummarySchema = z.object({
   monthly: ProviderUsageMeterSchema,
 });
 export type ProviderQuotaSummary = z.infer<typeof ProviderQuotaSummarySchema>;
+
+export const UpdateThreadMemoryModeRequestSchema = z.object({
+  memoryMode: ThreadMemoryModeSchema,
+});
+export type UpdateThreadMemoryModeRequest = z.infer<
+  typeof UpdateThreadMemoryModeRequestSchema
+>;
+
+export const UpdateUserProfileRequestSchema = z.object({
+  customInstructions: z.string().max(4_000).optional(),
+  expertiseMap: z.record(z.string(), ExpertiseLevelSchema).optional(),
+  stylePreferences: StylePreferencesSchema.partial().optional(),
+});
+export type UpdateUserProfileRequest = z.infer<
+  typeof UpdateUserProfileRequestSchema
+>;
+
+export const CreateTemporalFactRequestSchema = z.object({
+  bucket: FactBucketSchema.default("SAVED_MEMORY"),
+  entity: z.string().trim().min(1).max(120),
+  statement: z.string().trim().min(1).max(1_000),
+  confidence: z.number().min(0).max(1).default(0.95),
+  pinned: z.boolean().default(false),
+});
+export type CreateTemporalFactRequest = z.infer<
+  typeof CreateTemporalFactRequestSchema
+>;
+
+export const UpdateTemporalFactRequestSchema = z.object({
+  bucket: FactBucketSchema.optional(),
+  entity: z.string().trim().min(1).max(120).optional(),
+  statement: z.string().trim().min(1).max(1_000).optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  pinned: z.boolean().optional(),
+  archived: z.boolean().optional(),
+});
+export type UpdateTemporalFactRequest = z.infer<
+  typeof UpdateTemporalFactRequestSchema
+>;
+
+export const CreateMemoryFeedbackRequestSchema = z.object({
+  memoryId: z.string().min(1),
+  turnId: z.string().min(1).nullable().optional(),
+  verdict: MemoryFeedbackVerdictSchema,
+  note: z.string().trim().max(500).nullable().optional(),
+});
+export type CreateMemoryFeedbackRequest = z.infer<
+  typeof CreateMemoryFeedbackRequestSchema
+>;
+
+export const MemoryInspectorSnapshotSchema = z.object({
+  profile: UserProfileSchema,
+  facts: z.array(TemporalFactSchema),
+  episodes: z.array(EpisodicSummaryMetaSchema),
+  feedback: z.array(MemoryFeedbackSchema),
+});
+export type MemoryInspectorSnapshot = z.infer<
+  typeof MemoryInspectorSnapshotSchema
+>;
 
 export { TurnCompletionStatusSchema };

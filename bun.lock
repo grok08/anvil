@@ -14,6 +14,7 @@
       "version": "0.1.0",
       "dependencies": {
         "@anvil/engine": "workspace:*",
+        "@anvil/memory": "workspace:*",
         "@anvil/models": "workspace:*",
         "@anvil/protocol": "workspace:*",
         "@anvil/skills": "workspace:*",
@@ -50,6 +51,7 @@
       "name": "@anvil/engine",
       "version": "0.1.0",
       "dependencies": {
+        "@anvil/memory": "workspace:*",
         "@anvil/models": "workspace:*",
         "@anvil/protocol": "workspace:*",
         "@anvil/skills": "workspace:*",
@@ -65,11 +67,20 @@
       },
       "dependencies": {
         "@anvil/engine": "workspace:*",
+        "@anvil/memory": "workspace:*",
         "@anvil/models": "workspace:*",
         "@anvil/protocol": "workspace:*",
         "@anvil/skills": "workspace:*",
         "@anvil/tools": "workspace:*",
         "ai": "^7.0.184",
+        "zod": "^4.6.7",
+      },
+    },
+    "packages/memory": {
+      "name": "@anvil/memory",
+      "version": "0.1.0",
+      "dependencies": {
+        "@anvil/protocol": "workspace:*",
         "zod": "^4.6.7",
       },
     },
@@ -125,6 +136,8 @@
     "@anvil/engine": ["@anvil/engine@workspace:packages/engine"],
 
     "@anvil/evals": ["@anvil/evals@workspace:packages/evals"],
+
+    "@anvil/memory": ["@anvil/memory@workspace:packages/memory"],
 
     "@anvil/models": ["@anvil/models@workspace:packages/models"],
 
