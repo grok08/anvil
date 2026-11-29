@@ -1,8 +1,10 @@
 import type {
+  AttemptRecord,
   ExperimentFlags,
   ModelProfile,
   RouteDecision,
   SkillSummary,
+  SourceRecord,
   TokenUsage,
   TurnCompletionStatus,
   TurnError,
@@ -22,7 +24,37 @@ export interface TurnRouter {
     history: readonly ConversationMessage[];
     availableSkills: readonly SkillSummary[];
     flags: ExperimentFlags;
+    modelId?: string;
+    abortSignal?: AbortSignal;
   }): Promise<RouteDecision>;
+}
+
+export interface TurnResearchRequest {
+  queries: readonly string[];
+  maxResultsPerQuery?: number;
+  maxPages?: number;
+  recencyDays?: number;
+  pageTimeoutMs?: number;
+  maxCharsPerPage?: number;
+  maxTotalEvidenceChars?: number;
+  signal?: AbortSignal;
+  onStage?: (stage: "searching" | "reading_sources", detail?: string) => void;
+}
+
+export interface TurnGroundedSource {
+  source: SourceRecord;
+  markdown: string;
+}
+
+export interface TurnResearchResult {
+  sources: TurnGroundedSource[];
+  attempts: AttemptRecord[];
+  evidencePromptBlock: string;
+}
+
+export interface TurnResearcher {
+  readonly providerName: string;
+  research(request: TurnResearchRequest): Promise<TurnResearchResult>;
 }
 
 export type ReasoningEffortLevel = "low" | "medium" | "high" | "provider-default";
@@ -99,6 +131,8 @@ export interface TurnExecutionResult {
   status: TurnCompletionStatus;
   reasoningText: string;
   assistantText: string;
+  sources: readonly SourceRecord[];
+  attempts: readonly AttemptRecord[];
   usage?: TokenUsage;
   error?: TurnError;
   ttftMs: number | null;

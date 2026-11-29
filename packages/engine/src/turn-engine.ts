@@ -5,10 +5,13 @@ import {
 } from "@anvil/models";
 import {
   DEFAULT_EXPERIMENT_FLAGS,
+  isFastPathRoute,
+  type AttemptRecord,
   type EffortTier,
   type ExperimentFlags,
   type ModelProfile,
   type RouteDecision,
+  type SourceRecord,
   type TokenUsage,
   type TurnCompletionStatus,
   type TurnError,
@@ -18,6 +21,7 @@ import {
 import { SkillRegistry, type LoadedSkill } from "@anvil/skills";
 import { streamText, type ModelMessage } from "ai";
 import { AsyncEventQueue } from "./async-queue.ts";
+import { CitationStreamFilter } from "./citation-validator.ts";
 import { compileTurnPrompt } from "./prompt-compiler.ts";
 import { createHeuristicRouter } from "./router.ts";
 import {
@@ -34,6 +38,7 @@ import {
   type SteerTurnInput,
   type TurnExecutionHandle,
   type TurnExecutionResult,
+  type TurnResearcher,
   type TurnRouter,
 } from "./types.ts";
 
@@ -41,6 +46,7 @@ export interface TurnEngineOptions {
   gateway?: ModelGateway;
   skills?: SkillRegistry;
   router?: TurnRouter;
+  researcher?: TurnResearcher;
   defaultModelId?: string;
   defaultFlags?: ExperimentFlags;
   streamExecutor?: ModelStreamExecutor;
@@ -174,6 +180,7 @@ export class TurnEngine {
   private readonly gateway: ModelGateway;
   private readonly skills: SkillRegistry;
   private readonly router: TurnRouter;
+  private readonly researcher?: TurnResearcher;
   private readonly defaultModelId: string;
   private readonly defaultFlags: ExperimentFlags;
   private readonly streamExecutor: ModelStreamExecutor;
@@ -184,6 +191,7 @@ export class TurnEngine {
     this.gateway = options.gateway ?? createModelGateway();
     this.skills = options.skills ?? new SkillRegistry();
     this.router = options.router ?? createHeuristicRouter();
+    this.researcher = options.researcher;
     this.defaultModelId = options.defaultModelId ?? DEFAULT_CHAT_MODEL;
     this.defaultFlags = options.defaultFlags ?? { ...DEFAULT_EXPERIMENT_FLAGS };
     this.streamExecutor =
@@ -370,6 +378,8 @@ export class TurnEngine {
     let matchedSkill: LoadedSkill | undefined;
     let reasoningText = "";
     let assistantText = "";
+    const registeredSources: SourceRecord[] = [];
+    const recordedAttempts: AttemptRecord[] = [];
     let ttftMs: number | null = null;
     let status: TurnCompletionStatus = "completed";
     let usage: TokenUsage | undefined;
@@ -378,8 +388,66 @@ export class TurnEngine {
     let openReasoningItemId: string | null = null;
     let reasoningSummaryIndex = 0;
     let openAgentItemId: string | null = null;
+    let openSearchItemId: string | null = null;
+
+    const recordAttempt = (attempt: AttemptRecord): void => {
+      recordedAttempts.push(attempt);
+      queue.push({
+        type: "attempt/recorded",
+        threadId,
+        turnId,
+        attempt,
+      });
+    };
+
+    const emitAgentText = (delta: string): void => {
+      if (delta.length === 0) {
+        return;
+      }
+      if (openReasoningItemId) {
+        queue.push({
+          type: "item/completed",
+          threadId,
+          turnId,
+          itemId: openReasoningItemId,
+        });
+        openReasoningItemId = null;
+        reasoningSummaryIndex += 1;
+      }
+      if (!openAgentItemId) {
+        openAgentItemId = this.nextId("itm");
+        queue.push({
+          type: "item/started",
+          threadId,
+          turnId,
+          itemId: openAgentItemId,
+          role: "bubble",
+          itemKind: "agentMessage",
+        });
+      }
+      if (ttftMs === null) {
+        ttftMs = Math.round((performance.now() - startedAt) * 100) / 100;
+      }
+      assistantText += delta;
+      queue.push({
+        type: "item/agentMessage/delta",
+        threadId,
+        turnId,
+        itemId: openAgentItemId,
+        delta,
+      });
+    };
 
     const closeOpenItems = (): void => {
+      if (openSearchItemId) {
+        queue.push({
+          type: "item/completed",
+          threadId,
+          turnId,
+          itemId: openSearchItemId,
+        });
+        openSearchItemId = null;
+      }
       if (openReasoningItemId) {
         queue.push({
           type: "item/completed",
@@ -414,6 +482,8 @@ export class TurnEngine {
         history: active.history,
         availableSkills,
         flags,
+        modelId,
+        abortSignal: abortController.signal,
       });
 
       queue.push({
@@ -433,18 +503,114 @@ export class TurnEngine {
         const candidateName = route.candidateSkillNames[0]!;
         const skillStart = performance.now();
         matchedSkill = await this.skills.loadSkill(candidateName);
-        queue.push({
-          type: "attempt/recorded",
-          threadId,
-          turnId,
-          attempt: {
-            subsystem: "skill",
-            target: candidateName,
-            outcome: matchedSkill ? "succeeded" : "skipped",
-            reason: matchedSkill ? undefined : "Skill not found in registry",
-            durationMs: Math.round((performance.now() - skillStart) * 100) / 100,
-          },
+        recordAttempt({
+          subsystem: "skill",
+          target: candidateName,
+          outcome: matchedSkill ? "succeeded" : "skipped",
+          reason: matchedSkill ? undefined : "Skill not found in registry",
+          durationMs: Math.round((performance.now() - skillStart) * 100) / 100,
         });
+      }
+
+      let combinedEvidenceBlock = input.evidencePromptBlock?.trim() ?? "";
+
+      if (
+        !isFastPathRoute(route) &&
+        flags.fullPageSearch &&
+        route.needsWebSearch
+      ) {
+        if (this.researcher) {
+          const queries =
+            route.searchQueries.length > 0 ? route.searchQueries : [input.input];
+
+          openSearchItemId = this.nextId("itm");
+          queue.push({
+            type: "item/started",
+            threadId,
+            turnId,
+            itemId: openSearchItemId,
+            role: "work",
+            itemKind: "webSearch",
+          });
+          queue.push({
+            type: "item/toolOutput/delta",
+            threadId,
+            turnId,
+            itemId: openSearchItemId,
+            delta: `Searching (${this.researcher.providerName}):\n${queries.map((q) => `- ${q}`).join("\n")}\n`,
+          });
+
+          const researchResult = await this.researcher.research({
+            queries,
+            recencyDays: route.taskType === "current_events" ? 365 : undefined,
+            signal: abortController.signal,
+            onStage: (stage, detail) => {
+              queue.push({
+                type: "turn/stage",
+                threadId,
+                turnId,
+                stage,
+                detail,
+              });
+            },
+          });
+
+          for (const attempt of researchResult.attempts) {
+            recordAttempt(attempt);
+          }
+
+          for (const entry of researchResult.sources) {
+            registeredSources.push(entry.source);
+            queue.push({
+              type: "source/registered",
+              threadId,
+              turnId,
+              source: entry.source,
+            });
+          }
+
+          if (openSearchItemId) {
+            const summaryLine =
+              researchResult.sources.length > 0
+                ? `\nSources (${researchResult.sources.length}):\n${researchResult.sources
+                    .map((s) => `[${s.source.id}] ${s.source.title} (${s.source.domain})`)
+                    .join("\n")}`
+                : "\nNo grounded web sources extracted.";
+            queue.push({
+              type: "item/toolOutput/delta",
+              threadId,
+              turnId,
+              itemId: openSearchItemId,
+              delta: summaryLine,
+            });
+            queue.push({
+              type: "item/completed",
+              threadId,
+              turnId,
+              itemId: openSearchItemId,
+            });
+            openSearchItemId = null;
+          }
+
+          if (researchResult.evidencePromptBlock.trim().length > 0) {
+            combinedEvidenceBlock = combinedEvidenceBlock
+              ? `${combinedEvidenceBlock}\n\n${researchResult.evidencePromptBlock}`
+              : researchResult.evidencePromptBlock;
+          }
+        } else {
+          recordAttempt({
+            subsystem: "search",
+            target: "web_search",
+            outcome: "skipped",
+            reason: "No search researcher configured on TurnEngine",
+            durationMs: 0,
+          });
+        }
+      }
+
+      if (abortController.signal.aborted) {
+        status = "interrupted";
+        return;
       }
 
       const resolved = this.gateway.resolveChatModel(modelId, {
@@ -457,7 +623,7 @@ export class TurnEngine {
         flags,
         skill: matchedSkill,
         memoryPromptBlock: input.memoryPromptBlock,
-        evidencePromptBlock: input.evidencePromptBlock,
+        evidencePromptBlock: combinedEvidenceBlock || undefined,
       });
 
       queue.push({
@@ -482,6 +648,10 @@ export class TurnEngine {
         reasoning: resolveReasoningEffort(resolved.profile, route.effort),
         abortSignal: abortController.signal,
       });
+
+      const citationFilter = flags.citationValidation
+        ? new CitationStreamFilter(registeredSources.length)
+        : null;
 
       for await (const chunk of streamResult.chunks) {
         if (abortController.signal.aborted) {
@@ -520,39 +690,16 @@ export class TurnEngine {
             delta: chunk.text,
           });
         } else if (chunk.type === "text-delta") {
-          if (openReasoningItemId) {
-            queue.push({
-              type: "item/completed",
-              threadId,
-              turnId,
-              itemId: openReasoningItemId,
-            });
-            openReasoningItemId = null;
-            reasoningSummaryIndex += 1;
-          }
-          if (!openAgentItemId) {
-            openAgentItemId = this.nextId("itm");
-            queue.push({
-              type: "item/started",
-              threadId,
-              turnId,
-              itemId: openAgentItemId,
-              role: "bubble",
-              itemKind: "agentMessage",
-            });
-          }
-          if (ttftMs === null) {
-            ttftMs = Math.round((performance.now() - startedAt) * 100) / 100;
-          }
-          assistantText += chunk.text;
-          queue.push({
-            type: "item/agentMessage/delta",
-            threadId,
-            turnId,
-            itemId: openAgentItemId,
-            delta: chunk.text,
-          });
+          const filtered = citationFilter
+            ? citationFilter.push(chunk.text)
+            : chunk.text;
+          emitAgentText(filtered);
         }
+      }
+
+      if (citationFilter && !abortController.signal.aborted) {
+        const tail = citationFilter.flush();
+        emitAgentText(tail);
       }
 
       if (abortController.signal.aborted) {
@@ -612,6 +759,8 @@ export class TurnEngine {
         status,
         reasoningText,
         assistantText,
+        sources: registeredSources,
+        attempts: recordedAttempts,
         usage,
         error,
         ttftMs,
