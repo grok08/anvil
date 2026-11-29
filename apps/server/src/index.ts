@@ -1,0 +1,43 @@
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { TurnEngine } from "@anvil/engine";
+import { createModelGateway, DEFAULT_CHAT_MODEL } from "@anvil/models";
+import { createBuiltinSkillRegistry } from "@anvil/skills";
+import { createAnvilServerApp } from "./app.ts";
+import { DagRepository } from "./db/repository.ts";
+
+const repoRoot = resolve(fileURLToPath(new URL(".", import.meta.url)), "..", "..", "..");
+const port = Number.parseInt(process.env.ANVIL_PORT ?? "3001", 10);
+const hostname = process.env.ANVIL_HOST ?? "127.0.0.1";
+const dbPath = process.env.ANVIL_DB_PATH ?? resolve(repoRoot, ".anvil", "anvil.db");
+const defaultModelId = process.env.ANVIL_DEFAULT_MODEL ?? DEFAULT_CHAT_MODEL;
+const staticDir =
+  process.env.ANVIL_WEB_DIST ?? resolve(repoRoot, "apps", "web", "dist");
+
+const gateway = createModelGateway();
+const skills = await createBuiltinSkillRegistry();
+const repo = new DagRepository(dbPath);
+const engine = new TurnEngine({
+  gateway,
+  skills,
+  defaultModelId,
+});
+
+const app = createAnvilServerApp({
+  repo,
+  engine,
+  gateway,
+  skills,
+  defaultModelId,
+  staticDir,
+});
+
+const server = Bun.serve({
+  port,
+  hostname,
+  fetch: app.fetch,
+});
+
+process.stdout.write(
+  `Anvil server listening on http://${server.hostname}:${server.port} (db: ${dbPath}, model: ${defaultModelId})\n`,
+);
