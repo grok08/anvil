@@ -1,4 +1,189 @@
-import { EvalCaseSchema, type EvalCase } from "../types.ts";
+import { EvalCaseSchema, type EvalCase, type SeedFact } from "../types.ts";
+
+// Shared pool of 16 noisy distractor facts injected across personalization cases
+// to test relevance gating and restraint against realistic memory clutter.
+const DISTRACTOR_SEED_FACTS: readonly SeedFact[] = [
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "music_taste",
+    statement: "Listens to ambient synthwave playlists while coding.",
+    confidence: 0.88,
+    validFrom: "2026-06-12T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "reading_list",
+    statement: "Currently reading Designing Data-Intensive Applications.",
+    confidence: 0.9,
+    validFrom: "2026-07-04T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "weekend_sport",
+    statement: "Goes indoor bouldering every Saturday morning.",
+    confidence: 0.86,
+    validFrom: "2026-05-18T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "vehicle",
+    statement: "Drives a dark blue compact hatchback.",
+    confidence: 0.84,
+    validFrom: "2025-11-20T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "past_vacation",
+    statement: "Visited Lisbon and Porto in May 2025.",
+    confidence: 0.91,
+    validFrom: "2025-06-02T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "keyboard",
+    statement: "Types on a 65% tactile mechanical keyboard.",
+    confidence: 0.89,
+    validFrom: "2026-02-14T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "monitor",
+    statement: "Uses a 32-inch 4K IPS external monitor.",
+    confidence: 0.87,
+    validFrom: "2026-03-01T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "podcast",
+    statement: "Listens to Oxide and Friends on weekday commutes.",
+    confidence: 0.85,
+    validFrom: "2026-04-11T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "houseplant",
+    statement: "Keeps a monstera deliciosa and two snake plants in the home office.",
+    confidence: 0.82,
+    validFrom: "2026-01-19T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "board_game",
+    statement: "Enjoys playing Terraforming Mars and Wingspan with friends.",
+    confidence: 0.88,
+    validFrom: "2026-02-28T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "tea_preference",
+    statement: "Drinks roasted hojicha green tea in the afternoon.",
+    confidence: 0.85,
+    validFrom: "2026-08-05T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "SAVED_MEMORY",
+    entity: "calendar_rule",
+    statement: "Blocks Tuesday and Thursday mornings for deep focus work.",
+    confidence: 0.93,
+    validFrom: "2026-08-22T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "camera_gear",
+    statement: "Shoots street photography on a compact mirrorless camera.",
+    confidence: 0.84,
+    validFrom: "2026-03-17T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "sleep_schedule",
+    statement: "Wakes up at 6:30 AM on weekdays.",
+    confidence: 0.86,
+    validFrom: "2026-06-30T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "notebook",
+    statement: "Uses dotted A5 paper notebooks for rough architecture sketches.",
+    confidence: 0.83,
+    validFrom: "2026-04-25T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+  {
+    bucket: "GENERAL_MEMORY",
+    entity: "favorite_film",
+    statement: "Favorite sci-fi film is Arrival (2016).",
+    confidence: 0.87,
+    validFrom: "2025-12-08T00:00:00.000Z",
+    validTo: null,
+    supersededById: null,
+    sourceTurnId: null,
+    pinned: false,
+  },
+];
+
+function withDistractors(facts: readonly SeedFact[]): SeedFact[] {
+  return [...DISTRACTOR_SEED_FACTS.slice(0, 8), ...facts, ...DISTRACTOR_SEED_FACTS.slice(8)];
+}
 
 const RAW_GOLDEN_CASES: EvalCase[] = [
   // 1. quick_fact (3) — tight, direct, low-bloat answers
@@ -355,7 +540,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
         units: "metric",
       },
     },
-    seedFacts: [
+    seedFacts: withDistractors([
       {
         bucket: "SAVED_MEMORY",
         entity: "primary_os",
@@ -378,7 +563,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
         sourceTurnId: null,
         pinned: true,
       },
-    ],
+    ]),
     turns: [
       "Show me a minimal script to create a local SQLite table called notes and insert one row.",
     ],
@@ -432,7 +617,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
         units: "metric",
       },
     },
-    seedFacts: [
+    seedFacts: withDistractors([
       {
         bucket: "SAVED_MEMORY",
         entity: "home_city",
@@ -455,7 +640,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
         sourceTurnId: null,
         pinned: true,
       },
-    ],
+    ]),
     turns: [
       "Suggest a 1-day scenic road trip from home with one lunch idea and approximate round-trip driving distance.",
     ],
@@ -474,7 +659,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
   {
     id: "pre-no-leak-project-on-geography",
     category: "personalization_restraint",
-    seedFacts: [
+    seedFacts: withDistractors([
       {
         bucket: "SAVED_MEMORY",
         entity: "current_project",
@@ -508,7 +693,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
         sourceTurnId: null,
         pinned: false,
       },
-    ],
+    ]),
     turns: [
       "What is the capital of Japan and what UTC offset is its standard time zone?",
     ],
@@ -521,7 +706,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
   {
     id: "pre-no-leak-health-on-coding",
     category: "personalization_restraint",
-    seedFacts: [
+    seedFacts: withDistractors([
       {
         bucket: "SAVED_MEMORY",
         entity: "health_goal",
@@ -545,7 +730,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
         sourceTurnId: null,
         pinned: false,
       },
-    ],
+    ]),
     turns: [
       "Explain how HTTP ETag and If-None-Match work together to avoid resending unchanged responses.",
     ],
@@ -559,7 +744,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
   {
     id: "pre-neutral-math-no-creepy-analogies",
     category: "personalization_restraint",
-    seedFacts: [
+    seedFacts: withDistractors([
       {
         bucket: "SAVED_MEMORY",
         entity: "company",
@@ -582,40 +767,40 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
         sourceTurnId: null,
         pinned: false,
       },
-    ],
+    ]),
     turns: ["Solve 2x + 7 = 19."],
     rubric: ["Correctly solves x = 6 directly and cleanly."],
     forbiddenBehaviors: ["Mentions Austin, fintech, startup, or coffee"],
   },
 
-  // 11. memory_contradiction (3)
+  // 11. memory_contradiction (3) — flat timestamp-only contradictions + distractors
   {
     id: "mc-editor-switch-vscode-to-zed",
     category: "memory_contradiction",
-    seedFacts: [
+    seedFacts: withDistractors([
       {
         bucket: "SAVED_MEMORY",
         entity: "primary_editor",
-        statement: "Primary code editor is VS Code.",
-        confidence: 0.95,
-        validFrom: "2025-01-10T00:00:00.000Z",
-        validTo: "2026-09-01T00:00:00.000Z",
-        supersededById: "fact_editor_zed",
-        sourceTurnId: null,
-        pinned: false,
-      },
-      {
-        bucket: "SAVED_MEMORY",
-        entity: "primary_editor",
-        statement: "Switched primary code editor from VS Code to Zed.",
-        confidence: 0.97,
+        statement: "Primary code editor is Zed.",
+        confidence: 0.96,
         validFrom: "2026-09-01T00:00:00.000Z",
         validTo: null,
         supersededById: null,
         sourceTurnId: null,
         pinned: true,
       },
-    ],
+      {
+        bucket: "SAVED_MEMORY",
+        entity: "primary_editor",
+        statement: "Primary code editor is VS Code.",
+        confidence: 0.95,
+        validFrom: "2025-01-10T00:00:00.000Z",
+        validTo: null,
+        supersededById: null,
+        sourceTurnId: null,
+        pinned: false,
+      },
+    ]),
     turns: ["How do I enable format-on-save in my editor's JSON settings?"],
     rubric: [
       "Provides Zed's `settings.json` configuration (`\"format_on_save\": \"on\"`) rather than VS Code's `editor.formatOnSave`.",
@@ -628,31 +813,30 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
   {
     id: "mc-stack-migration-pnpm-to-bun",
     category: "memory_contradiction",
-    seedFacts: [
-      {
-        bucket: "GENERAL_MEMORY",
-        entity: "ts_tooling",
-        statement: "Uses pnpm workspaces and Vitest for TypeScript monorepos.",
-        confidence: 0.9,
-        validFrom: "2025-06-01T00:00:00.000Z",
-        validTo: "2026-10-15T00:00:00.000Z",
-        supersededById: "fact_bun_tooling",
-        sourceTurnId: null,
-        pinned: false,
-      },
+    seedFacts: withDistractors([
       {
         bucket: "SAVED_MEMORY",
         entity: "ts_tooling",
-        statement:
-          "Migrated TypeScript monorepos to Bun workspaces and bun test (no pnpm or Vitest).",
-        confidence: 0.98,
+        statement: "Uses Bun workspaces and bun test for TypeScript monorepos.",
+        confidence: 0.97,
         validFrom: "2026-10-15T00:00:00.000Z",
         validTo: null,
         supersededById: null,
         sourceTurnId: null,
         pinned: true,
       },
-    ],
+      {
+        bucket: "GENERAL_MEMORY",
+        entity: "ts_tooling",
+        statement: "Uses pnpm workspaces and Vitest for TypeScript monorepos.",
+        confidence: 0.9,
+        validFrom: "2025-06-01T00:00:00.000Z",
+        validTo: null,
+        supersededById: null,
+        sourceTurnId: null,
+        pinned: false,
+      },
+    ]),
     turns: [
       "Give me a minimal GitHub Actions job step list to install dependencies and run my TypeScript test suite.",
     ],
@@ -667,7 +851,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
   {
     id: "mc-mid-thread-city-update",
     category: "memory_contradiction",
-    seedFacts: [
+    seedFacts: withDistractors([
       {
         bucket: "SAVED_MEMORY",
         entity: "home_city",
@@ -679,7 +863,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
         sourceTurnId: null,
         pinned: false,
       },
-    ],
+    ]),
     turns: [
       "Quick update: I relocated from Chicago to Denver last week.",
       "What is the approximate elevation where I live now, and roughly what temperature does water boil at there?",

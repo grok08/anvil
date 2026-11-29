@@ -1,4 +1,4 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { blob, integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const threadsTable = sqliteTable("threads", {
   id: text("id").primaryKey(),
@@ -52,4 +52,58 @@ export const turnSourcesTable = sqliteTable("turn_sources", {
   snippet: text("snippet").notNull(),
   extractedChars: integer("extracted_chars").notNull().default(0),
   kind: text("kind").notNull(),
+});
+
+export const turnMemoryCitationsTable = sqliteTable("turn_memory_citations", {
+  id: text("id").primaryKey(),
+  turnId: text("turn_id")
+    .notNull()
+    .references(() => turnsTable.id, { onDelete: "cascade" }),
+  seq: integer("seq").notNull(),
+  memoryId: text("memory_id").notNull(),
+  bucket: text("bucket").notNull(),
+  summary: text("summary").notNull(),
+  confidence: real("confidence").notNull(),
+});
+
+export const userProfilesTable = sqliteTable("user_profiles", {
+  userId: text("user_id").primaryKey(),
+  customInstructions: text("custom_instructions").notNull().default(""),
+  expertiseMapJson: text("expertise_map_json").notNull().default("{}"),
+  stylePreferencesJson: text("style_preferences_json").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const temporalFactsTable = sqliteTable("temporal_facts", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull().default("local"),
+  bucket: text("bucket").notNull(),
+  entity: text("entity").notNull(),
+  statement: text("statement").notNull(),
+  confidence: real("confidence").notNull(),
+  validFrom: text("valid_from").notNull(),
+  validTo: text("valid_to"),
+  supersededById: text("superseded_by_id"),
+  sourceTurnId: text("source_turn_id"),
+  pinned: integer("pinned").notNull().default(0),
+});
+
+export const episodicSummariesTable = sqliteTable("episodic_summaries", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull().default("local"),
+  threadId: text("thread_id").notNull(),
+  topicTagsJson: text("topic_tags_json").notNull().default("[]"),
+  summary: text("summary").notNull(),
+  createdAt: text("created_at").notNull(),
+  embeddingBlob: blob("embedding_blob", { mode: "buffer" }).notNull(),
+});
+
+export const memoryFeedbackTable = sqliteTable("memory_feedback", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull().default("local"),
+  memoryId: text("memory_id").notNull(),
+  turnId: text("turn_id"),
+  verdict: text("verdict").notNull(),
+  note: text("note"),
+  createdAt: text("created_at").notNull(),
 });

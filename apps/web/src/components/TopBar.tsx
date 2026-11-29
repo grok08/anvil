@@ -1,13 +1,20 @@
 import { useEffect, useRef, useState } from "react";
-import type { ModelProfile, ProviderQuotaSummary } from "@anvil/protocol";
+import type {
+  ModelProfile,
+  ProviderQuotaSummary,
+  ThreadMemoryMode,
+} from "@anvil/protocol";
 import {
+  Brain,
   Check,
   ChevronDown,
   Cpu,
+  EyeOff,
   Gauge,
   Moon,
   PanelLeft,
   PanelLeftClose,
+  Shield,
   Sparkles,
   Sun,
 } from "lucide-react";
@@ -18,6 +25,11 @@ export interface TopBarProps {
   models: readonly ModelProfile[];
   selectedModelId: string;
   onSelectModel: (modelId: string) => void;
+  memoryMode: ThreadMemoryMode;
+  onChangeMemoryMode: (mode: ThreadMemoryMode) => void;
+  memoryInspectorOpen: boolean;
+  activeMemoryCount: number;
+  onToggleMemoryInspector: () => void;
   quota: ProviderQuotaSummary | null;
   darkMode: boolean;
   onToggleTheme: () => void;
@@ -74,20 +86,49 @@ function QuotaMeterRow({
   );
 }
 
+const MEMORY_MODE_OPTIONS: ReadonlyArray<{
+  mode: ThreadMemoryMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    mode: "full",
+    label: "Memory On",
+    description: "Curates relevant memories and learns updates from this thread.",
+  },
+  {
+    mode: "read_only",
+    label: "Read-Only",
+    description: "Applies existing memory without saving anything new.",
+  },
+  {
+    mode: "incognito",
+    label: "Incognito",
+    description: "No personal memory read or saved on this thread.",
+  },
+];
+
 export function TopBar({
   sidebarOpen,
   onToggleSidebar,
   models,
   selectedModelId,
   onSelectModel,
+  memoryMode,
+  onChangeMemoryMode,
+  memoryInspectorOpen,
+  activeMemoryCount,
+  onToggleMemoryInspector,
   quota,
   darkMode,
   onToggleTheme,
 }: TopBarProps) {
   const [modelOpen, setModelOpen] = useState(false);
   const [quotaOpen, setQuotaOpen] = useState(false);
+  const [memoryModeOpen, setMemoryModeOpen] = useState(false);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const quotaMenuRef = useRef<HTMLDivElement>(null);
+  const memoryMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onPointerDown = (event: MouseEvent) => {
@@ -102,6 +143,12 @@ export function TopBar({
         !quotaMenuRef.current.contains(event.target as Node)
       ) {
         setQuotaOpen(false);
+      }
+      if (
+        memoryMenuRef.current &&
+        !memoryMenuRef.current.contains(event.target as Node)
+      ) {
+        setMemoryModeOpen(false);
       }
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -197,6 +244,93 @@ export function TopBar({
       </div>
 
       <div className="flex items-center gap-1.5">
+        <div className="relative" ref={memoryMenuRef}>
+          <button
+            type="button"
+            onClick={() => {
+              setMemoryModeOpen((prev) => !prev);
+              setQuotaOpen(false);
+              setModelOpen(false);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors hover:bg-accent hover:text-foreground ${
+              memoryMode === "incognito"
+                ? "border-violet-500/40 bg-violet-500/10 text-violet-400"
+                : memoryMode === "read_only"
+                  ? "border-sky-500/40 bg-sky-500/10 text-sky-400"
+                  : "border-border/70 bg-card/60 text-muted-foreground"
+            }`}
+            title="Thread memory mode"
+          >
+            {memoryMode === "incognito" ? (
+              <EyeOff className="h-3.5 w-3.5" />
+            ) : memoryMode === "read_only" ? (
+              <Shield className="h-3.5 w-3.5" />
+            ) : (
+              <Brain className="h-3.5 w-3.5 text-amber-500" />
+            )}
+            <span className="hidden sm:inline">
+              {
+                MEMORY_MODE_OPTIONS.find((opt) => opt.mode === memoryMode)
+                  ?.label
+              }
+            </span>
+            <ChevronDown className="h-3 w-3 opacity-70" />
+          </button>
+
+          {memoryModeOpen && (
+            <div className="absolute right-0 top-full mt-1.5 w-64 space-y-1 rounded-xl border border-border bg-popover p-1.5 shadow-xl shadow-black/25">
+              <div className="px-2.5 py-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                Thread memory mode
+              </div>
+              {MEMORY_MODE_OPTIONS.map((opt) => {
+                const selected = opt.mode === memoryMode;
+                return (
+                  <button
+                    key={opt.mode}
+                    type="button"
+                    onClick={() => {
+                      onChangeMemoryMode(opt.mode);
+                      setMemoryModeOpen(false);
+                    }}
+                    className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                      selected
+                        ? "bg-accent text-foreground"
+                        : "text-foreground/85 hover:bg-accent/60"
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-medium">{opt.label}</div>
+                      <div className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
+                        {opt.description}
+                      </div>
+                    </div>
+                    {selected && (
+                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={onToggleMemoryInspector}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors ${
+            memoryInspectorOpen
+              ? "border-amber-500/50 bg-amber-500/15 text-amber-500"
+              : "border-border/70 bg-card/60 text-muted-foreground hover:bg-accent hover:text-foreground"
+          }`}
+          title="Open Memory Inspector"
+        >
+          <Brain className="h-3.5 w-3.5" />
+          <span className="hidden md:inline">Memory</span>
+          <span className="rounded bg-muted px-1 py-0.25 font-mono text-[10px] text-foreground">
+            {activeMemoryCount}
+          </span>
+        </button>
+
         {quota && (
           <div className="relative" ref={quotaMenuRef}>
             <button

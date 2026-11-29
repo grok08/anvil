@@ -1,5 +1,6 @@
 import {
   ExperimentFlagsSchema,
+  MemoryCitationSchema,
   SourceRecordSchema,
   TemporalFactSchema,
   UserProfileSchema,
@@ -75,6 +76,7 @@ export const TurnResponseRecordSchema = z.object({
   costUsd: z.number().nonnegative(),
   citationStats: CitationStatsSchema,
   sources: z.array(SourceRecordSchema).optional(),
+  memoryCitations: z.array(MemoryCitationSchema).optional(),
 });
 export type TurnResponseRecord = z.infer<typeof TurnResponseRecordSchema>;
 

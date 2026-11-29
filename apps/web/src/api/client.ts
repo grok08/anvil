@@ -1,12 +1,20 @@
 import {
+  MemoryInspectorSnapshotSchema,
   parseTurnEventLine,
   ThreadSnapshotSchema,
+  type FactBucket,
+  type MemoryFeedbackVerdict,
+  type MemoryInspectorSnapshot,
   type ModelProfile,
   type ProviderQuotaSummary,
   type SkillSummary,
+  type StylePreferences,
+  type ThreadMemoryMode,
   type ThreadSnapshot,
   type ThreadSummary,
   type TurnEvent,
+  type UserProfile,
+  type ExpertiseLevel,
 } from "@anvil/protocol";
 
 export interface ModelsResponse {
@@ -87,15 +95,121 @@ export async function listThreads(): Promise<ThreadSummary[]> {
   return data.threads;
 }
 
-export async function createThread(title?: string): Promise<ThreadSummary> {
+export async function createThread(
+  title?: string,
+  memoryMode?: ThreadMemoryMode,
+): Promise<ThreadSummary> {
+  const payload: Record<string, unknown> = {};
+  if (title) payload.title = title;
+  if (memoryMode) payload.memoryMode = memoryMode;
   const data = await readJson<{ thread: ThreadSummary }>(
     await fetch("/api/threads", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(title ? { title } : {}),
+      body: JSON.stringify(payload),
     }),
   );
   return data.thread;
+}
+
+export async function updateThreadMemoryMode(
+  threadId: string,
+  memoryMode: ThreadMemoryMode,
+): Promise<ThreadSummary> {
+  const data = await readJson<{ thread: ThreadSummary }>(
+    await fetch(`/api/threads/${threadId}/memory-mode`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memoryMode }),
+    }),
+  );
+  return data.thread;
+}
+
+export async function fetchMemorySnapshot(options?: {
+  waitForExtraction?: boolean;
+}): Promise<MemoryInspectorSnapshot> {
+  const url = options?.waitForExtraction ? "/api/memory?wait=1" : "/api/memory";
+  const raw = await readJson<unknown>(await fetch(url));
+  return MemoryInspectorSnapshotSchema.parse(raw);
+}
+
+export async function updateUserProfile(patch: {
+  customInstructions?: string;
+  expertiseMap?: Record<string, ExpertiseLevel>;
+  stylePreferences?: Partial<StylePreferences>;
+}): Promise<UserProfile> {
+  const data = await readJson<{ profile: UserProfile }>(
+    await fetch("/api/memory/profile", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }),
+  );
+  return data.profile;
+}
+
+export async function createTemporalFact(input: {
+  bucket?: FactBucket;
+  entity: string;
+  statement: string;
+  confidence?: number;
+  pinned?: boolean;
+}): Promise<void> {
+  await readJson(
+    await fetch("/api/memory/facts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  );
+}
+
+export async function updateTemporalFact(
+  factId: string,
+  patch: {
+    bucket?: FactBucket;
+    entity?: string;
+    statement?: string;
+    confidence?: number;
+    pinned?: boolean;
+    archived?: boolean;
+  },
+): Promise<void> {
+  await readJson(
+    await fetch(`/api/memory/facts/${factId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }),
+  );
+}
+
+export async function deleteTemporalFact(factId: string): Promise<void> {
+  await readJson(
+    await fetch(`/api/memory/facts/${factId}`, { method: "DELETE" }),
+  );
+}
+
+export async function deleteEpisode(episodeId: string): Promise<void> {
+  await readJson(
+    await fetch(`/api/memory/episodes/${episodeId}`, { method: "DELETE" }),
+  );
+}
+
+export async function submitMemoryFeedback(input: {
+  memoryId: string;
+  turnId?: string | null;
+  verdict: MemoryFeedbackVerdict;
+  note?: string | null;
+}): Promise<void> {
+  await readJson(
+    await fetch("/api/memory/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  );
 }
 
 export async function getThreadSnapshot(

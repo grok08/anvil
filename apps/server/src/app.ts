@@ -6,15 +6,22 @@ import {
   TurnEngine,
   type TurnExecutionHandle,
 } from "@anvil/engine";
+import type { MemoryStore } from "@anvil/memory";
 import { DEFAULT_CHAT_MODEL, type ModelGateway } from "@anvil/models";
 import {
+  CreateMemoryFeedbackRequestSchema,
+  CreateTemporalFactRequestSchema,
   CreateThreadRequestSchema,
   ForkThreadRequestSchema,
   InterruptTurnRequestSchema,
+  MemoryInspectorSnapshotSchema,
   RevertThreadRequestSchema,
   serializeTurnEvent,
   StartTurnRequestSchema,
   SteerTurnRequestSchema,
+  UpdateTemporalFactRequestSchema,
+  UpdateThreadMemoryModeRequestSchema,
+  UpdateUserProfileRequestSchema,
   type ProviderQuotaSummary,
   type TurnEvent,
   type TurnItemContent,
@@ -24,6 +31,7 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { streamSSE } from "hono/streaming";
 import { ZodError } from "zod";
+import { SqliteMemoryStore } from "./db/memory-store.ts";
 import type { DagRepository } from "./db/repository.ts";
 
 export interface AnvilServerOptions {
@@ -31,6 +39,7 @@ export interface AnvilServerOptions {
   engine: TurnEngine;
   gateway: ModelGateway;
   skills: SkillRegistry;
+  memoryStore?: MemoryStore;
   defaultModelId?: string;
   staticDir?: string;
 }
@@ -51,6 +60,7 @@ function persistAndStreamTurn(
   repo: DagRepository,
   handle: TurnExecutionHandle,
   onEvent?: (event: TurnEvent) => Promise<void>,
+  onCompleted?: (result: Awaited<TurnExecutionHandle["done"]>) => void,
 ): Promise<void> {
   return (async () => {
     let seq = 0;
@@ -110,6 +120,9 @@ function persistAndStreamTurn(
         case "source/registered":
           repo.insertTurnSource(event.turnId, event.source);
           break;
+        case "memory/applied":
+          repo.insertTurnMemoryCitations(event.turnId, event.citations);
+          break;
         case "turn/completed":
           for (const itemId of itemBuffers.keys()) {
             flushItem(itemId);
@@ -131,20 +144,39 @@ function persistAndStreamTurn(
       }
     }
 
-    await handle.done;
+    const result = await handle.done;
+    onCompleted?.(result);
   })();
 }
 
 export function createAnvilServerApp(options: AnvilServerOptions): Hono {
   const { repo, engine, gateway, skills } = options;
+  const memoryStore = options.memoryStore ?? new SqliteMemoryStore(repo);
   const defaultModelId = options.defaultModelId ?? DEFAULT_CHAT_MODEL;
   const app = new Hono();
+  const threadPassiveContextHash = new Map<string, string>();
+  const pendingExtractionsByUser = new Map<string, Set<Promise<unknown>>>();
+
+  const trackExtraction = (userId: string, promise: Promise<unknown>): void => {
+    let set = pendingExtractionsByUser.get(userId);
+    if (!set) {
+      set = new Set();
+      pendingExtractionsByUser.set(userId, set);
+    }
+    set.add(promise);
+    void promise.finally(() => {
+      set?.delete(promise);
+      if (set && set.size === 0) {
+        pendingExtractionsByUser.delete(userId);
+      }
+    });
+  };
 
   app.use(
     "/api/*",
     cors({
       origin: "*",
-      allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
+      allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
       allowHeaders: ["Content-Type"],
     }),
   );
@@ -264,6 +296,9 @@ export function createAnvilServerApp(options: AnvilServerOptions): Hono {
     const modelId = body.modelId ?? defaultModelId;
     const handle = engine.runTurn({
       threadId,
+      userId: thread.userId,
+      memoryMode: thread.memoryMode,
+      lastPassiveContextHash: threadPassiveContextHash.get(threadId),
       clientMessageId: body.clientMessageId,
       input: body.input,
       history,
@@ -288,15 +323,27 @@ export function createAnvilServerApp(options: AnvilServerOptions): Hono {
         void engine.interruptTurn(threadId, handle.turnId);
       });
 
-      await persistAndStreamTurn(repo, handle, async (event) => {
-        if (clientDisconnected) {
-          return;
-        }
-        await stream.writeSSE({
-          event: "turn-event",
-          data: serializeTurnEvent(event),
-        });
-      });
+      await persistAndStreamTurn(
+        repo,
+        handle,
+        async (event) => {
+          if (clientDisconnected) {
+            return;
+          }
+          await stream.writeSSE({
+            event: "turn-event",
+            data: serializeTurnEvent(event),
+          });
+        },
+        (result) => {
+          if (result.passiveContextHash) {
+            threadPassiveContextHash.set(threadId, result.passiveContextHash);
+          }
+          if (result.memoryExtractionPromise) {
+            trackExtraction(thread.userId, result.memoryExtractionPromise);
+          }
+        },
+      );
     });
   });
 
@@ -312,6 +359,9 @@ export function createAnvilServerApp(options: AnvilServerOptions): Hono {
 
     const handle = await engine.steerTurn({
       threadId,
+      userId: thread.userId,
+      memoryMode: thread.memoryMode,
+      lastPassiveContextHash: threadPassiveContextHash.get(threadId),
       expectedTurnId: body.expectedTurnId,
       clientMessageId: body.clientMessageId,
       input: body.input,
@@ -335,15 +385,27 @@ export function createAnvilServerApp(options: AnvilServerOptions): Hono {
         void engine.interruptTurn(threadId, handle.turnId);
       });
 
-      await persistAndStreamTurn(repo, handle, async (event) => {
-        if (clientDisconnected) {
-          return;
-        }
-        await stream.writeSSE({
-          event: "turn-event",
-          data: serializeTurnEvent(event),
-        });
-      });
+      await persistAndStreamTurn(
+        repo,
+        handle,
+        async (event) => {
+          if (clientDisconnected) {
+            return;
+          }
+          await stream.writeSSE({
+            event: "turn-event",
+            data: serializeTurnEvent(event),
+          });
+        },
+        (result) => {
+          if (result.passiveContextHash) {
+            threadPassiveContextHash.set(threadId, result.passiveContextHash);
+          }
+          if (result.memoryExtractionPromise) {
+            trackExtraction(thread.userId, result.memoryExtractionPromise);
+          }
+        },
+      );
     });
   });
 
@@ -396,6 +458,157 @@ export function createAnvilServerApp(options: AnvilServerOptions): Hono {
         400,
       );
     }
+  });
+
+  app.patch("/api/threads/:threadId/memory-mode", async (c) => {
+    const threadId = c.req.param("threadId");
+    const body = UpdateThreadMemoryModeRequestSchema.parse(await c.req.json());
+    const updated = repo.updateThreadMemoryMode(threadId, body.memoryMode);
+    if (!updated) {
+      return c.json({ error: "NotFound", message: "Thread not found" }, 404);
+    }
+    return c.json({ thread: updated });
+  });
+
+  app.get("/api/memory", async (c) => {
+    const userId = c.req.query("userId")?.trim() || "local";
+    const waitParam = c.req.query("wait");
+    if (waitParam === "1" || waitParam === "true") {
+      const pending = pendingExtractionsByUser.get(userId);
+      if (pending && pending.size > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled(Array.from(pending)),
+            new Promise<void>((resolveWait) => {
+              timer = setTimeout(resolveWait, 10_000);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+        }
+      }
+    }
+
+    const [profile, facts, episodes, feedback] = await Promise.all([
+      memoryStore.getUserProfile(userId),
+      memoryStore.listFacts(userId),
+      memoryStore.listEpisodes(userId),
+      memoryStore.listFeedback(userId),
+    ]);
+
+    const snapshot = MemoryInspectorSnapshotSchema.parse({
+      profile,
+      facts,
+      episodes: episodes.map(({ embedding: _embedding, ...meta }) => meta),
+      feedback,
+    });
+    return c.json(snapshot);
+  });
+
+  app.put("/api/memory/profile", async (c) => {
+    const userId = c.req.query("userId")?.trim() || "local";
+    const body = UpdateUserProfileRequestSchema.parse(await c.req.json());
+    const current = await memoryStore.getUserProfile(userId);
+    const updated = await memoryStore.upsertUserProfile({
+      userId,
+      customInstructions: body.customInstructions ?? current.customInstructions,
+      expertiseMap: body.expertiseMap ?? current.expertiseMap,
+      stylePreferences: {
+        ...current.stylePreferences,
+        ...(body.stylePreferences ?? {}),
+      },
+      updatedAt: new Date().toISOString(),
+    });
+    return c.json({ profile: updated });
+  });
+
+  app.post("/api/memory/facts", async (c) => {
+    const userId = c.req.query("userId")?.trim() || "local";
+    const body = CreateTemporalFactRequestSchema.parse(await c.req.json());
+    const result = await memoryStore.upsertFactWithSupersession({
+      userId,
+      bucket: body.bucket,
+      entity: body.entity,
+      statement: body.statement,
+      confidence: body.confidence,
+      pinned: body.pinned,
+    });
+    return c.json(result, 201);
+  });
+
+  app.patch("/api/memory/facts/:factId", async (c) => {
+    const factId = c.req.param("factId");
+    const body = UpdateTemporalFactRequestSchema.parse(await c.req.json());
+    const updated = await memoryStore.updateFact(factId, {
+      bucket: body.bucket,
+      entity: body.entity,
+      statement: body.statement,
+      confidence: body.confidence,
+      pinned: body.pinned,
+      validTo:
+        body.archived === true
+          ? new Date().toISOString()
+          : body.archived === false
+            ? null
+            : undefined,
+    });
+    if (!updated) {
+      return c.json({ error: "NotFound", message: "Memory fact not found" }, 404);
+    }
+    return c.json({ fact: updated });
+  });
+
+  app.delete("/api/memory/facts/:factId", async (c) => {
+    const factId = c.req.param("factId");
+    const deleted = await memoryStore.deleteFact(factId);
+    if (!deleted) {
+      return c.json({ error: "NotFound", message: "Memory fact not found" }, 404);
+    }
+    return c.json({ deleted: true });
+  });
+
+  app.delete("/api/memory/episodes/:episodeId", async (c) => {
+    const episodeId = c.req.param("episodeId");
+    const deleted = await memoryStore.deleteEpisode(episodeId);
+    if (!deleted) {
+      return c.json({ error: "NotFound", message: "Episode not found" }, 404);
+    }
+    return c.json({ deleted: true });
+  });
+
+  app.post("/api/memory/feedback", async (c) => {
+    const userId = c.req.query("userId")?.trim() || "local";
+    const body = CreateMemoryFeedbackRequestSchema.parse(await c.req.json());
+    const feedback = await memoryStore.recordFeedback({
+      userId,
+      memoryId: body.memoryId,
+      turnId: body.turnId ?? null,
+      verdict: body.verdict,
+      note: body.note ?? null,
+    });
+
+    if (body.verdict === "wrong") {
+      const fact = await memoryStore.getFact(body.memoryId);
+      if (fact && fact.validTo === null) {
+        await memoryStore.updateFact(fact.id, {
+          validTo: new Date().toISOString(),
+          pinned: false,
+        });
+      }
+    } else if (body.verdict === "creepy") {
+      const fact = await memoryStore.getFact(body.memoryId);
+      if (fact) {
+        await memoryStore.updateFact(fact.id, {
+          confidence: Math.max(0.5, Math.round((fact.confidence - 0.15) * 100) / 100),
+          pinned: false,
+        });
+      }
+    }
+
+    return c.json({ feedback }, 201);
   });
 
   if (options.staticDir && existsSync(options.staticDir)) {

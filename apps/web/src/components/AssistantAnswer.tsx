@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
 import type {
+  MemoryBucket,
+  MemoryCitation,
   RouteDecision,
   SourceRecord,
   TokenUsage,
@@ -10,6 +12,7 @@ import type {
 import { code } from "@streamdown/code";
 import { math } from "@streamdown/math";
 import {
+  Brain,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -25,12 +28,20 @@ import { WorkTimeline } from "./WorkTimeline.tsx";
 
 const STREAMDOWN_PLUGINS = { code, math };
 
+const MEMORY_BUCKET_BADGE: Record<MemoryBucket, string> = {
+  SAVED_MEMORY: "Saved",
+  GENERAL_MEMORY: "Memory",
+  PAST_CONVERSATION: "Past chat",
+  CUSTOM_INSTRUCTIONS: "Profile",
+};
+
 export interface AssistantAnswerProps {
   turnId: string;
   text: string;
   reasoningText: string;
   toolOutputText?: string;
   sources?: readonly SourceRecord[];
+  memoryCitations?: readonly MemoryCitation[];
   stage?: TurnStage | null;
   route?: RouteDecision | null;
   status: TurnStatus;
@@ -38,6 +49,7 @@ export interface AssistantAnswerProps {
   error?: TurnError | null;
   branchInfo?: BranchInfo;
   isStreaming: boolean;
+  onInspectMemory?: (memoryId: string, turnId: string) => void;
   onSelectBranch?: (siblingTurnId: string) => void;
   onBranchFromHere?: (turnId: string) => void;
   onForkThread?: (turnId: string) => void;
@@ -49,6 +61,7 @@ export function AssistantAnswer({
   reasoningText,
   toolOutputText,
   sources = [],
+  memoryCitations = [],
   stage,
   route,
   status,
@@ -56,6 +69,7 @@ export function AssistantAnswer({
   error,
   branchInfo,
   isStreaming,
+  onInspectMemory,
   onSelectBranch,
   onBranchFromHere,
   onForkThread,
@@ -167,6 +181,29 @@ export function AssistantAnswer({
         highlightedSourceId={highlightedSourceId}
         onToggle={() => setSourcesOpen((prev) => !prev)}
       />
+
+      {memoryCitations.length > 0 && (
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+            <Brain className="h-3 w-3 text-amber-500" />
+            Memory applied:
+          </span>
+          {memoryCitations.map((citation) => (
+            <button
+              key={`${citation.memoryId}-${citation.bucket}`}
+              type="button"
+              onClick={() => onInspectMemory?.(citation.memoryId, turnId)}
+              title={`${citation.bucket}: ${citation.summary}`}
+              className="inline-flex max-w-[260px] items-center gap-1.5 rounded-full border border-border/80 bg-card/75 px-2 py-0.5 text-[11px] text-foreground/85 transition-colors hover:border-amber-500/50 hover:bg-accent"
+            >
+              <span className="shrink-0 rounded bg-amber-500/15 px-1 py-0.25 text-[9px] font-semibold uppercase tracking-wide text-amber-500">
+                {MEMORY_BUCKET_BADGE[citation.bucket]}
+              </span>
+              <span className="truncate">{citation.summary}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {status === "interrupted" && !isStreaming && (
         <div className="mt-2.5 inline-flex items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-xs text-amber-500">

@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import type { ConversationMessage } from "@anvil/engine";
 import {
   ItemDisplayRoleSchema,
+  MemoryBucketSchema,
   RouteDecisionSchema,
   SourceKindSchema,
   ThreadMemoryModeSchema,
@@ -13,6 +14,7 @@ import {
   TurnItemKindSchema,
   TurnStatusSchema,
   type ItemDisplayRole,
+  type MemoryCitation,
   type RouteDecision,
   type SourceRecord,
   type ThreadMemoryMode,
@@ -32,6 +34,7 @@ import * as schema from "./schema.ts";
 import {
   threadsTable,
   turnItemsTable,
+  turnMemoryCitationsTable,
   turnSourcesTable,
   turnsTable,
 } from "./schema.ts";
@@ -89,6 +92,57 @@ CREATE TABLE IF NOT EXISTS turn_sources (
   kind TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_turn_sources_turn_num ON turn_sources(turn_id, source_num);
+CREATE TABLE IF NOT EXISTS turn_memory_citations (
+  id TEXT PRIMARY KEY,
+  turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  memory_id TEXT NOT NULL,
+  bucket TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  confidence REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_mem_citations_turn_seq ON turn_memory_citations(turn_id, seq);
+CREATE TABLE IF NOT EXISTS user_profiles (
+  user_id TEXT PRIMARY KEY,
+  custom_instructions TEXT NOT NULL DEFAULT '',
+  expertise_map_json TEXT NOT NULL DEFAULT '{}',
+  style_preferences_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS temporal_facts (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'local',
+  bucket TEXT NOT NULL,
+  entity TEXT NOT NULL,
+  statement TEXT NOT NULL,
+  confidence REAL NOT NULL,
+  valid_from TEXT NOT NULL,
+  valid_to TEXT,
+  superseded_by_id TEXT,
+  source_turn_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_temporal_facts_user_valid ON temporal_facts(user_id, valid_from);
+CREATE TABLE IF NOT EXISTS episodic_summaries (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'local',
+  thread_id TEXT NOT NULL,
+  topic_tags_json TEXT NOT NULL DEFAULT '[]',
+  summary TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  embedding_blob BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_episodic_summaries_user_created ON episodic_summaries(user_id, created_at);
+CREATE TABLE IF NOT EXISTS memory_feedback (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'local',
+  memory_id TEXT NOT NULL,
+  turn_id TEXT,
+  verdict TEXT NOT NULL,
+  note TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_feedback_user_created ON memory_feedback(user_id, created_at);
 `;
 
 export class DagRepository {
@@ -187,6 +241,23 @@ export class DagRepository {
     }
     this.db.delete(threadsTable).where(eq(threadsTable.id, threadId)).run();
     return true;
+  }
+
+  updateThreadMemoryMode(
+    threadId: string,
+    memoryMode: ThreadMemoryMode,
+  ): ThreadSummary | undefined {
+    const existing = this.getThread(threadId);
+    if (!existing) {
+      return undefined;
+    }
+    const now = new Date().toISOString();
+    this.db
+      .update(threadsTable)
+      .set({ memoryMode, updatedAt: now })
+      .where(eq(threadsTable.id, threadId))
+      .run();
+    return this.getThread(threadId);
   }
 
   createTurn(input: {
@@ -305,6 +376,27 @@ export class DagRepository {
       .run();
   }
 
+  insertTurnMemoryCitations(
+    turnId: string,
+    citations: readonly MemoryCitation[],
+  ): void {
+    for (let i = 0; i < citations.length; i += 1) {
+      const citation = citations[i]!;
+      this.db
+        .insert(turnMemoryCitationsTable)
+        .values({
+          id: newId("tmc"),
+          turnId,
+          seq: i,
+          memoryId: citation.memoryId,
+          bucket: citation.bucket,
+          summary: citation.summary,
+          confidence: citation.confidence,
+        })
+        .run();
+    }
+  }
+
   getThreadSnapshot(threadId: string): ThreadSnapshot | undefined {
     const thread = this.getThread(threadId);
     if (!thread) {
@@ -320,6 +412,7 @@ export class DagRepository {
 
     const itemsByTurn = new Map<string, TurnItemRecord[]>();
     const sourcesByTurn = new Map<string, SourceRecord[]>();
+    const memoryCitationsByTurn = new Map<string, MemoryCitation[]>();
 
     for (const turnRow of turnRows) {
       const itemRows = this.db
@@ -362,6 +455,23 @@ export class DagRepository {
           kind: SourceKindSchema.parse(src.kind),
         })),
       );
+
+      const citationRows = this.db
+        .select()
+        .from(turnMemoryCitationsTable)
+        .where(eq(turnMemoryCitationsTable.turnId, turnRow.id))
+        .orderBy(asc(turnMemoryCitationsTable.seq))
+        .all();
+
+      memoryCitationsByTurn.set(
+        turnRow.id,
+        citationRows.map((row) => ({
+          memoryId: row.memoryId,
+          bucket: MemoryBucketSchema.parse(row.bucket),
+          summary: row.summary,
+          confidence: row.confidence,
+        })),
+      );
     }
 
     const turns: TurnRecord[] = turnRows.map((row) => ({
@@ -385,6 +495,7 @@ export class DagRepository {
       completedAt: row.completedAt,
       items: itemsByTurn.get(row.id) ?? [],
       sources: sourcesByTurn.get(row.id) ?? [],
+      memoryCitations: memoryCitationsByTurn.get(row.id) ?? [],
     }));
 
     const activePathTurnIds = this.computeAncestorPath(
@@ -551,6 +662,10 @@ export class DagRepository {
 
       for (const src of oldTurn.sources) {
         this.insertTurnSource(copiedTurnId, src);
+      }
+
+      if (oldTurn.memoryCitations.length > 0) {
+        this.insertTurnMemoryCitations(copiedTurnId, oldTurn.memoryCitations);
       }
 
       lastCopiedTurnId = copiedTurnId;

@@ -1,19 +1,23 @@
 import {
   createAdaptiveRouter,
+  createModelBackedMemoryCurator,
   TurnEngine,
   type ConversationMessage,
   type TurnResearcher,
   type TurnRouter,
 } from "@anvil/engine";
+import { InMemoryStore } from "@anvil/memory";
 import {
   DEFAULT_CHAT_MODEL,
   createModelGateway,
   type ModelGateway,
 } from "@anvil/models";
 import {
+  createDefaultUserProfile,
   DEFAULT_EXPERIMENT_FLAGS,
   RAW_BASELINE_FLAGS,
   type ExperimentFlags,
+  type MemoryCitation,
   type SourceRecord,
 } from "@anvil/protocol";
 import {
@@ -161,6 +165,39 @@ export function createRawModelExecutor(
   };
 }
 
+function seedEvalMemoryStore(evalCase: EvalCase, userId: string): InMemoryStore {
+  const store = new InMemoryStore();
+  if (evalCase.seedProfile) {
+    const base = createDefaultUserProfile(userId);
+    store.upsertUserProfile({
+      userId,
+      customInstructions:
+        evalCase.seedProfile.customInstructions ?? base.customInstructions,
+      expertiseMap: {
+        ...base.expertiseMap,
+        ...(evalCase.seedProfile.expertiseMap ?? {}),
+      },
+      stylePreferences: {
+        ...base.stylePreferences,
+        ...(evalCase.seedProfile.stylePreferences ?? {}),
+      },
+      updatedAt: evalCase.seedProfile.updatedAt ?? base.updatedAt,
+    });
+  }
+
+  if (evalCase.seedFacts) {
+    evalCase.seedFacts.forEach((fact, index) => {
+      store.insertFact({
+        id: `seed_${evalCase.id}_${index + 1}`,
+        userId,
+        ...fact,
+      });
+    });
+  }
+
+  return store;
+}
+
 export function createAnvilEngineExecutor(options: {
   gateway: ModelGateway;
   skills: SkillRegistry;
@@ -173,20 +210,33 @@ export function createAnvilEngineExecutor(options: {
     options.researcher !== undefined
       ? options.researcher
       : createResearchPipelineFromEnv();
-  const engine = new TurnEngine({
-    gateway: options.gateway,
-    skills: options.skills,
-    router,
-    researcher,
-  });
 
   return async ({ evalCase, modelId, flags, sessionId }) => {
+    const userId = `eval_user_${evalCase.id}`;
+    const store = seedEvalMemoryStore(evalCase, userId);
+    const memory = createModelBackedMemoryCurator({
+      store,
+      gateway: options.gateway,
+      extractorModelId: modelId,
+    });
+
+    const engine = new TurnEngine({
+      gateway: options.gateway,
+      skills: options.skills,
+      router,
+      researcher,
+      memory,
+    });
+
     const history: ConversationMessage[] = [];
     const responses: TurnResponseRecord[] = [];
 
     for (const prompt of evalCase.turns) {
       const handle = engine.runTurn({
         threadId: sessionId,
+        userId,
+        memoryMode: "full",
+        awaitMemoryExtraction: true,
         input: prompt,
         history,
         modelId,
@@ -194,9 +244,12 @@ export function createAnvilEngineExecutor(options: {
       });
 
       const registeredSources: SourceRecord[] = [];
+      const memoryCitations: MemoryCitation[] = [];
       for await (const event of handle.events) {
         if (event.type === "source/registered") {
           registeredSources.push(event.source);
+        } else if (event.type === "memory/applied") {
+          memoryCitations.push(...event.citations);
         }
       }
 
@@ -236,6 +289,7 @@ export function createAnvilEngineExecutor(options: {
           registeredSources.length,
         ),
         sources: registeredSources.length > 0 ? registeredSources : undefined,
+        memoryCitations: memoryCitations.length > 0 ? memoryCitations : undefined,
       });
     }
 

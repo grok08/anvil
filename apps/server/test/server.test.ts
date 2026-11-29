@@ -4,14 +4,17 @@ import {
   type ModelStreamChunk,
   type ModelStreamExecutor,
 } from "@anvil/engine";
+import { createMemoryCurator } from "@anvil/memory";
 import { createModelGateway } from "@anvil/models";
 import {
+  MemoryInspectorSnapshotSchema,
   parseTurnEventLine,
   ThreadSnapshotSchema,
   type TurnEvent,
 } from "@anvil/protocol";
 import { createBuiltinSkillRegistry } from "@anvil/skills";
 import { createAnvilServerApp } from "../src/app.ts";
+import { SqliteMemoryStore } from "../src/db/memory-store.ts";
 import { DagRepository } from "../src/db/repository.ts";
 
 async function readSseTurnEvents(response: Response): Promise<TurnEvent[]> {
@@ -31,12 +34,15 @@ async function readSseTurnEvents(response: Response): Promise<TurnEvent[]> {
 
 describe("@anvil/server", () => {
   let repo: DagRepository;
+  let memoryStore: SqliteMemoryStore;
   let server: ReturnType<typeof Bun.serve>;
   let baseUrl: string;
   let pauseFirstSteerStream = false;
 
   beforeAll(async () => {
     repo = new DagRepository(":memory:");
+    memoryStore = new SqliteMemoryStore(repo);
+    const memory = createMemoryCurator({ store: memoryStore });
     const gateway = createModelGateway({
       openCodeGo: {
         apiKey: "test-key",
@@ -81,6 +87,7 @@ describe("@anvil/server", () => {
     const engine = new TurnEngine({
       gateway,
       skills,
+      memory,
       researcher: {
         providerName: "stub-search",
         async research(req) {
@@ -121,6 +128,7 @@ describe("@anvil/server", () => {
       engine,
       gateway,
       skills,
+      memoryStore,
     });
 
     server = Bun.serve({
@@ -310,5 +318,176 @@ describe("@anvil/server", () => {
     expect(snap.turns[0]!.sources).toHaveLength(1);
     expect(snap.turns[0]!.sources[0]!.url).toBe("https://bun.com/blog/bun-v1.4");
     expect(snap.turns[0]!.items.some((i) => i.kind === "webSearch")).toBe(true);
+  });
+
+  test("persists Memory Inspector CRUD, supersession timeline, thread memoryMode, and turn memoryCitations", async () => {
+    // 1. Update profile
+    const profRes = await fetch(`${baseUrl}/api/memory/profile`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        customInstructions: "Always use metric units (km, °C).",
+        expertiseMap: { typescript: "expert" },
+        stylePreferences: { units: "metric", conciseness: "terse" },
+      }),
+    });
+    expect(profRes.status).toBe(200);
+
+    // 2. Create two facts on the same entity -> second supersedes first
+    const fact1Res = await fetch(`${baseUrl}/api/memory/facts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bucket: "SAVED_MEMORY",
+        entity: "primary_editor",
+        statement: "Primary code editor is VS Code.",
+        confidence: 0.95,
+      }),
+    });
+    expect(fact1Res.status).toBe(201);
+    const fact1Body = (await fact1Res.json()) as { fact: { id: string } };
+
+    const fact2Res = await fetch(`${baseUrl}/api/memory/facts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bucket: "SAVED_MEMORY",
+        entity: "primary_editor",
+        statement: "Primary code editor is Zed.",
+        confidence: 0.97,
+        pinned: true,
+      }),
+    });
+    expect(fact2Res.status).toBe(201);
+    const fact2Body = (await fact2Res.json()) as {
+      fact: { id: string };
+      supersededIds: string[];
+    };
+    expect(fact2Body.supersededIds).toEqual([fact1Body.fact.id]);
+
+    // 3. Insert an episode directly and verify round-trip + delete
+    memoryStore.insertEpisode({
+      id: "epi_srv_1",
+      userId: "local",
+      threadId: "thr_past",
+      topicTags: ["sqlite", "anvil"],
+      summary: "Discussed SQLite WAL pragmas for Anvil.",
+      createdAt: "2026-11-28T00:00:00.000Z",
+      embedding: new Float32Array([0.5, 0.5, 0.707]),
+    });
+
+    const memSnap = MemoryInspectorSnapshotSchema.parse(
+      await (await fetch(`${baseUrl}/api/memory`)).json(),
+    );
+    expect(memSnap.profile.stylePreferences.units).toBe("metric");
+    expect(memSnap.facts).toHaveLength(2);
+    expect(memSnap.facts.find((f) => f.id === fact1Body.fact.id)?.supersededById).toBe(
+      fact2Body.fact.id,
+    );
+    expect(memSnap.episodes).toHaveLength(1);
+
+    // 4. Run a turn in full mode -> emits and persists memory/applied
+    const threadRes = await fetch(`${baseUrl}/api/threads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Memory test" }),
+    });
+    const { thread } = (await threadRes.json()) as { thread: { id: string } };
+
+    const turnRes = await fetch(`${baseUrl}/api/threads/${thread.id}/turns`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        input: "How do I enable format-on-save in my editor settings?",
+      }),
+    });
+    expect(turnRes.status).toBe(200);
+    const events = await readSseTurnEvents(turnRes);
+    expect(events.some((e) => e.type === "memory/applied")).toBe(true);
+
+    const threadSnap = ThreadSnapshotSchema.parse(
+      await (await fetch(`${baseUrl}/api/threads/${thread.id}`)).json(),
+    );
+    expect(
+      threadSnap.turns[0]!.memoryCitations.some((c) => c.summary.includes("Zed")),
+    ).toBe(true);
+
+    // 5. Switch thread to incognito -> suppresses memory/applied
+    const modeRes = await fetch(
+      `${baseUrl}/api/threads/${thread.id}/memory-mode`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ memoryMode: "incognito" }),
+      },
+    );
+    expect(modeRes.status).toBe(200);
+    const incogTurnRes = await fetch(
+      `${baseUrl}/api/threads/${thread.id}/turns`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          input: "How do I enable format-on-save in my editor settings?",
+        }),
+      },
+    );
+    const incogEvents = await readSseTurnEvents(incogTurnRes);
+    expect(incogEvents.some((e) => e.type === "memory/applied")).toBe(false);
+
+    // 6. Feedback: "creepy" reduces confidence + unpins; "wrong" archives; wait=1 sees background extraction
+    const creepyRes = await fetch(`${baseUrl}/api/memory/feedback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        memoryId: fact2Body.fact.id,
+        verdict: "creepy",
+      }),
+    });
+    expect(creepyRes.status).toBe(201);
+    const afterCreepy = memoryStore.getFact(fact2Body.fact.id);
+    expect(afterCreepy?.pinned).toBe(false);
+    expect(afterCreepy?.confidence).toBeLessThan(0.97);
+
+    const fbRes = await fetch(`${baseUrl}/api/memory/feedback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        memoryId: fact2Body.fact.id,
+        verdict: "wrong",
+        note: "Outdated",
+      }),
+    });
+    expect(fbRes.status).toBe(201);
+    const updatedFact2 = memoryStore.getFact(fact2Body.fact.id);
+    expect(updatedFact2?.validTo).toBeTruthy();
+
+    // Background extraction turn in full mode + GET /api/memory?wait=1
+    await fetch(`${baseUrl}/api/threads/${thread.id}/memory-mode`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memoryMode: "full" }),
+    });
+    const relocateRes = await fetch(`${baseUrl}/api/threads/${thread.id}/turns`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        input: "Quick update: I relocated from Chicago to Denver last week.",
+      }),
+    });
+    await readSseTurnEvents(relocateRes);
+    const afterExtractSnap = MemoryInspectorSnapshotSchema.parse(
+      await (await fetch(`${baseUrl}/api/memory?wait=1`)).json(),
+    );
+    expect(
+      afterExtractSnap.facts.some(
+        (f) => f.validTo === null && f.statement.includes("Denver"),
+      ),
+    ).toBe(true);
+
+    const delEpRes = await fetch(`${baseUrl}/api/memory/episodes/epi_srv_1`, {
+      method: "DELETE",
+    });
+    expect(delEpRes.status).toBe(200);
   });
 });

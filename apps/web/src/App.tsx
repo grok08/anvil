@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  MemoryCitation,
+  MemoryInspectorSnapshot,
   ModelProfile,
   ProviderQuotaSummary,
   RouteDecision,
   SkillSummary,
   SourceRecord,
+  ThreadMemoryMode,
   ThreadSnapshot,
   ThreadSummary,
   TokenUsage,
@@ -31,8 +34,12 @@ import {
   X,
 } from "lucide-react";
 import {
+  createTemporalFact,
   createThread,
+  deleteEpisode,
+  deleteTemporalFact,
   deleteThread,
+  fetchMemorySnapshot,
   fetchModels,
   forkThread,
   getThreadSnapshot,
@@ -41,8 +48,13 @@ import {
   revertThread,
   steerTurnStream,
   streamTurn,
+  submitMemoryFeedback,
+  updateTemporalFact,
+  updateThreadMemoryMode,
+  updateUserProfile,
 } from "./api/client.ts";
 import { AssistantAnswer } from "./components/AssistantAnswer.tsx";
+import { MemoryInspector } from "./components/MemoryInspector.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { TopBar } from "./components/TopBar.tsx";
 import {
@@ -59,6 +71,7 @@ interface LiveTurnState {
   assistantText: string;
   toolOutputText: string;
   sources: SourceRecord[];
+  memoryCitations: MemoryCitation[];
   stage: TurnStage | null;
   route: RouteDecision | null;
   status: TurnStatus;
@@ -73,6 +86,7 @@ interface DisplayTurn {
   assistantText: string;
   toolOutputText: string;
   sources: SourceRecord[];
+  memoryCitations: MemoryCitation[];
   stage: TurnStage | null;
   route: RouteDecision | null;
   status: TurnStatus;
@@ -114,6 +128,15 @@ function extractTextFromAppend(message: AppendMessage): string {
 
 export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [memoryInspectorOpen, setMemoryInspectorOpen] = useState(false);
+  const [highlightedMemoryId, setHighlightedMemoryId] = useState<string | null>(
+    null,
+  );
+  const [inspectedTurnId, setInspectedTurnId] = useState<string | null>(null);
+  const [memorySnapshot, setMemorySnapshot] =
+    useState<MemoryInspectorSnapshot | null>(null);
+  const [defaultMemoryMode, setDefaultMemoryMode] =
+    useState<ThreadMemoryMode>("full");
   const [darkMode, setDarkMode] = useState(true);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
@@ -194,6 +217,17 @@ export function App() {
     }
   }, [liveTurn?.assistantText, liveTurn?.reasoningText, snapshot?.activePathTurnIds.length, scrollToBottom]);
 
+  const refreshMemorySnapshot = useCallback(
+    async (options?: { waitForExtraction?: boolean }) => {
+      try {
+        setMemorySnapshot(await fetchMemorySnapshot(options));
+      } catch {
+        // keep existing memory snapshot on transient error
+      }
+    },
+    [],
+  );
+
   const refreshThreadsAndSnapshot = useCallback(
     async (threadIdToLoad?: string | null) => {
       const updatedThreads = await listThreads();
@@ -206,22 +240,27 @@ export function App() {
       } else {
         setSnapshot(null);
       }
+      void refreshMemorySnapshot();
     },
-    [activeThreadId],
+    [activeThreadId, refreshMemorySnapshot],
   );
 
   useEffect(() => {
     void (async () => {
       try {
-        const [meta, existingThreads] = await Promise.all([
+        const [meta, existingThreads, memSnap] = await Promise.all([
           fetchModels(),
           listThreads(),
+          fetchMemorySnapshot().catch(() => null),
         ]);
         setModels(meta.models);
         setSelectedModelId(meta.defaultModelId);
         setSkills(meta.skills);
         setQuota(meta.quota);
         setThreads(existingThreads);
+        if (memSnap) {
+          setMemorySnapshot(memSnap);
+        }
         if (existingThreads[0]) {
           setActiveThreadId(existingThreads[0].id);
           setSnapshot(await getThreadSnapshot(existingThreads[0].id));
@@ -235,6 +274,7 @@ export function App() {
   const handleSelectThread = useCallback(async (threadId: string) => {
     setBannerError(null);
     setBranchParentTurnId(null);
+    setInspectedTurnId(null);
     setActiveThreadId(threadId);
     setLiveTurn(null);
     setSnapshot(await getThreadSnapshot(threadId));
@@ -244,11 +284,34 @@ export function App() {
   const handleCreateThread = useCallback(async () => {
     setBannerError(null);
     setBranchParentTurnId(null);
+    setInspectedTurnId(null);
     setLiveTurn(null);
-    const created = await createThread();
+    const created = await createThread(undefined, defaultMemoryMode);
     setActiveThreadId(created.id);
     await refreshThreadsAndSnapshot(created.id);
-  }, [refreshThreadsAndSnapshot]);
+  }, [defaultMemoryMode, refreshThreadsAndSnapshot]);
+
+  const handleChangeMemoryMode = useCallback(
+    async (mode: ThreadMemoryMode) => {
+      setDefaultMemoryMode(mode);
+      if (!activeThreadId) {
+        return;
+      }
+      try {
+        await updateThreadMemoryMode(activeThreadId, mode);
+        await refreshThreadsAndSnapshot(activeThreadId);
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activeThreadId, refreshThreadsAndSnapshot],
+  );
+
+  const handleInspectMemory = useCallback((memoryId: string, turnId: string) => {
+    setHighlightedMemoryId(memoryId);
+    setInspectedTurnId(turnId);
+    setMemoryInspectorOpen(true);
+  }, []);
 
   const handleDeleteThread = useCallback(
     async (threadId: string) => {
@@ -317,6 +380,7 @@ export function App() {
         assistantText: "",
         toolOutputText: "",
         sources: [],
+        memoryCitations: [],
         stage: "routing",
         route: null,
         status: "running",
@@ -332,10 +396,14 @@ export function App() {
         }
         completedHandled = true;
         setIsStreaming(false);
+        setInspectedTurnId(null);
         void refreshThreadsAndSnapshot(threadId).then(() => {
           if (isCurrent()) {
             setLiveTurn(null);
           }
+          // Non-blocking second fetch waits for background preference extraction
+          // so newly learned facts/episodes appear automatically in Memory Inspector.
+          void refreshMemorySnapshot({ waitForExtraction: true });
         });
       };
 
@@ -386,6 +454,16 @@ export function App() {
                 };
               });
               break;
+            case "memory/applied":
+              setLiveTurn((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      memoryCitations: event.citations,
+                    }
+                  : prev,
+              );
+              break;
             case "turn/completed":
               scheduler.drainBefore(() => {
                 if (!isCurrent()) {
@@ -419,7 +497,7 @@ export function App() {
         finishTurnUi();
       }
     },
-    [refreshThreadsAndSnapshot],
+    [refreshMemorySnapshot, refreshThreadsAndSnapshot],
   );
 
   const handleSubmitPrompt = useCallback(
@@ -450,7 +528,7 @@ export function App() {
 
       let threadId = activeThreadId;
       if (!threadId) {
-        const created = await createThread();
+        const created = await createThread(undefined, defaultMemoryMode);
         threadId = created.id;
         setActiveThreadId(threadId);
       }
@@ -472,6 +550,7 @@ export function App() {
     [
       activeThreadId,
       branchParentTurnId,
+      defaultMemoryMode,
       isStreaming,
       runStreamLoop,
       selectedModelId,
@@ -508,6 +587,7 @@ export function App() {
           .map((item) => item.content.text)
           .join(""),
         sources: turn.sources,
+        memoryCitations: turn.memoryCitations ?? [],
         stage: null,
         route: turn.route,
         status: turn.status,
@@ -524,6 +604,7 @@ export function App() {
         assistantText: liveTurn.assistantText,
         toolOutputText: liveTurn.toolOutputText,
         sources: liveTurn.sources,
+        memoryCitations: liveTurn.memoryCitations,
         stage: liveTurn.stage,
         route: liveTurn.route,
         status: liveTurn.status,
@@ -647,6 +728,23 @@ export function App() {
     </div>
   );
 
+  const activeMemoryMode: ThreadMemoryMode =
+    snapshot?.thread.memoryMode ?? defaultMemoryMode;
+  const activeMemoryCount = useMemo(
+    () =>
+      (memorySnapshot?.facts ?? []).filter(
+        (fact) => fact.validTo === null && fact.supersededById === null,
+      ).length,
+    [memorySnapshot],
+  );
+  const latestTurn = displayTurns.at(-1) ?? null;
+  const inspectedTurn =
+    (inspectedTurnId
+      ? displayTurns.find((turn) => turn.id === inspectedTurnId)
+      : null) ?? latestTurn;
+  const isViewingLatestTurn =
+    !inspectedTurn || !latestTurn || inspectedTurn.id === latestTurn.id;
+
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -667,6 +765,13 @@ export function App() {
             models={models}
             selectedModelId={selectedModelId}
             onSelectModel={setSelectedModelId}
+            memoryMode={activeMemoryMode}
+            onChangeMemoryMode={(mode) => void handleChangeMemoryMode(mode)}
+            memoryInspectorOpen={memoryInspectorOpen}
+            activeMemoryCount={activeMemoryCount}
+            onToggleMemoryInspector={() =>
+              setMemoryInspectorOpen((prev) => !prev)
+            }
             quota={quota}
             darkMode={darkMode}
             onToggleTheme={() => setDarkMode((prev) => !prev)}
@@ -750,6 +855,7 @@ export function App() {
                             reasoningText={turn.reasoningText}
                             toolOutputText={turn.toolOutputText}
                             sources={turn.sources}
+                            memoryCitations={turn.memoryCitations}
                             stage={turn.stage}
                             route={turn.route}
                             status={turn.status}
@@ -757,6 +863,7 @@ export function App() {
                             error={turn.error}
                             branchInfo={branchInfo}
                             isStreaming={turn.isLive && isStreaming}
+                            onInspectMemory={handleInspectMemory}
                             onSelectBranch={handleSelectBranch}
                             onBranchFromHere={(id) => setBranchParentTurnId(id)}
                             onForkThread={handleForkThread}
@@ -790,6 +897,40 @@ export function App() {
             )}
           </ThreadPrimitive.Root>
         </main>
+
+        <MemoryInspector
+          open={memoryInspectorOpen}
+          snapshot={memorySnapshot}
+          activeTurnCitations={inspectedTurn?.memoryCitations ?? []}
+          activeTurnId={inspectedTurn?.id ?? null}
+          isViewingLatestTurn={isViewingLatestTurn}
+          highlightedMemoryId={highlightedMemoryId}
+          onClose={() => setMemoryInspectorOpen(false)}
+          onSaveProfile={async (patch) => {
+            await updateUserProfile(patch);
+            await refreshMemorySnapshot();
+          }}
+          onCreateFact={async (input) => {
+            await createTemporalFact(input);
+            await refreshMemorySnapshot();
+          }}
+          onUpdateFact={async (factId, patch) => {
+            await updateTemporalFact(factId, patch);
+            await refreshMemorySnapshot();
+          }}
+          onDeleteFact={async (factId) => {
+            await deleteTemporalFact(factId);
+            await refreshMemorySnapshot();
+          }}
+          onDeleteEpisode={async (episodeId) => {
+            await deleteEpisode(episodeId);
+            await refreshMemorySnapshot();
+          }}
+          onFeedback={async (input) => {
+            await submitMemoryFeedback(input);
+            await refreshMemorySnapshot();
+          }}
+        />
       </div>
     </AssistantRuntimeProvider>
   );

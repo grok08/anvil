@@ -22,6 +22,7 @@ function makeTurn(id: string, parentTurnId: string | null): TurnRecord {
     completedAt: "2026-11-29T00:00:01.000Z",
     items: [],
     sources: [],
+    memoryCitations: [],
   };
 }
 

@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@anvil/engine": "workspace:*",
+    "@anvil/memory": "workspace:*",
     "@anvil/models": "workspace:*",
     "@anvil/protocol": "workspace:*",
     "@anvil/skills": "workspace:*",
