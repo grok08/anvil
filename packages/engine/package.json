@@ -1,0 +1,20 @@
+{
+  "name": "@anvil/engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@anvil/models": "workspace:*",
+    "@anvil/protocol": "workspace:*",
+    "@anvil/skills": "workspace:*",
+    "ai": "^7.0.184",
+    "zod": "^4.6.7"
+  }
+}

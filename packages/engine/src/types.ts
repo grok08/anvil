@@ -1,0 +1,148 @@
+import type {
+  ExperimentFlags,
+  ModelProfile,
+  RouteDecision,
+  SkillSummary,
+  TokenUsage,
+  TurnCompletionStatus,
+  TurnError,
+  TurnEvent,
+  TurnResourceHandle,
+} from "@anvil/protocol";
+import type { LanguageModel } from "ai";
+
+export interface ConversationMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface TurnRouter {
+  route(input: {
+    query: string;
+    history: readonly ConversationMessage[];
+    availableSkills: readonly SkillSummary[];
+    flags: ExperimentFlags;
+  }): Promise<RouteDecision>;
+}
+
+export type ReasoningEffortLevel = "low" | "medium" | "high" | "provider-default";
+
+export type ModelStreamChunk =
+  | { type: "reasoning-delta"; text: string }
+  | { type: "text-delta"; text: string };
+
+export interface ModelStreamUsage {
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cachedInputTokens: number;
+  totalTokens: number;
+  costUsd?: number;
+}
+
+export interface ModelStreamRequest {
+  model: LanguageModel;
+  modelId: string;
+  profile: ModelProfile;
+  system: string;
+  messages: readonly ConversationMessage[];
+  temperature?: number;
+  reasoning?: ReasoningEffortLevel;
+  abortSignal: AbortSignal;
+}
+
+export interface ModelStreamResult {
+  chunks: AsyncIterable<ModelStreamChunk>;
+  getUsage(): Promise<ModelStreamUsage | undefined>;
+}
+
+export type ModelStreamExecutor = (
+  request: ModelStreamRequest,
+) => ModelStreamResult;
+
+export interface RunTurnInput {
+  threadId: string;
+  turnId?: string;
+  clientMessageId?: string;
+  input: string;
+  history?: readonly ConversationMessage[];
+  modelId?: string;
+  flags?: Partial<ExperimentFlags>;
+  memoryPromptBlock?: string;
+  evidencePromptBlock?: string;
+  resources?: readonly TurnResourceHandle[];
+  abortSignal?: AbortSignal;
+}
+
+export interface SteerTurnInput {
+  threadId: string;
+  expectedTurnId: string;
+  turnId?: string;
+  clientMessageId?: string;
+  input: string;
+  history?: readonly ConversationMessage[];
+  modelId?: string;
+  flags?: Partial<ExperimentFlags>;
+  memoryPromptBlock?: string;
+  evidencePromptBlock?: string;
+  resources?: readonly TurnResourceHandle[];
+  abortSignal?: AbortSignal;
+}
+
+export interface TurnExecutionResult {
+  threadId: string;
+  turnId: string;
+  clientMessageId: string;
+  modelId: string;
+  route: RouteDecision;
+  matchedSkillName: string | null;
+  status: TurnCompletionStatus;
+  reasoningText: string;
+  assistantText: string;
+  usage?: TokenUsage;
+  error?: TurnError;
+  ttftMs: number | null;
+  latencyMs: number;
+}
+
+export interface TurnExecutionHandle {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly clientMessageId: string;
+  readonly events: AsyncIterable<TurnEvent>;
+  readonly done: Promise<TurnExecutionResult>;
+}
+
+export class SteerConflictError extends Error {
+  readonly threadId: string;
+  readonly expectedTurnId: string;
+  readonly activeTurnId: string | null;
+
+  constructor(opts: {
+    threadId: string;
+    expectedTurnId: string;
+    activeTurnId: string | null;
+  }) {
+    super(
+      `Cannot steer thread "${opts.threadId}": expected active turn "${opts.expectedTurnId}", found "${opts.activeTurnId ?? "none"}"`,
+    );
+    this.name = "SteerConflictError";
+    this.threadId = opts.threadId;
+    this.expectedTurnId = opts.expectedTurnId;
+    this.activeTurnId = opts.activeTurnId;
+  }
+}
+
+export class ActiveTurnError extends Error {
+  readonly threadId: string;
+  readonly activeTurnId: string;
+
+  constructor(threadId: string, activeTurnId: string) {
+    super(
+      `Thread "${threadId}" already has an active turn ("${activeTurnId}"). Interrupt or steer it first.`,
+    );
+    this.name = "ActiveTurnError";
+    this.threadId = threadId;
+    this.activeTurnId = activeTurnId;
+  }
+}

@@ -15,8 +15,10 @@
     "eval": "bun run src/cli.ts"
   },
   "dependencies": {
+    "@anvil/engine": "workspace:*",
     "@anvil/models": "workspace:*",
     "@anvil/protocol": "workspace:*",
+    "@anvil/skills": "workspace:*",
     "ai": "^7.0.184",
     "zod": "^4.6.7"
   }

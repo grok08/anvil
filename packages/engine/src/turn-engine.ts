@@ -1,0 +1,622 @@
+import {
+  DEFAULT_CHAT_MODEL,
+  createModelGateway,
+  type ModelGateway,
+} from "@anvil/models";
+import {
+  DEFAULT_EXPERIMENT_FLAGS,
+  type EffortTier,
+  type ExperimentFlags,
+  type ModelProfile,
+  type RouteDecision,
+  type TokenUsage,
+  type TurnCompletionStatus,
+  type TurnError,
+  type TurnEvent,
+  type TurnResourceHandle,
+} from "@anvil/protocol";
+import { SkillRegistry, type LoadedSkill } from "@anvil/skills";
+import { streamText, type ModelMessage } from "ai";
+import { AsyncEventQueue } from "./async-queue.ts";
+import { compileTurnPrompt } from "./prompt-compiler.ts";
+import { createHeuristicRouter } from "./router.ts";
+import {
+  ActiveTurnError,
+  SteerConflictError,
+  type ConversationMessage,
+  type ModelStreamChunk,
+  type ModelStreamExecutor,
+  type ModelStreamRequest,
+  type ModelStreamResult,
+  type ModelStreamUsage,
+  type ReasoningEffortLevel,
+  type RunTurnInput,
+  type SteerTurnInput,
+  type TurnExecutionHandle,
+  type TurnExecutionResult,
+  type TurnRouter,
+} from "./types.ts";
+
+export interface TurnEngineOptions {
+  gateway?: ModelGateway;
+  skills?: SkillRegistry;
+  router?: TurnRouter;
+  defaultModelId?: string;
+  defaultFlags?: ExperimentFlags;
+  streamExecutor?: ModelStreamExecutor;
+  idGenerator?: (prefix: string) => string;
+}
+
+interface ActiveTurnRecord {
+  threadId: string;
+  turnId: string;
+  userInput: string;
+  history: readonly ConversationMessage[];
+  modelId: string;
+  flags: ExperimentFlags;
+  abortController: AbortController;
+  stopReason: "interrupted" | "steered" | null;
+  resources: TurnResourceHandle[];
+  done: Promise<TurnExecutionResult>;
+}
+
+function defaultIdGenerator(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
+function isAbortError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === "AbortError") {
+    return true;
+  }
+  if (error instanceof Error && error.name === "AbortError") {
+    return true;
+  }
+  return false;
+}
+
+function resolveReasoningEffort(
+  profile: ModelProfile,
+  effort: EffortTier,
+): ReasoningEffortLevel | undefined {
+  if (!profile.capabilities.nativeReasoning) {
+    return undefined;
+  }
+  if (effort === "instant") {
+    return "low";
+  }
+  if (effort === "grounded") {
+    return "medium";
+  }
+  return "provider-default";
+}
+
+export function createAiSdkStreamExecutor(): ModelStreamExecutor {
+  return (request: ModelStreamRequest): ModelStreamResult => {
+    const messages: ModelMessage[] = request.messages.map((msg) => ({
+      role: msg.role,
+      content: msg.content,
+    }));
+
+    const result = streamText({
+      model: request.model,
+      system: request.system,
+      messages,
+      temperature: request.temperature,
+      reasoning: request.reasoning,
+      abortSignal: request.abortSignal,
+    });
+
+    async function* iterateChunks(): AsyncIterable<ModelStreamChunk> {
+      for await (const part of result.fullStream) {
+        if (part.type === "reasoning-delta" && part.text.length > 0) {
+          yield { type: "reasoning-delta", text: part.text };
+        } else if (part.type === "text-delta" && part.text.length > 0) {
+          yield { type: "text-delta", text: part.text };
+        }
+      }
+    }
+
+    return {
+      chunks: iterateChunks(),
+      async getUsage(): Promise<ModelStreamUsage | undefined> {
+        try {
+          const usage = await result.usage;
+          const inputTokens = usage.inputTokens ?? 0;
+          const outputTokens = usage.outputTokens ?? 0;
+          const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
+          const cachedInputTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
+          const totalTokens = usage.totalTokens ?? inputTokens + outputTokens;
+          return {
+            inputTokens,
+            outputTokens,
+            reasoningTokens,
+            cachedInputTokens,
+            totalTokens,
+          };
+        } catch {
+          return undefined;
+        }
+      },
+    };
+  };
+}
+
+function toTurnError(error: unknown): TurnError {
+  if (error && typeof error === "object") {
+    const maybe = error as {
+      name?: unknown;
+      message?: unknown;
+      retryable?: unknown;
+      errorType?: unknown;
+    };
+    const code =
+      typeof maybe.errorType === "string" && maybe.errorType.length > 0
+        ? maybe.errorType
+        : typeof maybe.name === "string" && maybe.name.length > 0
+          ? maybe.name
+          : "TurnExecutionError";
+    const message =
+      typeof maybe.message === "string" && maybe.message.length > 0
+        ? maybe.message
+        : String(error);
+    const retryable =
+      typeof maybe.retryable === "boolean" ? maybe.retryable : false;
+    return { code, message, retryable };
+  }
+  return {
+    code: "TurnExecutionError",
+    message: String(error),
+    retryable: false,
+  };
+}
+
+export class TurnEngine {
+  private readonly gateway: ModelGateway;
+  private readonly skills: SkillRegistry;
+  private readonly router: TurnRouter;
+  private readonly defaultModelId: string;
+  private readonly defaultFlags: ExperimentFlags;
+  private readonly streamExecutor: ModelStreamExecutor;
+  private readonly nextId: (prefix: string) => string;
+  private readonly activeTurns = new Map<string, ActiveTurnRecord>();
+
+  constructor(options: TurnEngineOptions = {}) {
+    this.gateway = options.gateway ?? createModelGateway();
+    this.skills = options.skills ?? new SkillRegistry();
+    this.router = options.router ?? createHeuristicRouter();
+    this.defaultModelId = options.defaultModelId ?? DEFAULT_CHAT_MODEL;
+    this.defaultFlags = options.defaultFlags ?? { ...DEFAULT_EXPERIMENT_FLAGS };
+    this.streamExecutor =
+      options.streamExecutor ?? createAiSdkStreamExecutor();
+    this.nextId = options.idGenerator ?? defaultIdGenerator;
+  }
+
+  getActiveTurnId(threadId: string): string | null {
+    return this.activeTurns.get(threadId)?.turnId ?? null;
+  }
+
+  isTurnActive(threadId: string): boolean {
+    return this.activeTurns.has(threadId);
+  }
+
+  registerResource(
+    threadId: string,
+    turnId: string,
+    handle: TurnResourceHandle,
+  ): void {
+    const active = this.activeTurns.get(threadId);
+    if (!active || active.turnId !== turnId) {
+      throw new Error(
+        `Cannot register resource "${handle.id}": turn "${turnId}" is not active on thread "${threadId}"`,
+      );
+    }
+    active.resources.push(handle);
+  }
+
+  async interruptTurn(
+    threadId: string,
+    expectedTurnId?: string,
+  ): Promise<boolean> {
+    const active = this.activeTurns.get(threadId);
+    if (!active) {
+      return false;
+    }
+    if (expectedTurnId && active.turnId !== expectedTurnId) {
+      return false;
+    }
+    active.stopReason = active.stopReason ?? "interrupted";
+    if (!active.abortController.signal.aborted) {
+      active.abortController.abort(new DOMException("Turn interrupted", "AbortError"));
+    }
+    await active.done;
+    return true;
+  }
+
+  async steerTurn(input: SteerTurnInput): Promise<TurnExecutionHandle> {
+    const active = this.activeTurns.get(input.threadId);
+    if (!active || active.turnId !== input.expectedTurnId) {
+      throw new SteerConflictError({
+        threadId: input.threadId,
+        expectedTurnId: input.expectedTurnId,
+        activeTurnId: active?.turnId ?? null,
+      });
+    }
+
+    active.stopReason = "steered";
+    if (!active.abortController.signal.aborted) {
+      active.abortController.abort(new DOMException("Turn steered", "AbortError"));
+    }
+
+    const interrupted = await active.done;
+
+    const baseHistory: ConversationMessage[] = input.history
+      ? [...input.history]
+      : [...active.history, { role: "user", content: active.userInput }];
+
+    if (!input.history && interrupted.assistantText.trim().length > 0) {
+      baseHistory.push({
+        role: "assistant",
+        content: interrupted.assistantText,
+      });
+    }
+
+    return this.runTurn({
+      threadId: input.threadId,
+      turnId: input.turnId,
+      clientMessageId: input.clientMessageId,
+      input: input.input,
+      history: baseHistory,
+      modelId: input.modelId ?? active.modelId,
+      flags: input.flags ?? active.flags,
+      memoryPromptBlock: input.memoryPromptBlock,
+      evidencePromptBlock: input.evidencePromptBlock,
+      resources: input.resources,
+      abortSignal: input.abortSignal,
+    });
+  }
+
+  runTurn(input: RunTurnInput): TurnExecutionHandle {
+    const existing = this.activeTurns.get(input.threadId);
+    if (existing) {
+      throw new ActiveTurnError(input.threadId, existing.turnId);
+    }
+
+    const threadId = input.threadId;
+    const turnId = input.turnId ?? this.nextId("trn");
+    const clientMessageId = input.clientMessageId ?? this.nextId("msg");
+    const modelId = input.modelId ?? this.defaultModelId;
+    const flags: ExperimentFlags = {
+      ...this.defaultFlags,
+      ...input.flags,
+    };
+    const history: readonly ConversationMessage[] = input.history ?? [];
+    const queue = new AsyncEventQueue<TurnEvent>();
+    const abortController = new AbortController();
+
+    const onExternalAbort = (): void => {
+      if (!abortController.signal.aborted) {
+        abortController.abort(input.abortSignal?.reason);
+      }
+    };
+
+    if (input.abortSignal) {
+      if (input.abortSignal.aborted) {
+        abortController.abort(input.abortSignal.reason);
+      } else {
+        input.abortSignal.addEventListener("abort", onExternalAbort, {
+          once: true,
+        });
+      }
+    }
+
+    let resolveDone!: (result: TurnExecutionResult) => void;
+    const done = new Promise<TurnExecutionResult>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const activeRecord: ActiveTurnRecord = {
+      threadId,
+      turnId,
+      userInput: input.input,
+      history,
+      modelId,
+      flags,
+      abortController,
+      stopReason: null,
+      resources: [...(input.resources ?? [])],
+      done,
+    };
+    this.activeTurns.set(threadId, activeRecord);
+
+    void this.executeTurn(
+      activeRecord,
+      input,
+      queue,
+      onExternalAbort,
+      resolveDone,
+    );
+
+    return {
+      threadId,
+      turnId,
+      clientMessageId,
+      events: queue,
+      done,
+    };
+  }
+
+  private async executeTurn(
+    active: ActiveTurnRecord,
+    input: RunTurnInput,
+    queue: AsyncEventQueue<TurnEvent>,
+    onExternalAbort: () => void,
+    resolveDone: (result: TurnExecutionResult) => void,
+  ): Promise<void> {
+    const { threadId, turnId, modelId, flags, abortController } = active;
+    const clientMessageId = input.clientMessageId ?? this.nextId("msg");
+    const startedAt = performance.now();
+
+    let route: RouteDecision = {
+      taskType: "general",
+      effort: "grounded",
+      answerShape: "concise_direct",
+      needsWebSearch: false,
+      searchQueries: [],
+      needsCodeSandbox: false,
+      memoryDepth: "none",
+      candidateSkillNames: [],
+      shouldClarify: false,
+    };
+    let matchedSkill: LoadedSkill | undefined;
+    let reasoningText = "";
+    let assistantText = "";
+    let ttftMs: number | null = null;
+    let status: TurnCompletionStatus = "completed";
+    let usage: TokenUsage | undefined;
+    let error: TurnError | undefined;
+
+    let openReasoningItemId: string | null = null;
+    let reasoningSummaryIndex = 0;
+    let openAgentItemId: string | null = null;
+
+    const closeOpenItems = (): void => {
+      if (openReasoningItemId) {
+        queue.push({
+          type: "item/completed",
+          threadId,
+          turnId,
+          itemId: openReasoningItemId,
+        });
+        openReasoningItemId = null;
+      }
+      if (openAgentItemId) {
+        queue.push({
+          type: "item/completed",
+          threadId,
+          turnId,
+          itemId: openAgentItemId,
+        });
+        openAgentItemId = null;
+      }
+    };
+
+    try {
+      queue.push({
+        type: "turn/stage",
+        threadId,
+        turnId,
+        stage: "routing",
+      });
+
+      const availableSkills = this.skills.listSummaries();
+      route = await this.router.route({
+        query: input.input,
+        history: active.history,
+        availableSkills,
+        flags,
+      });
+
+      queue.push({
+        type: "turn/started",
+        threadId,
+        turnId,
+        clientMessageId,
+        route,
+      });
+
+      if (abortController.signal.aborted) {
+        status = "interrupted";
+        return;
+      }
+
+      if (flags.progressiveSkills && route.candidateSkillNames.length > 0) {
+        const candidateName = route.candidateSkillNames[0]!;
+        const skillStart = performance.now();
+        matchedSkill = await this.skills.loadSkill(candidateName);
+        queue.push({
+          type: "attempt/recorded",
+          threadId,
+          turnId,
+          attempt: {
+            subsystem: "skill",
+            target: candidateName,
+            outcome: matchedSkill ? "succeeded" : "skipped",
+            reason: matchedSkill ? undefined : "Skill not found in registry",
+            durationMs: Math.round((performance.now() - skillStart) * 100) / 100,
+          },
+        });
+      }
+
+      const resolved = this.gateway.resolveChatModel(modelId, {
+        sessionId: threadId,
+      });
+
+      const compiled = compileTurnPrompt({
+        route,
+        profile: resolved.profile,
+        flags,
+        skill: matchedSkill,
+        memoryPromptBlock: input.memoryPromptBlock,
+        evidencePromptBlock: input.evidencePromptBlock,
+      });
+
+      queue.push({
+        type: "turn/stage",
+        threadId,
+        turnId,
+        stage: "drafting",
+      });
+
+      const messages: ConversationMessage[] = [
+        ...active.history,
+        { role: "user", content: input.input },
+      ];
+
+      const streamResult = this.streamExecutor({
+        model: resolved.model,
+        modelId,
+        profile: resolved.profile,
+        system: compiled.system,
+        messages,
+        temperature: resolved.profile.calibration.recommendedTemperature,
+        reasoning: resolveReasoningEffort(resolved.profile, route.effort),
+        abortSignal: abortController.signal,
+      });
+
+      for await (const chunk of streamResult.chunks) {
+        if (abortController.signal.aborted) {
+          status = "interrupted";
+          break;
+        }
+
+        if (chunk.type === "reasoning-delta") {
+          if (openAgentItemId) {
+            queue.push({
+              type: "item/completed",
+              threadId,
+              turnId,
+              itemId: openAgentItemId,
+            });
+            openAgentItemId = null;
+          }
+          if (!openReasoningItemId) {
+            openReasoningItemId = this.nextId("itm");
+            queue.push({
+              type: "item/started",
+              threadId,
+              turnId,
+              itemId: openReasoningItemId,
+              role: "work",
+              itemKind: "reasoningSummary",
+            });
+          }
+          reasoningText += chunk.text;
+          queue.push({
+            type: "item/reasoningSummary/delta",
+            threadId,
+            turnId,
+            itemId: openReasoningItemId,
+            summaryIndex: reasoningSummaryIndex,
+            delta: chunk.text,
+          });
+        } else if (chunk.type === "text-delta") {
+          if (openReasoningItemId) {
+            queue.push({
+              type: "item/completed",
+              threadId,
+              turnId,
+              itemId: openReasoningItemId,
+            });
+            openReasoningItemId = null;
+            reasoningSummaryIndex += 1;
+          }
+          if (!openAgentItemId) {
+            openAgentItemId = this.nextId("itm");
+            queue.push({
+              type: "item/started",
+              threadId,
+              turnId,
+              itemId: openAgentItemId,
+              role: "bubble",
+              itemKind: "agentMessage",
+            });
+          }
+          if (ttftMs === null) {
+            ttftMs = Math.round((performance.now() - startedAt) * 100) / 100;
+          }
+          assistantText += chunk.text;
+          queue.push({
+            type: "item/agentMessage/delta",
+            threadId,
+            turnId,
+            itemId: openAgentItemId,
+            delta: chunk.text,
+          });
+        }
+      }
+
+      if (abortController.signal.aborted) {
+        status = "interrupted";
+      } else {
+        const streamUsage = await streamResult.getUsage();
+        if (streamUsage) {
+          usage = {
+            inputTokens: streamUsage.inputTokens,
+            outputTokens: streamUsage.outputTokens,
+            reasoningTokens: streamUsage.reasoningTokens,
+            cachedInputTokens: streamUsage.cachedInputTokens,
+            totalTokens: streamUsage.totalTokens,
+            costUsd: streamUsage.costUsd,
+          };
+        }
+      }
+    } catch (caught) {
+      if (abortController.signal.aborted || isAbortError(caught)) {
+        status = "interrupted";
+      } else {
+        status = "failed";
+        error = toTurnError(caught);
+      }
+    } finally {
+      if (input.abortSignal) {
+        input.abortSignal.removeEventListener("abort", onExternalAbort);
+      }
+
+      closeOpenItems();
+
+      await Promise.allSettled(
+        active.resources.map((resource) => resource.onTurnEnded(status)),
+      );
+
+      if (this.activeTurns.get(threadId)?.turnId === turnId) {
+        this.activeTurns.delete(threadId);
+      }
+
+      queue.push({
+        type: "turn/completed",
+        threadId,
+        turnId,
+        status,
+        usage,
+        error,
+      });
+      queue.close();
+
+      resolveDone({
+        threadId,
+        turnId,
+        clientMessageId,
+        modelId,
+        route,
+        matchedSkillName: matchedSkill?.summary.name ?? null,
+        status,
+        reasoningText,
+        assistantText,
+        usage,
+        error,
+        ttftMs,
+        latencyMs: Math.round((performance.now() - startedAt) * 100) / 100,
+      });
+    }
+  }
+}

@@ -1,4 +1,8 @@
 import {
+  TurnEngine,
+  type ConversationMessage,
+} from "@anvil/engine";
+import {
   DEFAULT_CHAT_MODEL,
   createModelGateway,
   type ModelGateway,
@@ -8,6 +12,10 @@ import {
   RAW_BASELINE_FLAGS,
   type ExperimentFlags,
 } from "@anvil/protocol";
+import {
+  createBuiltinSkillRegistry,
+  type SkillRegistry,
+} from "@anvil/skills";
 import { streamText, type LanguageModel, type ModelMessage } from "ai";
 import { analyzeCitations, computeCaseCitationAccuracy } from "./citations.ts";
 import { createHeuristicJudge, createModelJudge, type EvalJudge } from "./judge.ts";
@@ -148,6 +156,74 @@ export function createRawModelExecutor(
   };
 }
 
+export function createAnvilEngineExecutor(options: {
+  gateway: ModelGateway;
+  skills: SkillRegistry;
+}): ArmExecutor {
+  const engine = new TurnEngine({
+    gateway: options.gateway,
+    skills: options.skills,
+  });
+
+  return async ({ evalCase, modelId, flags, sessionId }) => {
+    const history: ConversationMessage[] = [];
+    const responses: TurnResponseRecord[] = [];
+
+    for (const prompt of evalCase.turns) {
+      const handle = engine.runTurn({
+        threadId: sessionId,
+        input: prompt,
+        history,
+        modelId,
+        flags,
+      });
+
+      let sourceCount = 0;
+      for await (const event of handle.events) {
+        if (event.type === "source/registered") {
+          sourceCount += 1;
+        }
+      }
+
+      const result = await handle.done;
+      if (result.status === "failed") {
+        throw new Error(result.error?.message ?? "Turn execution failed");
+      }
+
+      const inputTokens = result.usage?.inputTokens ?? 0;
+      const cachedInputTokens = result.usage?.cachedInputTokens ?? 0;
+      const outputTokens = result.usage?.outputTokens ?? 0;
+      const reasoningTokens = result.usage?.reasoningTokens ?? 0;
+      const textTokens = Math.max(0, outputTokens - reasoningTokens);
+      const costUsd = estimateTurnCostUsd({
+        modelId,
+        inputTokens,
+        cachedInputTokens,
+        outputTokens,
+      });
+
+      history.push({ role: "user", content: prompt });
+      history.push({ role: "assistant", content: result.assistantText });
+
+      responses.push({
+        prompt,
+        response: result.assistantText,
+        ttftMs: result.ttftMs ?? result.latencyMs,
+        latencyMs: result.latencyMs,
+        inputTokens,
+        cachedInputTokens,
+        outputTokens,
+        reasoningTokens,
+        textTokens,
+        costUsd,
+        citationStats: analyzeCitations(result.assistantText, sourceCount),
+      });
+    }
+
+    return responses;
+  };
+}
+
 export function selectEvalCases(options: {
   cases?: readonly EvalCase[];
   categories?: readonly EvalCategory[];
@@ -207,18 +283,17 @@ export async function runEvalSuite(
     throw new Error("No eval cases matched the provided filters");
   }
 
-  if (arm === "anvil-flash" && !options.executor) {
-    throw new Error(
-      'Arm "anvil-flash" requires @anvil/engine (Milestone 1) or a custom executor.',
-    );
-  }
-
   const gateway = options.gateway ?? createModelGateway();
-  const executor =
+  const executor: ArmExecutor =
     options.executor ??
-    createRawModelExecutor(
-      (id, sessionId) => gateway.resolveChatModel(id, { sessionId }).model,
-    );
+    (arm === "anvil-flash"
+      ? createAnvilEngineExecutor({
+          gateway,
+          skills: await createBuiltinSkillRegistry(),
+        })
+      : createRawModelExecutor(
+          (id, sessionId) => gateway.resolveChatModel(id, { sessionId }).model,
+        ));
 
   const resolvedJudgeModelId =
     options.judgeModelId ?? DEFAULT_CROSS_FAMILY_JUDGE_MODEL;

@@ -376,6 +376,24 @@ describe("@anvil/evals", () => {
       ),
     ).toContain("fintech startup");
 
+    const anvilRun = await runEvalSuite({
+      runId: "test-run-anvil-m1",
+      arm: "anvil-flash",
+      modelId: "opencode-go/deepseek-v4.1-flash",
+      judgeModelId: "opencode-go/gpt-6-luna",
+      caseIds: ["pre-neutral-math-no-creepy-analogies"],
+      concurrency: 1,
+      gateway,
+    });
+
+    expect(anvilRun.summary.totalCases).toBe(1);
+    expect(anvilRun.summary.passedCases).toBe(1);
+    expect(
+      seenSystemPrompts.get(
+        "eval-test-run-anvil-m1-pre-neutral-math-no-creepy-analogies",
+      ),
+    ).toContain("You are Anvil");
+
     const pairwiseJudge = createBlindPairwiseJudge({
       model: gateway.resolveChatModel("opencode-go/gpt-6-luna", {
         sessionId: "eval-pairwise-test",
