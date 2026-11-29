@@ -1,6 +1,6 @@
 # Anvil engineering lessons
 
-This document records technical pitfalls, wire-protocol facts, and benchmark lessons verified across Milestones 0 and 1. Read it before building Milestone 2 through Milestone 4 so you do not repeat the same mistakes.
+This document records technical pitfalls, wire-protocol facts, and benchmark lessons verified across Milestones 0, 1, and 2. Read it before building Milestones 3 and 4 so you do not repeat the same mistakes.
 
 ## Model gateway and OpenCode Go wire facts
 
@@ -26,6 +26,28 @@ Always omit `x-opencode-session` on decision, embedding, and `/v1/usage` calls. 
 
 In `ai@^7.0.184`, `streamText(...).fullStream` emits `{ type: "reasoning-delta", text }` and `{ type: "text-delta", text }` (the field is `text`, not `delta`). Passing top-level `reasoning` (`"low"`, `"medium"`, `"provider-default"`) maps through `@ai-sdk/openai-compatible` to `reasoning_effort`. Mapping `RouteDecision.effort` to `reasoning` in `packages/engine/src/turn-engine.ts` cut `deepseek-v4.1-flash` reasoning tokens by 56.0% (61,287 to 26,970) across the 15 M1 eval cases.
 
+### Budget `maxOutputTokens >= 1024` on JSON helpers calling native-reasoning models
+
+On `deepseek-v4.1-flash`, hidden reasoning tokens count toward `maxOutputTokens`. Setting `maxOutputTokens: 220` in `packages/engine/src/router.ts` (`decomposeQueriesViaChatModel`) clipped JSON mid-object on 4 of 5 live search prompts, silently falling back to an 8-word heuristic that dropped key terms (`TypeScript`, `AI SDK v7`). For any structured JSON `generateText` helper in M3 (`MemoryCurator` / preference extraction) or M4 (`Verifier` critic pass), use `jev-1.14` when classification suffices or set `maxOutputTokens >= 1024` with `reasoning: "low"`.
+
+## Search, extraction, and citation streaming
+
+### Bound concurrency and retry HTTP 429 on zero-config Exa MCP
+
+Live probes showed DuckDuckGo HTML returns HTTP 202 bot challenges after ~3 rapid queries, while Exa's public MCP endpoint (`https://mcp.exa.ai/mcp`) rate-limits at >2–3 simultaneous requests with HTTP 429 (which caused `ce-ecmascript-2026-features` to drop to 0 sources under `--concurrency 2`). `packages/tools/src/search/exa.ts` enforces a `ConcurrencyGate(maxConcurrent = 2)` plus HTTP 429 retry-with-backoff, locked with a real-HTTP test in `packages/tools/test/tools.test.ts`. Keep `maxPerDomain >= 2`, a query-relevance multiplier, and round-robin top-1 selection across query batches in `packages/tools/src/research/ranker.ts` so unrelated recent high-authority pages cannot crowd out relevant sub-queries.
+
+### Strip Markdown reference-link footers and excerpt by query relevance
+
+Head-only truncation (`slice(0, 4500)`) dropped the 2026 rows of TC39's 137 KB `finished-proposals.md` (which puts 2027 rows first) and missed mid-page sections of Vercel's AI SDK 7 migration guide. Once excerpting was added, `[ref-id]: https://...` footer lines containing `"2026"` outscored actual table rows. `packages/tools/src/extract/page-extractor.ts` now strips `^[id]: https://...` reference-link footers and noisy `<sub>...</sub>` HTML inside `cleanMarkdown`, reads up to 80,000 raw chars, and applies `selectRelevantExcerpt` (verified by unit test in `packages/tools/test/tools.test.ts` and lifting `current_events` from 66.7% to 100.0%).
+
+### Keep `[n]` citation filtering and eval scanning code-context-aware
+
+Stripping `[n]` blindly on ungrounded turns (`maxSourceId = 0`) corrupts array indexing (`arr[0]`, `items[1]`) inside coding responses, and naive regex scanning in `packages/evals/src/citations.ts` miscounted `[1]` inside code blocks as 0% citation accuracy on `cd-streaming-citation-chunk-boundary`. Both `CitationStreamFilter` (`packages/engine/src/citation-validator.ts`) and `analyzeCitations` (`packages/evals/src/citations.ts`) skip fenced code blocks, inline backticks, and identifier-attached brackets.
+
+### Gate IPv6 SSRF checks on `:` and re-validate every redirect hop
+
+Checking `lower.startsWith("fc") || lower.startsWith("fd")` without `lower.includes(":")` in `packages/tools/src/url.ts` falsely blocked public domains such as `fdic.gov` and `fc2.com`, while `fetch(..., { redirect: "follow" })` bypassed host checks on 302 redirects to `127.0.0.1`. `isPrivateOrLoopbackHost` now gates IPv6 ULA/link-local/IPv4-mapped checks on `lower.includes(":")` and `createReadabilityPageExtractor` follows up to 5 redirects manually, re-validating every `Location` target (covered by regression tests in `packages/tools/test/tools.test.ts`).
+
 ## Frontend streaming and UI rules
 
 ### Declare Tailwind v4 `@source` and shadcn design tokens for Streamdown v2
@@ -49,6 +71,8 @@ Zod v4 requires two arguments for `z.record(keySchema, valueSchema)`. Calling `.
 ### Verify workspace packages with Bun filters on Windows PowerShell
 
 Run `bun test` at the repository root to execute every workspace test file. Run `bun run typecheck` (which calls `bun run --filter '*' typecheck`) to run `tsc --noEmit` in every package. Use `;` instead of `&&` when separating commands in Windows PowerShell 5.1.
+
+For local dev, run `bun run dev` (`scripts/dev.ts`) rather than `bun run --parallel` with `--filter @anvil/server dev`: running `bun --watch apps/server/src/index.ts` from the repo root avoids 35 out-of-project watch warnings on `packages/*`, and `scripts/dev.ts` binds single-key `q` (plus `Ctrl+C`) to `taskkill /PID <pid> /T /F` on Windows so nested Vite `node` processes never stay orphaned under ConPTY.
 
 ## Eval and benchmark discipline
 
@@ -80,12 +104,12 @@ Track `reasoningTokens`, `textTokens`, `ttftMs` (time to first visible text chun
 
 Running `reference-frontier` (`opencode-go/qwen4-max`) across 33 cases cost $0.44672, whereas `baseline-raw` (`opencode-go/deepseek-v4.1-flash`) cost $0.08396. Save the reference JSON scorecard once under `evals/runs/` and score future Milestone 1 through Milestone 4 runs against it using `bun run eval -- --compare-candidate <new.json> --compare-reference <saved-ref.json>` with `opencode-go/gpt-6-luna`.
 
-## Empirical findings that shape Milestone 1 through Milestone 4
+## Empirical findings that shape Milestone 3 and Milestone 4
 
-The Milestone 0 baseline (`2026-11-28_18-05-41-735_baseline-raw.json` vs. `2026-11-28_18-11-06-958_reference-frontier.json`) and Milestone 1 verification (`2026-11-29_08-14-35-329_anvil-flash.json` + `2026-11-29_08-17-21-328_pairwise.json`) established five concrete constraints:
+The Milestone 0 baseline (`2026-11-28_18-05-41-735_baseline-raw.json` vs. `2026-11-28_18-11-06-958_reference-frontier.json`), Milestone 1 verification (`2026-11-29_08-14-35-329_anvil-flash.json`), and Milestone 2 verification (`2026-11-29_09-17-13-019_anvil-flash.json` + `2026-11-29_09-22-19-555_pairwise.json`) established five concrete constraints:
 
-1. **Hidden reasoning latency is controllable via effort routing and live streaming.** In M0, `deepseek-v4.1-flash` burned 86.8% of its output tokens in hidden reasoning (120,880 reasoning vs. 18,308 visible text across 33 cases). In M1, streaming `reasoning-delta` immediately into `item/reasoningSummary/delta` and lowering `reasoning` on `instant`/`grounded` turns cut reasoning tokens by 56.0% (61,287 to 26,970), median TTFT by 36.3% (8,546 ms to 5,445 ms), and total cost by 48.5% ($0.04143 to $0.02134) across the 15 M1 cases.
-2. **M1 lifted `deepseek-v4.1-flash` past `qwen4-max` on non-web/non-memory categories.** Across the 15 M1-targeted cases (`quick_fact`, `coding_debug`, `comparison_decision`, `writing_polish`, `ambiguous`) graded by `opencode-go/gpt-6-luna`, `anvil-flash` reached 15/15 (100.0% case pass, 100.0% rubric pass, 0.0% forbidden violations) vs. 10/15 (66.7%) raw and 12/15 (80.0%) for `qwen4-max`, winning 13W / 2L / 0T (86.7%) in blind A/B pairwise judging at 9.8x lower cost ($0.02134 vs. $0.20828).
-3. **Remaining accuracy gaps sit in grounding and personalization (M2 and M3).** Raw `deepseek-v4.1-flash` scored 0% on `current_events`, 0% on `deep_research`, 0% on `personalization_recall`, and 33.3% on `memory_contradiction`.
-4. **Heuristic router rules break easily on overlapping prose keywords.** Broad substrings (`rewrite this`, `write a `, `abort`) in `packages/engine/src/router.ts` misrouted all three `writing_polish` cases into `code-debug` until fixed and locked with regression tests in `packages/engine/test/engine.test.ts`. Milestone 2's `jev-1.14` classifier should replace brittle regexes while keeping regression tests on overlapping prompts.
-5. **Live tests beat mocked HTTP tests.** Testing against real `Bun.serve` endpoints and live OpenCode Go routes caught real bugs (`User-Agent` overwrite, `/systemone/v1/systemone` wire shape, and `apps/server/src/index.ts` working-directory resolution) before downstream milestones depended on them.
+1. **Hidden reasoning latency is controllable via effort routing and live streaming.** In M0, `deepseek-v4.1-flash` burned 86.8% of its output tokens in hidden reasoning (120,880 reasoning vs. 18,308 visible text across 33 cases). Streaming `reasoning-delta` immediately into `item/reasoningSummary/delta` and lowering `reasoning` on `instant`/`grounded` turns cut reasoning tokens by 56.0% (61,287 to 26,970) and total cost by 48.5% ($0.04143 to $0.02134) across the 15 M1 cases.
+2. **M2 closed the live-grounding gap and held M1 quality.** Across all 21 M1+M2 cases judged by `opencode-go/gpt-6-luna`, `anvil-flash` reached **18/21 (85.7% case pass, 91.3% rubric pass, 0.0% forbidden violations, 100.0% valid citations)** and won **16W / 5L / 0T (76.2%)** in blind pairwise judging vs. `opencode-go/qwen4-max` at `$0.04170` total (`$0.00199/turn`). On `current_events`, `anvil-flash` jumped from 0/3 (0%, 100% forbidden) in M0 to **3/3 (100%, 3W/0L vs. `qwen4-max`)**. On `deep_research`, it moved from 0/3 to **1/3 strict rubric / 55.6% mean rubric** while winning **2W/1L (66.7%)** pairwise vs. `qwen4-max`.
+3. **Calibrate `jev-1.14` `noul` thresholds to avoid false-positive web searches.** Requiring `score >= 0.65` for `needs_web_search` on non-`current_events` queries in `packages/engine/src/router.ts` prevented unnecessary searches on timeless `comparison_decision` prompts while preserving 100% search recall on `current_events` and citation-requiring `deep_research` prompts. Pass registered `SourceRecord`s into `packages/evals/src/judge.ts` and `pairwise.ts` so cross-family judges can audit `[n]` citations against retrieved URLs.
+4. **Remaining gaps map cleanly to M3 (personalization) and M4 (sandbox + selective verifier).** Raw `deepseek-v4.1-flash` scored 0% on `personalization_recall` and 33.3% on `memory_contradiction` (M3 targets; remember to expand `baseline-naive-memory` with 15–20 distractors and timestamp-only contradictions before locking M3). The two remaining `deep_research` strict-rubric misses (`dr-sqlite-vs-postgres-local-ai` omitting float16/int8/halfvec reductions, and `dr-ai-sdk-v6-v7-streaming-migration` misstating `LanguageModelV3` instead of `LanguageModelV4` despite citing v7 docs) directly motivate M4's draft -> critic selective verifier.
+5. **Live tests beat mocked HTTP tests.** Testing against real `Bun.serve` endpoints and live OpenCode Go / Exa MCP routes caught real bugs (`User-Agent` overwrite, `/systemone/v1/systemone` wire shape, Exa MCP 429 rate limits, and TC39 Markdown reference-link footers) before downstream milestones depended on them.
