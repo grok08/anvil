@@ -3,6 +3,7 @@ import {
   createModelBackedMemoryCurator,
   TurnEngine,
   type ConversationMessage,
+  type TurnCodeSandbox,
   type TurnResearcher,
   type TurnRouter,
 } from "@anvil/engine";
@@ -24,7 +25,10 @@ import {
   createBuiltinSkillRegistry,
   type SkillRegistry,
 } from "@anvil/skills";
-import { createResearchPipelineFromEnv } from "@anvil/tools";
+import {
+  createDockerCodeSandboxFromEnv,
+  createResearchPipelineFromEnv,
+} from "@anvil/tools";
 import { streamText, type LanguageModel, type ModelMessage } from "ai";
 import { analyzeCitations, computeCaseCitationAccuracy } from "./citations.ts";
 import { createHeuristicJudge, createModelJudge, type EvalJudge } from "./judge.ts";
@@ -203,6 +207,8 @@ export function createAnvilEngineExecutor(options: {
   skills: SkillRegistry;
   router?: TurnRouter;
   researcher?: TurnResearcher;
+  /** Code sandbox for codeSandbox/selectiveVerify turns; null disables it. Defaults to Docker from env. */
+  sandbox?: TurnCodeSandbox | null;
 }): ArmExecutor {
   const router =
     options.router ?? createAdaptiveRouter({ gateway: options.gateway });
@@ -210,6 +216,10 @@ export function createAnvilEngineExecutor(options: {
     options.researcher !== undefined
       ? options.researcher
       : createResearchPipelineFromEnv();
+  const sandbox =
+    options.sandbox === null
+      ? undefined
+      : (options.sandbox ?? createDockerCodeSandboxFromEnv());
 
   return async ({ evalCase, modelId, flags, sessionId }) => {
     const userId = `eval_user_${evalCase.id}`;
@@ -225,6 +235,7 @@ export function createAnvilEngineExecutor(options: {
       skills: options.skills,
       router,
       researcher,
+      sandbox,
       memory,
     });
 
@@ -290,6 +301,7 @@ export function createAnvilEngineExecutor(options: {
         ),
         sources: registeredSources.length > 0 ? registeredSources : undefined,
         memoryCitations: memoryCitations.length > 0 ? memoryCitations : undefined,
+        attempts: result.attempts.length > 0 ? [...result.attempts] : undefined,
       });
     }
 
@@ -322,19 +334,19 @@ export function selectEvalCases(options: {
   return selected;
 }
 
-function defaultFlagsForArm(arm: EvalArm): ExperimentFlags {
+export function defaultFlagsForArm(arm: EvalArm): ExperimentFlags {
   return arm === "anvil-flash"
     ? { ...DEFAULT_EXPERIMENT_FLAGS }
     : { ...RAW_BASELINE_FLAGS };
 }
 
-function createRunId(arm: EvalArm): string {
+export function createRunId(arm: EvalArm, label?: string): string {
   const stamp = new Date()
     .toISOString()
     .replace(/[:.]/g, "-")
     .replace("T", "_")
     .replace("Z", "");
-  return `${stamp}_${arm}`;
+  return label ? `${stamp}_${arm}-${label}` : `${stamp}_${arm}`;
 }
 
 export async function runEvalSuite(

@@ -1,4 +1,8 @@
-import type { AttemptRecord, SourceRecord } from "@anvil/protocol";
+import type {
+  AttemptRecord,
+  SourceRecord,
+  TurnResourceHandle,
+} from "@anvil/protocol";
 
 export type FetchFn = (
   input: string | URL | Request,
@@ -72,4 +76,36 @@ export interface ResearchResult {
 export interface ResearchPipeline {
   readonly providerName: string;
   research(request: ResearchRequest): Promise<ResearchResult>;
+}
+
+export type SandboxLanguage = "python" | "javascript" | "typescript";
+
+export interface SandboxFile {
+  path: string;
+  mimeType: string;
+  content: string;
+}
+
+export interface CodeSandboxRequest {
+  language: SandboxLanguage;
+  code: string;
+  timeoutMs: number;
+  maxOutputBytes: number;
+  networkEnabled: false;
+  signal?: AbortSignal;
+  /** Called synchronously before execution starts so the turn owner can guarantee cleanup. */
+  onResource?: (resource: TurnResourceHandle) => void;
+}
+
+export interface CodeSandboxResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  durationMs: number;
+  artifacts: SandboxFile[];
+}
+
+export interface CodeSandbox {
+  readonly name: string;
+  run(request: CodeSandboxRequest): Promise<CodeSandboxResult>;
 }

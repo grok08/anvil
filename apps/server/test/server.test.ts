@@ -56,6 +56,9 @@ describe("@anvil/server", () => {
       const lastUser = req.messages.at(-1)?.content ?? "";
       const shouldPause = pauseFirstSteerStream && lastUser.includes("SLOW_TURN");
       async function* chunks(): AsyncIterable<ModelStreamChunk> {
+        if (lastUser.includes("SILENT_TURN")) {
+          await Bun.sleep(300);
+        }
         yield { type: "reasoning-delta", text: `Thinking about: ${lastUser}` };
         yield { type: "text-delta", text: `Reply(${req.messages.length}): ${lastUser}` };
         if (shouldPause) {
@@ -129,6 +132,7 @@ describe("@anvil/server", () => {
       gateway,
       skills,
       memoryStore,
+      sseHeartbeatMs: 50,
     });
 
     server = Bun.serve({
@@ -318,6 +322,24 @@ describe("@anvil/server", () => {
     expect(snap.turns[0]!.sources).toHaveLength(1);
     expect(snap.turns[0]!.sources[0]!.url).toBe("https://bun.com/blog/bun-v1.4");
     expect(snap.turns[0]!.items.some((i) => i.kind === "webSearch")).toBe(true);
+  });
+
+  test("sends SSE keep-alive comments during silent turn phases without interrupting the turn", async () => {
+    const createRes = await fetch(`${baseUrl}/api/threads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Heartbeat" }),
+    });
+    const { thread } = (await createRes.json()) as { thread: { id: string } };
+    const turnRes = await fetch(`${baseUrl}/api/threads/${thread.id}/turns`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: "Explain SILENT_TURN please" }),
+    });
+    const raw = await turnRes.text();
+    expect(raw).toContain(": keep-alive");
+    const completed = await readSseTurnEvents(new Response(raw));
+    expect(completed.at(-1)).toMatchObject({ type: "turn/completed", status: "completed" });
   });
 
   test("persists Memory Inspector CRUD, supersession timeline, thread memoryMode, and turn memoryCitations", async () => {

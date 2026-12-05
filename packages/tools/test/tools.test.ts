@@ -1,6 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TurnResourceHandle } from "@anvil/protocol";
 import {
   createBraveSearchProvider,
+  createDockerRunArgs,
   createExaMcpSearchProvider,
   createExaSearchProvider,
   createReadabilityPageExtractor,
@@ -9,12 +14,14 @@ import {
   createSearXNGSearchProvider,
   createTavilySearchProvider,
   deduplicateAndRankHits,
+  DockerCodeSandbox,
   extractFocusTerms,
   isPrivateOrLoopbackHost,
   normalizeUrl,
   parseExaMcpTextResults,
   selectRelevantExcerpt,
   toRawTextUrlIfApplicable,
+  type CodeSandboxRequest,
 } from "../src/index.ts";
 
 describe("@anvil/tools", () => {
@@ -474,4 +481,175 @@ describe("@anvil/tools", () => {
     expect(ranked[0]!.queryMatches).toBe(2);
     expect(ranked[1]!.domain).toBe("docs.turso.tech");
   });
+});
+
+const STUB_PATH = join(import.meta.dir, "fixtures", "docker-stub.ts");
+const realDocker = new DockerCodeSandbox();
+const dockerAvailable =
+  process.env.ANVIL_SKIP_DOCKER_TESTS !== "1" &&
+  (await realDocker.isAvailable(8_000));
+
+describe("DockerCodeSandbox lifecycle", () => {
+  let workDir: string;
+  let logPath: string;
+
+  const stubSandbox = () =>
+    new DockerCodeSandbox({
+      executable: process.execPath,
+      executableArgs: [STUB_PATH],
+      removeRetryDelayMs: 10,
+    });
+  const request = (
+    code: string,
+    overrides: Partial<CodeSandboxRequest> = {},
+  ): CodeSandboxRequest => ({
+    language: "python",
+    code,
+    timeoutMs: 5_000,
+    maxOutputBytes: 10_000,
+    networkEnabled: false,
+    ...overrides,
+  });
+  const logLines = () =>
+    readFileSync(logPath, "utf8").split("\n").filter(Boolean);
+
+  beforeAll(() => {
+    workDir = mkdtempSync(join(tmpdir(), "anvil-sbx-"));
+    logPath = join(workDir, "docker.log");
+    process.env.ANVIL_DOCKER_STUB_LOG = logPath;
+  });
+  afterAll(() => {
+    delete process.env.ANVIL_DOCKER_STUB_LOG;
+    rmSync(workDir, { recursive: true, force: true });
+  });
+
+  test("builds a network-disabled, read-only, resource-limited run command", () => {
+    const args = createDockerRunArgs(
+      { language: "typescript", timeoutMs: 4_000 },
+      { images: { typescript: "node:test" } },
+      "anvil-sbx-x",
+    );
+    expect(args[args.indexOf("--network") + 1]).toBe("none");
+    expect(args[args.indexOf("--cap-drop") + 1]).toBe("ALL");
+    expect(args[args.indexOf("--pull") + 1]).toBe("never");
+    expect(args).toContain("--read-only");
+    expect(args).toContain("--rm");
+    expect(args).toContain("node:test");
+    expect(args.at(-1)).toContain("timeout -s KILL 5");
+    expect(args.at(-1)).toContain("--experimental-transform-types");
+    expect(() =>
+      createDockerRunArgs(
+        { language: "python", timeoutMs: 1_000 },
+        { images: { python: "--privileged" } },
+      ),
+    ).toThrow("valid Docker image reference");
+  });
+
+  test("captures stdout, stderr, and exit code without force-removing cleanly exited containers", async () => {
+    writeFileSync(logPath, "");
+    const sandbox = stubSandbox();
+    const ok = await sandbox.run(request("print(42)"));
+    expect(ok.exitCode).toBe(0);
+    expect(ok.stdout).toBe("ran:print(42)");
+    expect(ok.stderr).toBe("");
+
+    const failed = await sandbox.run(request("__STDERR__"));
+    expect(failed.exitCode).toBe(3);
+    expect(failed.stdout).toBe("partial\n");
+    expect(failed.stderr).toBe("boom\n");
+    expect(logLines().filter((line) => line.startsWith("rm "))).toEqual([]);
+  });
+
+  test("enforces the output byte cap and force-removes the container", async () => {
+    writeFileSync(logPath, "");
+    await expect(
+      stubSandbox().run(request("__FLOOD__", { maxOutputBytes: 1_000 })),
+    ).rejects.toMatchObject({ name: "SandboxOutputLimitError" });
+    const [run, rm] = logLines();
+    expect(rm).toBe(run!.replace("run ", "rm "));
+  });
+
+  test("times out and force-removes the container via docker rm --force", async () => {
+    writeFileSync(logPath, "");
+    const started = performance.now();
+    await expect(
+      stubSandbox().run(request("__SLEEP__", { timeoutMs: 300 })),
+    ).rejects.toMatchObject({ name: "SandboxTimeoutError" });
+    expect(performance.now() - started).toBeLessThan(4_000);
+    const [run, rm] = logLines();
+    expect(rm).toBe(run!.replace("run ", "rm "));
+  });
+
+  test("aborts mid-run and force-removes the container", async () => {
+    writeFileSync(logPath, "");
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 300);
+    await expect(
+      stubSandbox().run(request("__SLEEP__", { signal: controller.signal })),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    const [run, rm] = logLines();
+    expect(rm).toBe(run!.replace("run ", "rm "));
+  });
+
+  test("onTurnEnded terminates a running job and removes its container", async () => {
+    writeFileSync(logPath, "");
+    let resource: TurnResourceHandle | undefined;
+    const running = stubSandbox().run(
+      request("__SLEEP__", { onResource: (handle) => (resource = handle) }),
+    );
+    expect(resource?.id).toMatch(/^anvil-sbx-/);
+    await Bun.sleep(300);
+    await resource!.onTurnEnded("interrupted");
+    await expect(running).rejects.toMatchObject({ name: "AbortError" });
+    expect(logLines()).toEqual([`run ${resource!.id}`, `rm ${resource!.id}`]);
+  });
+
+  test("reports a missing Docker executable without masking it behind cleanup errors", async () => {
+    const sandbox = new DockerCodeSandbox({
+      executable: "anvil-definitely-missing-docker-cli",
+    });
+    const error = await sandbox.run(request("print(1)")).catch((e) => e);
+    expect(error).toMatchObject({ name: "SandboxUnavailableError" });
+    expect(String(error.message)).toContain("anvil-definitely-missing-docker-cli");
+    expect(await sandbox.isAvailable(2_000)).toBe(false);
+  });
+
+  test.skipIf(!dockerAvailable)(
+    "runs real Python and TypeScript jobs in Docker with no network",
+    async () => {
+      const prepared = await realDocker.prepare();
+      expect(Object.values(prepared)).not.toContain("failed");
+
+      const python = await realDocker.run(
+        request(
+          [
+            "import statistics, socket",
+            "print(statistics.mean([1, 2, 3, 4]))",
+            "try:",
+            "    socket.create_connection(('1.1.1.1', 53), timeout=2)",
+            "    print('network: open')",
+            "except OSError:",
+            "    print('network: blocked')",
+          ].join("\n"),
+          { timeoutMs: 20_000 },
+        ),
+      );
+      expect(python.exitCode).toBe(0);
+      expect(python.stdout).toBe("2.5\nnetwork: blocked\n");
+
+      const ts = await realDocker.run(
+        request(
+          "const total: number = [1, 2, 3].reduce((a, b) => a + b, 0);\nconsole.log(`sum=${total}`);",
+          { language: "typescript", timeoutMs: 20_000 },
+        ),
+      );
+      expect(ts.stderr).toBe("");
+      expect(ts.stdout).toBe("sum=6\n");
+
+      await expect(
+        realDocker.run(request("while True: pass", { timeoutMs: 1_500 })),
+      ).rejects.toMatchObject({ name: "SandboxTimeoutError" });
+    },
+    300_000,
+  );
 });

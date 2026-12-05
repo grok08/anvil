@@ -27,7 +27,7 @@ import {
   type TurnItemContent,
 } from "@anvil/protocol";
 import type { SkillRegistry } from "@anvil/skills";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { streamSSE } from "hono/streaming";
 import { ZodError } from "zod";
@@ -42,6 +42,8 @@ export interface AnvilServerOptions {
   memoryStore?: MemoryStore;
   defaultModelId?: string;
   staticDir?: string;
+  /** SSE keep-alive comment interval while a turn streams (default 5000 ms). */
+  sseHeartbeatMs?: number;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -171,6 +173,54 @@ export function createAnvilServerApp(options: AnvilServerOptions): Hono {
       }
     });
   };
+
+  // Silent phases (sandbox codegen/execution, critic) can exceed idle-connection
+  // limits; a dropped socket would trigger onAbort and interrupt the turn.
+  const SSE_HEARTBEAT_MS = options.sseHeartbeatMs ?? 5_000;
+  const streamTurnEvents = (
+    c: Context,
+    threadId: string,
+    userId: string,
+    handle: TurnExecutionHandle,
+  ) =>
+    streamSSE(c, async (stream) => {
+      let clientDisconnected = false;
+      stream.onAbort(() => {
+        clientDisconnected = true;
+        void engine.interruptTurn(threadId, handle.turnId);
+      });
+      const heartbeat = setInterval(() => {
+        if (!clientDisconnected) {
+          void stream.write(": keep-alive\n\n").catch(() => undefined);
+        }
+      }, SSE_HEARTBEAT_MS);
+
+      try {
+        await persistAndStreamTurn(
+          repo,
+          handle,
+          async (event) => {
+            if (clientDisconnected) {
+              return;
+            }
+            await stream.writeSSE({
+              event: "turn-event",
+              data: serializeTurnEvent(event),
+            });
+          },
+          (result) => {
+            if (result.passiveContextHash) {
+              threadPassiveContextHash.set(threadId, result.passiveContextHash);
+            }
+            if (result.memoryExtractionPromise) {
+              trackExtraction(userId, result.memoryExtractionPromise);
+            }
+          },
+        );
+      } finally {
+        clearInterval(heartbeat);
+      }
+    });
 
   app.use(
     "/api/*",
@@ -316,35 +366,7 @@ export function createAnvilServerApp(options: AnvilServerOptions): Hono {
       modelId,
     });
 
-    return streamSSE(c, async (stream) => {
-      let clientDisconnected = false;
-      stream.onAbort(() => {
-        clientDisconnected = true;
-        void engine.interruptTurn(threadId, handle.turnId);
-      });
-
-      await persistAndStreamTurn(
-        repo,
-        handle,
-        async (event) => {
-          if (clientDisconnected) {
-            return;
-          }
-          await stream.writeSSE({
-            event: "turn-event",
-            data: serializeTurnEvent(event),
-          });
-        },
-        (result) => {
-          if (result.passiveContextHash) {
-            threadPassiveContextHash.set(threadId, result.passiveContextHash);
-          }
-          if (result.memoryExtractionPromise) {
-            trackExtraction(thread.userId, result.memoryExtractionPromise);
-          }
-        },
-      );
-    });
+    return streamTurnEvents(c, threadId, thread.userId, handle);
   });
 
   app.post("/api/threads/:threadId/steer", async (c) => {
@@ -378,35 +400,7 @@ export function createAnvilServerApp(options: AnvilServerOptions): Hono {
       modelId,
     });
 
-    return streamSSE(c, async (stream) => {
-      let clientDisconnected = false;
-      stream.onAbort(() => {
-        clientDisconnected = true;
-        void engine.interruptTurn(threadId, handle.turnId);
-      });
-
-      await persistAndStreamTurn(
-        repo,
-        handle,
-        async (event) => {
-          if (clientDisconnected) {
-            return;
-          }
-          await stream.writeSSE({
-            event: "turn-event",
-            data: serializeTurnEvent(event),
-          });
-        },
-        (result) => {
-          if (result.passiveContextHash) {
-            threadPassiveContextHash.set(threadId, result.passiveContextHash);
-          }
-          if (result.memoryExtractionPromise) {
-            trackExtraction(thread.userId, result.memoryExtractionPromise);
-          }
-        },
-      );
-    });
+    return streamTurnEvents(c, threadId, thread.userId, handle);
   });
 
   app.post("/api/threads/:threadId/interrupt", async (c) => {

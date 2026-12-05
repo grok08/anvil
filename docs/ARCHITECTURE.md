@@ -326,12 +326,14 @@ export interface PageExtractor {
 export interface CodeSandbox {
   name: string;                           // "docker" | "pyodide" | "e2b"
   run(req: {
-    language: "python" | "javascript";
+    language: "python" | "javascript" | "typescript";
     code: string;
     timeoutMs: number;
     maxOutputBytes: number;               // Hard cap (e.g. 25_000 bytes)
     networkEnabled: false;                // Default-deny egress
-  }): Promise<{ stdout: string; stderr: string; exitCode: number; artifacts: SandboxFile[] }>;
+    abortSignal?: AbortSignal;
+    onResource?(handle: TurnResourceHandle): void; // Registers container cleanup with TurnEngine
+  }): Promise<{ stdout: string; stderr: string; exitCode: number; artifacts: SandboxFile[]; durationMs: number }>;
 }
 
 export interface TurnResourceHandle {
@@ -342,6 +344,7 @@ export interface TurnResourceHandle {
 
 - **Multi-query full-page research:** Run `route.searchQueries` in parallel → deduplicate URLs → score by domain authority + recency → fetch and extract clean Markdown from top 3–5 pages (recording any skipped/failed fetches in `AttemptRecord`) → register numbered `SourceRecord`s (`[1]..[N]`).
 - **Mandatory cleanup hooks:** Every active sandbox container, browser tab, or MCP stream registers a `TurnResourceHandle` with `TurnEngine`; `turn/completed` and `turn/interrupt` guarantee `onTurnEnded()` runs.
+- **Docker sandbox (`DockerCodeSandbox`, M4):** `docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534` with tmpfs `/tmp` + `/work`, memory/CPU/PID caps, and an in-container `timeout -s KILL` deadline. TypeScript runs on `node:22-alpine` via `--experimental-transform-types`. Timeout, abort, output-cap breach, and `onTurnEnded` all force-remove the named container with `docker rm --force` (killing the local CLI alone leaves the container running). Images are pre-pulled by `prepare()` at server/eval startup because runs never pull.
 
 ---
 
@@ -362,14 +365,18 @@ A stateful transform sitting on `item/agentMessage/delta`:
 - Checks every `[n]` against the turn's registered `SourceRecord` IDs (`1..N`).
 - Valid `[n]` passes through as a structured citation token; hallucinated/out-of-range `[99]` is stripped before reaching the renderer.
 
-#### Selective Verification Loop (`effort === "deep"` only)
-1. **Plan (hidden or collapsed `plan` item):** 3–5 bullet answer checklist derived from the query + sources.
-2. **Draft:** Generate full answer against the checklist + numbered evidence.
-3. **Critic check (only if `profile.calibration.needsCriticOnDeep && flags.selectiveVerify`):** Fast JSON rubric check:
+#### Selective Verification Loop (`effort === "deep"` only, plus failing sandbox tests on code turns)
+Implemented in `verifier.ts` (critic + repair) and `sandbox-runner.ts` (computation + draft tests); `turn-engine.ts` only orchestrates.
+1. **Plan (collapsed `plan` item):** Checklist derived from the query's own enumerated requirements, bullets, imperative sentences, and backticked signatures (`planner.ts`). When the query yields no real items, no plan item is emitted—no boilerplate UI theater.
+2. **Sandbox computation (`math_data` / non-code `needsCodeSandbox` turns):** Runs a user-supplied code block or a model-generated stdlib-only Python script (`math`, `statistics`, `decimal`, `fractions`, `csv`, …; other imports are rejected before execution) and injects the output as uncited ground truth.
+3. **Draft:** Generate full answer against the checklist + numbered evidence + sandbox output. Drafts are buffered only when they will be verified or are artifacts.
+4. **Draft code test (code turns, any effort, `flags.codeSandbox && flags.selectiveVerify`):** The largest Python/JS/TS block in the draft runs against a requirement-derived PASS/FAIL harness. A passing (exit 0) non-deep draft publishes immediately; a failing one goes to the critic.
+5. **Critic check (deep turns with `profile.calibration.needsCriticOnDeep && flags.selectiveVerify`, or failed code tests):** JSON rubric check parsed with the first-JSON-object extractor (tolerates preambles/fences), with one strict-JSON retry:
    - *Answered the actual user question?*
    - *Any numeric/factual claim unsupported by `[1..N]` or sandbox output?*
    - *Violates user's profile/conciseness preference?*
-   - Only runs a targeted repair pass if `pass === false` (avoids paying latency when draft is already strong).
+   - Only runs a targeted repair pass if `pass === false`; non-artifact repairs stream directly.
+6. **Graceful degradation:** Sandbox codegen/execution failures, critic errors, and repair errors (before any text is emitted) record a failed `AttemptRecord` and continue without sandbox evidence or publish the buffered draft. Only aborts end the turn early.
 
 ---
 
@@ -484,3 +491,4 @@ export interface EvalCase {
 | 2026-11-29 | Keep `@anvil/engine` pure and DB-free while `apps/server` owns Drizzle `bun:sqlite` DAG persistence; map `RouteDecision.effort` to AI SDK v7 top-level `reasoning` (`low` / `medium` / `provider-default`) and stream `reasoning-delta` immediately into `item/reasoningSummary/delta`. | Allows zero-DB in-process `@anvil/evals`, preserves clean package boundaries, and cuts `deepseek-v4.1-flash` hidden reasoning latency on `instant` and `coding_debug` turns. | Accepted |
 | 2026-11-29 | Add zero-config Exa MCP fallback (`https://mcp.exa.ai/mcp`, max 2 concurrent + HTTP 429 retry) behind SearXNG/Tavily/Exa/Brave auto-selection, query-aware section excerpting in `@anvil/tools`, and code-context-safe O(chunk) `[n]` stream filtering in `@anvil/engine`. | Enables out-of-the-box grounded web research with zero paid search keys, prevents head-only truncation from dropping deep doc/table sections, and stops citation stripping from corrupting `arr[0]` code syntax. | Accepted |
 | 2026-11-29 | Keep `@anvil/memory` DB- and model-driver-free behind `MemoryStore` + narrow provider callbacks, bridge `ModelGateway` (`jev-1.14`, `qwen3-embedding-8b`, chat extractor) inside `@anvil/engine`, and persist memory tables (`user_profiles`, `temporal_facts`, `episodic_summaries` BLOBs, `memory_feedback`, `turn_memory_citations`) in `apps/server` SQLite. | Preserves strict monorepo dependency boundaries, enables zero-DB in-process M3 evals, and delivers 100% precision/recall on temporal contradictions and distractor restraint (9/9 passed, 0/144 distractor leaks). | Accepted |
+| 2026-12-05 | M4: split the verifier (`verifier.ts`), sandbox orchestration (`sandbox-runner.ts`), planner, artifacts, and JSON extraction out of `turn-engine.ts`; every non-abort sandbox/critic/repair failure degrades to an `AttemptRecord` instead of failing the turn. Code turns test the draft in the sandbox at any effort and only pay for the critic when tests fail; the critic may never request hedges or retract claims merely absent from retrieved evidence. `CodeSandbox` adds `typescript`. `ModelCalibration.helperMaxOutputTokens` sizes critic/codegen budgets for hidden reasoning. Compose ships an egress-free DinD sandbox fed by a `crane` image-fetch step. | Ablation (`--disable-flags codeSandbox,selectiveVerify`, 2 runs per arm, `gpt-6-luna` judge): `deep_research` mean rubric 44.4% → 55.6% (1/6 → 2/6 cases) with no per-case regression; `math_data` (100%) and `coding_debug` (94.4%) are at ceiling in both arms, so the current golden cases cannot show lift there. | Accepted |

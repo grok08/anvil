@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+!.env.example
+.anvil
+.agents
+node_modules
+**/node_modules
+**/dist
+evals/runs
+*.log
+*.db
+*.db-wal
+*.db-shm

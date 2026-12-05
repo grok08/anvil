@@ -1,4 +1,5 @@
 import {
+  AttemptRecordSchema,
   ExperimentFlagsSchema,
   MemoryCitationSchema,
   SourceRecordSchema,
@@ -77,6 +78,7 @@ export const TurnResponseRecordSchema = z.object({
   citationStats: CitationStatsSchema,
   sources: z.array(SourceRecordSchema).optional(),
   memoryCitations: z.array(MemoryCitationSchema).optional(),
+  attempts: z.array(AttemptRecordSchema).optional(),
 });
 export type TurnResponseRecord = z.infer<typeof TurnResponseRecordSchema>;
 

@@ -7,7 +7,10 @@ import {
 } from "@anvil/engine";
 import { createModelGateway, DEFAULT_CHAT_MODEL } from "@anvil/models";
 import { createBuiltinSkillRegistry } from "@anvil/skills";
-import { createResearchPipelineFromEnv } from "@anvil/tools";
+import {
+  createDockerCodeSandboxFromEnv,
+  createResearchPipelineFromEnv,
+} from "@anvil/tools";
 import { createAnvilServerApp } from "./app.ts";
 import { SqliteMemoryStore } from "./db/memory-store.ts";
 import { DagRepository } from "./db/repository.ts";
@@ -27,6 +30,7 @@ const router = createAdaptiveRouter({
   fallbackModelId: defaultModelId,
 });
 const researcher = createResearchPipelineFromEnv();
+const sandbox = createDockerCodeSandboxFromEnv();
 const repo = new DagRepository(dbPath);
 const memoryStore = new SqliteMemoryStore(repo);
 const memory = createModelBackedMemoryCurator({
@@ -39,6 +43,7 @@ const engine = new TurnEngine({
   skills,
   router,
   researcher,
+  sandbox,
   memory,
   defaultModelId,
 });
@@ -56,9 +61,29 @@ const app = createAnvilServerApp({
 const server = Bun.serve({
   port,
   hostname,
+  // Turns stream SSE heartbeats every 5 s; this only bounds truly dead sockets.
+  idleTimeout: 120,
   fetch: app.fetch,
 });
 
 process.stdout.write(
-  `Anvil server listening on http://${server.hostname}:${server.port} (db: ${dbPath}, model: ${defaultModelId}, search: ${researcher?.providerName ?? "disabled"}, memory: sqlite)\n`,
+  `Anvil server listening on http://${server.hostname}:${server.port} (db: ${dbPath}, model: ${defaultModelId}, search: ${researcher?.providerName ?? "disabled"}, memory: sqlite, sandbox: ${sandbox ? sandbox.name : "disabled"})\n`,
 );
+
+if (sandbox && process.env.ANVIL_SANDBOX_PREPARE !== "off") {
+  // Sandbox runs use --pull never, so make images available up front without blocking startup.
+  void (async () => {
+    if (!(await sandbox.isAvailable())) {
+      process.stdout.write(
+        "Code sandbox: Docker daemon unreachable; sandbox steps will degrade gracefully until it is available.\n",
+      );
+      return;
+    }
+    const images = await sandbox.prepare();
+    process.stdout.write(
+      `Code sandbox images: ${Object.entries(images)
+        .map(([image, state]) => `${image}=${state}`)
+        .join(", ")}\n`,
+    );
+  })();
+}

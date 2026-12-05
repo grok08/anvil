@@ -17,6 +17,11 @@ export const ModelCalibrationSchema = z.object({
   needsCriticOnDeep: z.boolean(),
   recommendedTemperature: z.number().min(0).max(2),
   maxToolSchemaDepth: z.number().int().positive(),
+  /**
+   * Output-token cap for non-streamed helper calls (critic, sandbox codegen). Reasoning
+   * tokens count against it, so native-reasoning models need far more than the visible text.
+   */
+  helperMaxOutputTokens: z.number().int().positive().optional(),
 });
 export type ModelCalibration = z.infer<typeof ModelCalibrationSchema>;
 

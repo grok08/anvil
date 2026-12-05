@@ -86,6 +86,40 @@ Run `bun test` at the repository root to execute every workspace test file. Run 
 
 For local dev, run `bun run dev` (`scripts/dev.ts`) rather than `bun run --parallel` with `--filter @anvil/server dev`: running `bun --watch apps/server/src/index.ts` from the repo root avoids 35 out-of-project watch warnings on `packages/*`, and `scripts/dev.ts` binds single-key `q` (plus `Ctrl+C`) to `taskkill /PID <pid> /T /F` on Windows so nested Vite `node` processes never stay orphaned under ConPTY.
 
+## Code sandbox, verifier, and self-hosting (Milestone 4)
+
+### Send SSE heartbeats; Bun closes silent sockets and that interrupts the turn
+
+`Bun.serve` closes sockets idle past `idleTimeout` (default 10 s). In `apps/server/src/app.ts` the SSE `stream.onAbort` then calls `engine.interruptTurn`, so the first compose smoke turn died with `ECONNRESET` during the silent sandbox-codegen phase. `streamTurnEvents` now writes a `: keep-alive` SSE comment every 5 s (clients ignore lines without `data:`), and `apps/server/src/index.ts` sets `idleTimeout: 120`. Any future silent phase (MCP tools, long critics) is covered by the heartbeat, not by raising the timeout.
+
+### Kill the container, not just the `docker` CLI
+
+Killing the local `docker run` process leaves the container running inside the daemon. `DockerCodeSandbox` names every container and runs `docker rm --force <name>` on timeout, abort, output-cap breach, and `onTurnEnded` (retrying once on "no such container" while the create races). A missing `docker` binary surfaces as `SandboxUnavailableError` and cleanup failures never mask the original spawn error. A bun stub CLI (`packages/tools/test/fixtures/docker-stub.ts`) tests this lifecycle deterministically; a real-Docker smoke test runs when a daemon is available.
+
+### An internal DinD network cannot pull images; fetch on egress and run with `--pull never`
+
+`docker:27-dind` on an `internal: true` network can never pull `python:3.13-alpine` / `node:22-alpine`. `compose.yaml` fetches image tarballs with `crane` on a separate egress network, then `docker load`s and retags them into DinD before `app` starts, keeping the daemon egress-free. Runs use `--pull never` so a missing image fails fast instead of hanging; `prepare()` pre-pulls on host Docker for local dev and evals. DinD's generated TLS cert SANs include the service hostname, so the service must be named and hostnamed `docker` and clients use `DOCKER_HOST=tcp://docker:2376` with `DOCKER_TLS_VERIFY=1`.
+
+### Budget helper calls for hidden reasoning, and retry empty or unparseable output once
+
+With a 4,096-token cap, `deepseek-v4.1-flash` returned empty or truncated sandbox scripts (one retry began with a literal unclosed `` ```python `` line) because 4–9k hidden reasoning tokens count against `maxOutputTokens`. `ModelCalibration.helperMaxOutputTokens` (16,384 for deepseek; defaults to 16,384 for native-reasoning profiles and 4,096 otherwise) now sizes critic and codegen calls. Both retry once (the critic with a strict "JSON only" follow-up), and `extractCodeFromModelOutput` strips unclosed fences.
+
+### AI SDK `fullStream` error parts are not always fatal
+
+`streamText().fullStream` emits `{ type: "error" }` parts and keeps streaming. Some are recoverable: a provider chunk with a LaTeX `\(` produced `JSON Parse error: Invalid escape character (` mid-answer. Throwing on every error part failed an otherwise-correct `math_data` turn, while ignoring them all let a dead provider masquerade as an empty answer. `createAiSdkStreamExecutor` throws the error only when the call produced no text.
+
+### Keep the critic from buying hedges
+
+Without an explicit rule, the critic failed a correct `deep_research` draft for "sources are undated; add a caveat", and the repaired answer lost a rubric item to the judge. The critic prompt in `packages/engine/src/verifier.ts` now forbids failing a draft to request hedging, freshness disclaimers, or length; issues must make the answer more correct or complete. Off-deep code turns only pay for the critic when sandbox tests of the draft fail.
+
+### Inject the artifact CSP into the existing `<head>`
+
+Wrapping a full `<!doctype html><html>` artifact inside another document's `<body>` produces nested documents whose own `<head>` escapes the CSP. `apps/web/src/components/artifact-document.ts` inserts the CSP `<meta>` as the first child of the artifact's existing `<head>` (creating one when missing) and wraps only fragments and bare SVG. `navigate-to` was dropped from the spec and browsers warn on it.
+
+### Do not author JS template literals inside PowerShell here-strings
+
+PowerShell treats `` ` `` as its escape character in double-quoted strings and here-strings, which mangles `${...}` template literals in TypeScript written through the shell. Use the edit tool, or a single-quoted `@'...'@` here-string piped to a file, and preserve the repository's CRLF line endings when splicing.
+
 ## Eval and benchmark discipline
 
 ### Never let a model grade its own baseline
@@ -126,3 +160,5 @@ The Milestone 0 baseline (`2026-11-28_18-05-41-735_baseline-raw.json` vs. `2026-
 4. **M3 closed personalization recall, restraint, and temporal contradiction against noisy memory dumps without domain hardcoding.** After expanding the 9 personalization cases with 16 noisy distractors and true flat timestamp-only contradictions (`validTo: null`, `supersededById: null`, no transition prose), `baseline-naive-memory` dropped to **7/9 (77.8% case pass, 88.9% rubric; 1/3 = 33.3% on `memory_contradiction`)**. `anvil-flash` with `@anvil/memory` + domain-agnostic `jev-1.14` gating + `memoryDepth` scoping + temporal supersession reached **9/9 (100.0% case pass, 100.0% rubric pass, 0.0% forbidden violations, 0 distractor leaks across all 144 distractors)** at `$0.00443` total (`$0.00044/turn`), winning **6W / 3L / 0T (66.7%)** blindly vs. `baseline-naive-memory` and **8W / 1L / 0T (88.9%)** vs. `reference-frontier` (`qwen4-max`), alongside live `qwen3-embedding-8b` episodic recall verification (`0.80` cosine on matching past thread vs. `0.25–0.30` unrelated).
 5. **Remaining gaps map cleanly to M4 (sandbox + selective verifier + artifacts).** The two remaining `deep_research` strict-rubric misses (`dr-sqlite-vs-postgres-local-ai` omitting float16/int8/halfvec reductions, and `dr-ai-sdk-v6-v7-streaming-migration` misstating `LanguageModelV3` instead of `LanguageModelV4` despite citing v7 docs) and `math_data` precision directly motivate M4's code sandbox and draft -> critic selective verifier.
 6. **Live tests beat mocked HTTP tests.** Testing against real `Bun.serve` endpoints and live OpenCode Go / Exa MCP routes caught real bugs (`User-Agent` overwrite, `/systemone/v1/systemone` wire shape, Exa MCP 429 rate limits, TC39 Markdown reference-link footers, and `jev-1.14` `GENERAL_MEMORY` vs. `SAVED_MEMORY` relevance calibration) before downstream milestones depended on them.
+7. **M4 lift is real on `deep_research` but invisible at the ceiling.** Ablation runs (`--label m4-before --disable-flags codeSandbox,selectiveVerify` vs. `--label m4-after`, 2 runs each, `gpt-6-luna` judge, `evals/runs/2026-12-05_*`) gave: `deep_research` mean rubric **44.4% → 55.6%** (1/6 → 2/6; `dr-sqlite-vs-postgres-local-ai` 50.0% → 66.7%, `dr-bun-sqlite-vs-libsql-vs-pglite-2026` 83.3% → 100.0%, `dr-ai-sdk-v6-v7-streaming-migration` 0% → 0%); `math_data` 6/6 and 100% rubric in both arms; `coding_debug` 5/6 and 94.4% in both arms. On the coding cases, sandbox harnesses ran against real drafts (`Draft tests passed 8/8`, `10/10`, `14/14`); M4 roughly doubled cost there ($0.0359 → $0.0866 for 6 runs). Single-run pass/fail swung by ±1 case per category between identical configs, and blind pairwise vs. `qwen4-max` was 8W/1L and 7W/2L before vs. 6W/3L and 7W/2L after, which is within noise. Before claiming `math_data`/`coding_debug` lift, add harder golden cases where the raw draft fails (multi-step numeric pipelines, bugs only observable by execution), and always compare ≥2 runs per arm.
+8. **A critic that rewards hedging is worse than no critic.** With "unsupported by evidence" as a failure reason, the critic made repairs retract correct claims the retrieved pages happened not to mention, which dropped `dr-bun-sqlite-vs-libsql-vs-pglite-2026` from 83.3% to 50.0%. Restricting failures to contradictions and mis-cited `[n]` restored it to 100.0% in both reruns.

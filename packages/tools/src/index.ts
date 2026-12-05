@@ -1,4 +1,5 @@
 export * from "./types.ts";
+export * from "./sandbox/docker.ts";
 export * from "./url.ts";
 export * from "./search/searxng.ts";
 export * from "./search/tavily.ts";

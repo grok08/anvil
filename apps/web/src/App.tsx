@@ -54,6 +54,7 @@ import {
   updateUserProfile,
 } from "./api/client.ts";
 import { AssistantAnswer } from "./components/AssistantAnswer.tsx";
+import type { DisplayArtifact } from "./components/artifact-document.ts";
 import { MemoryInspector } from "./components/MemoryInspector.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { TopBar } from "./components/TopBar.tsx";
@@ -70,6 +71,7 @@ interface LiveTurnState {
   reasoningText: string;
   assistantText: string;
   toolOutputText: string;
+  artifacts: DisplayArtifact[];
   sources: SourceRecord[];
   memoryCitations: MemoryCitation[];
   stage: TurnStage | null;
@@ -85,6 +87,7 @@ interface DisplayTurn {
   reasoningText: string;
   assistantText: string;
   toolOutputText: string;
+  artifacts: DisplayArtifact[];
   sources: SourceRecord[];
   memoryCitations: MemoryCitation[];
   stage: TurnStage | null;
@@ -379,6 +382,7 @@ export function App() {
         reasoningText: "",
         assistantText: "",
         toolOutputText: "",
+        artifacts: [],
         sources: [],
         memoryCitations: [],
         stage: "routing",
@@ -439,6 +443,28 @@ export function App() {
               break;
             case "item/toolOutput/delta":
               scheduler.pushToolOutput(event.itemId, event.delta);
+              break;
+            case "item/artifact/delta":
+              setLiveTurn((prev) => {
+                if (!prev) return prev;
+                const existing = prev.artifacts.find((a) => a.id === event.artifactId);
+                return {
+                  ...prev,
+                  artifacts: existing
+                    ? prev.artifacts.map((a) =>
+                        a.id === event.artifactId ? { ...a, content: a.content + event.delta } : a,
+                      )
+                    : [
+                        ...prev.artifacts,
+                        {
+                          id: event.artifactId,
+                          mimeType: event.mimeType,
+                          title: event.title,
+                          content: event.delta,
+                        },
+                      ],
+                };
+              });
               break;
             case "source/registered":
               setLiveTurn((prev) => {
@@ -575,7 +601,7 @@ export function App() {
         id: turn.id,
         userText: turn.userText,
         reasoningText: turn.items
-          .filter((item) => item.kind === "reasoningSummary")
+          .filter((item) => item.kind === "reasoningSummary" || item.kind === "plan")
           .map((item) => item.content.text)
           .join(""),
         assistantText: turn.items
@@ -583,9 +609,22 @@ export function App() {
           .map((item) => item.content.text)
           .join(""),
         toolOutputText: turn.items
-          .filter((item) => item.kind === "toolCall" || item.kind === "webSearch")
+          .filter(
+            (item) =>
+              item.kind === "toolCall" ||
+              item.kind === "webSearch" ||
+              item.kind === "codeExecution",
+          )
           .map((item) => item.content.text)
           .join(""),
+        artifacts: turn.items
+          .filter((item) => item.kind === "artifact")
+          .map((item) => ({
+            id: item.content.artifactId ?? item.id,
+            mimeType: item.content.mimeType ?? "text/html",
+            title: item.content.title ?? "Artifact",
+            content: item.content.text,
+          })),
         sources: turn.sources,
         memoryCitations: turn.memoryCitations ?? [],
         stage: null,
@@ -603,6 +642,7 @@ export function App() {
         reasoningText: liveTurn.reasoningText,
         assistantText: liveTurn.assistantText,
         toolOutputText: liveTurn.toolOutputText,
+        artifacts: liveTurn.artifacts,
         sources: liveTurn.sources,
         memoryCitations: liveTurn.memoryCitations,
         stage: liveTurn.stage,
@@ -854,6 +894,7 @@ export function App() {
                             text={turn.assistantText}
                             reasoningText={turn.reasoningText}
                             toolOutputText={turn.toolOutputText}
+                            artifacts={turn.artifacts}
                             sources={turn.sources}
                             memoryCitations={turn.memoryCitations}
                             stage={turn.stage}

@@ -185,6 +185,12 @@ export function renderScorecardMarkdown(scorecard: EvalRunScorecard): string {
     `| Arm | \`${scorecard.arm}\` |`,
     `| Model | \`${scorecard.modelId}\` |`,
     `| Judge | \`${scorecard.judgeModelId}\` |`,
+    `| Disabled flags | ${
+      Object.entries(scorecard.flags)
+        .filter(([, enabled]) => !enabled)
+        .map(([flag]) => `\`${flag}\``)
+        .join(", ") || "none"
+    } |`,
     `| Started | ${scorecard.startedAt} |`,
     `| Completed | ${scorecard.completedAt} |`,
     "",
@@ -215,6 +221,25 @@ export function renderScorecardMarkdown(scorecard: EvalRunScorecard): string {
     lines.push(
       `| \`${category}\` | ${stats.passedCases}/${stats.totalCases} | ${pct(stats.casePassRate)} | ${pct(stats.rubricPassRate)} | ${pct(stats.forbiddenViolationRate)} | ${catCite} | ${stats.medianTtftMs} ms | ${fmtUsd(stats.meanCostPerTurnUsd)} |`,
     );
+  }
+
+  const ledger = new Map<string, number>();
+  for (const result of scorecard.results) {
+    for (const turn of result.turnResponses) {
+      for (const attempt of turn.attempts ?? []) {
+        if (attempt.subsystem === "sandbox" || attempt.subsystem === "model") {
+          const target = attempt.target.replace(/^anvil-sbx-\w+$/, "sandbox_cleanup");
+          const key = `${attempt.subsystem}:${target}:${attempt.outcome}`;
+          ledger.set(key, (ledger.get(key) ?? 0) + 1);
+        }
+      }
+    }
+  }
+  if (ledger.size > 0) {
+    lines.push("", "## Sandbox & Verifier Attempt Ledger", "", "| Attempt | Count |", "| --- | --- |");
+    for (const [key, count] of [...ledger.entries()].sort()) {
+      lines.push(`| \`${key}\` | ${count} |`);
+    }
   }
 
   const failed = scorecard.results.filter(

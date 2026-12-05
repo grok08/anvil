@@ -20,6 +20,7 @@ import {
 } from "@anvil/protocol";
 import { generateText } from "ai";
 import { z } from "zod";
+import { extractFirstJsonObject } from "./json-extract.ts";
 import type { ConversationMessage, TurnRouter } from "./types.ts";
 
 interface ClassificationRule {
@@ -47,6 +48,18 @@ const DEBUGGING_PATTERN =
 
 const CODING_PATTERN =
   /\b(implement|typescript|javascript|python|sql|function|class|regex|algorithm|code block|snippet|token bucket|rate limiter|api endpoint|github actions|workflow|settings\.json)\b|\bwrite a (function|class|script|parser|program|module|component|query|test)\b/i;
+
+// Visual/interactive deliverables rendered in the sandboxed artifact iframe.
+const ARTIFACT_REQUEST_PATTERN =
+  /\b(create|build|make|generate|render|draw|design|mock up)\b[^.?!\n]{0,80}?\b(interactive|charts?|graphs?|dashboard|visuali[sz]ation|diagram|infographic|svg|html (?:page|demo|widget|mockup|prototype)|landing page|web ?page|widget|mockup|playground|simulator|animation)\b/i;
+
+// Code deliverables stay code_first even when the prompt mentions HTML, demos, or visuals.
+const CODE_DELIVERABLE_PATTERN =
+  /\b(parser|script|function|class|library|module|package|cli|command[- ]line|api|endpoint|server|backend|middleware|test suite|unit tests?|compiler|lexer|tokenizer|regex|sdk|algorithm|migration)\b/i;
+
+export function isArtifactRequest(query: string): boolean {
+  return ARTIFACT_REQUEST_PATTERN.test(query) && !CODE_DELIVERABLE_PATTERN.test(query);
+}
 
 const MATH_DATA_PATTERN =
   /\b(calculate|compute|bytes|mib|gib|float32|float16|int8|probability|compound|regression|variance|expected value|formula|equation|solve for)\b/i;
@@ -114,8 +127,18 @@ const CLASSIFICATION_RULES: readonly ClassificationRule[] = [
     skillName: "code-debug",
     shouldClarify: false,
     needsWebSearch: false,
-    needsCodeSandbox: false,
+    needsCodeSandbox: true,
     matches: (q) => DEBUGGING_PATTERN.test(q),
+  },
+  {
+    taskType: "general",
+    effort: "grounded",
+    answerShape: "artifact",
+    skillName: "none",
+    shouldClarify: false,
+    needsWebSearch: false,
+    needsCodeSandbox: false,
+    matches: (q) => isArtifactRequest(q),
   },
   {
     taskType: "coding",
@@ -263,7 +286,19 @@ function enforceRouteInvariants(
     searchQueries = decomposeSearchQueriesHeuristic(query);
   }
 
-  const needsCodeSandbox = flags.codeSandbox ? raw.needsCodeSandbox : false;
+  // M4: exact arithmetic and debugging are always checked by execution when the sandbox is enabled.
+  const needsCodeSandbox = flags.codeSandbox
+    ? raw.needsCodeSandbox ||
+      raw.taskType === "math_data" ||
+      raw.taskType === "debugging"
+    : false;
+
+  let answerShape: AnswerShape = raw.answerShape;
+  if (isArtifactRequest(query)) {
+    answerShape = "artifact";
+  } else if (answerShape === "artifact" && CODE_DELIVERABLE_PATTERN.test(query)) {
+    answerShape = "code_first";
+  }
 
   // Preserve fast-path invariant: instant tier never triggers search or sandbox.
   // If search or sandbox is genuinely required, promote effort from instant -> grounded.
@@ -279,7 +314,7 @@ function enforceRouteInvariants(
   return RouteDecisionSchema.parse({
     taskType: raw.taskType,
     effort,
-    answerShape: raw.answerShape,
+    answerShape,
     needsWebSearch,
     searchQueries,
     needsCodeSandbox,
@@ -405,17 +440,6 @@ export function createHeuristicRouter(): TurnRouter {
   };
 }
 
-function extractFirstJsonObject(raw: string): unknown {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced?.[1]?.trim() ?? trimmed;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start === -1 || end === -1 || end < start) {
-    throw new Error("Router chat fallback did not return a JSON object");
-  }
-  return JSON.parse(candidate.slice(start, end + 1));
-}
 
 const QueryDecompositionSchema = z.object({
   queries: z.array(z.string().min(1)).min(1).max(4),
@@ -454,7 +478,8 @@ function buildDecisionQuestions(
           "Latest stable releases, recent 2026 events, newly published standards, or current version status",
         deep_research:
           "Multi-source deep technical analysis, migration study, architecture comparison, or benchmark synthesis",
-        coding: "Implementing code, functions, classes, scripts, or configs",
+        coding:
+          "Implementing code deliverables: functions, classes, parsers, scripts, CLIs, APIs, or configs (even when they process HTML or produce demos)",
         debugging: "Finding bugs, race conditions, leaks, or fixing broken code",
         comparison:
           "Comparing tools, libraries, or approaches with tradeoffs and a recommendation",
@@ -485,7 +510,8 @@ function buildDecisionQuestions(
         structured_guide: "Scannable sections or bullets with concrete rules or next steps",
         comparison_table: "Markdown comparison table plus decisive conditional recommendation",
         code_first: "Lead directly with clean runnable code followed by brief edge cases",
-        artifact: "Self-contained standalone document or interactive artifact",
+        artifact:
+          "ONLY for a visual or interactive deliverable rendered in the browser (chart, dashboard, diagram, SVG, interactive HTML page or demo). Never for parsers, scripts, functions, libraries, or other code deliverables (use code_first)",
         prose: "Crisp publication-ready prose, email, or RFC text with zero filler",
       },
     },
@@ -497,7 +523,7 @@ function buildDecisionQuestions(
     needs_code_sandbox: {
       type: "noul",
       instructions:
-        "Does answering accurately require executing code to compute exact multi-step arithmetic, CSV statistics, or cohort calculations?",
+        "Answer YES if a correct answer depends on executing code in an isolated sandbox: exact multi-step arithmetic, financial/compound math, CSV or statistical aggregation, or writing/fixing TypeScript, JavaScript, or Python whose behavior should be verified by running a test. Answer NO for prose, comparisons, factual lookups, and conceptual explanations.",
     },
     should_clarify: {
       type: "noul",
@@ -633,6 +659,8 @@ export function createAdaptiveRouter(options: AdaptiveRouterOptions): TurnRouter
 Rules:
 - Today's date is ${input.todayIso}. Set needsWebSearch=true for 2026 release status, current events, newly approved specs, or requests asking for official documentation citations.
 - Set effort="instant" and needsWebSearch=false for short timeless facts, CLI commands, or direct explanations.
+- Use answerShape="artifact" ONLY for visual/interactive browser deliverables (charts, dashboards, diagrams, SVG, interactive HTML demos); code deliverables such as parsers, scripts, or functions are "code_first".
+- Set needsCodeSandbox=true for exact arithmetic, CSV/statistical aggregation, or code whose behavior should be verified by running a test.
 - Available skills:
 ${skillIndex}`;
 

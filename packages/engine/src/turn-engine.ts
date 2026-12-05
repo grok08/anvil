@@ -24,10 +24,25 @@ import {
 } from "@anvil/protocol";
 import { SkillRegistry, type LoadedSkill } from "@anvil/skills";
 import { streamText, type ModelMessage } from "ai";
+import { MAX_ARTIFACT_BYTES, parseArtifact } from "./artifact.ts";
 import { AsyncEventQueue } from "./async-queue.ts";
 import { CitationStreamFilter } from "./citation-validator.ts";
+import {
+  elapsedMs,
+  errorMessage,
+  isAbortError,
+  mergeUsage,
+} from "./model-calls.ts";
+import { deriveAnswerChecklist } from "./planner.ts";
 import { compileTurnPrompt } from "./prompt-compiler.ts";
 import { createHeuristicRouter } from "./router.ts";
+import {
+  isCodeTask,
+  runComputationStep,
+  runDraftCodeCheck,
+  type SandboxEvidence,
+  type SandboxStepContext,
+} from "./sandbox-runner.ts";
 import {
   ActiveTurnError,
   SteerConflictError,
@@ -40,11 +55,14 @@ import {
   type ReasoningEffortLevel,
   type RunTurnInput,
   type SteerTurnInput,
+  type TurnCodeSandbox,
+  type TurnCritic,
   type TurnExecutionHandle,
   type TurnExecutionResult,
   type TurnResearcher,
   type TurnRouter,
 } from "./types.ts";
+import { buildRepairRequest, runModelCritic } from "./verifier.ts";
 
 export interface TurnEngineOptions {
   gateway?: ModelGateway;
@@ -52,6 +70,9 @@ export interface TurnEngineOptions {
   router?: TurnRouter;
   researcher?: TurnResearcher;
   memory?: MemoryCurator;
+  sandbox?: TurnCodeSandbox;
+  /** Overrides the model-backed critic (tests, custom verifiers). */
+  critic?: TurnCritic;
   defaultModelId?: string;
   defaultFlags?: ExperimentFlags;
   streamExecutor?: ModelStreamExecutor;
@@ -75,16 +96,6 @@ interface ActiveTurnRecord {
 
 function defaultIdGenerator(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-}
-
-function isAbortError(error: unknown): boolean {
-  if (error instanceof DOMException && error.name === "AbortError") {
-    return true;
-  }
-  if (error instanceof Error && error.name === "AbortError") {
-    return true;
-  }
-  return false;
 }
 
 function resolveReasoningEffort(
@@ -116,16 +127,27 @@ export function createAiSdkStreamExecutor(): ModelStreamExecutor {
       messages,
       temperature: request.temperature,
       reasoning: request.reasoning,
+      maxOutputTokens: request.maxOutputTokens,
       abortSignal: request.abortSignal,
     });
 
     async function* iterateChunks(): AsyncIterable<ModelStreamChunk> {
+      // fullStream reports provider failures as parts. Some are recoverable (e.g. one
+      // unparseable SSE chunk), so only surface them when the call produced no text at all.
+      let streamError: unknown;
+      let sawText = false;
       for await (const part of result.fullStream) {
         if (part.type === "reasoning-delta" && part.text.length > 0) {
           yield { type: "reasoning-delta", text: part.text };
         } else if (part.type === "text-delta" && part.text.length > 0) {
+          sawText = true;
           yield { type: "text-delta", text: part.text };
+        } else if (part.type === "error") {
+          streamError = part.error;
         }
+      }
+      if (!sawText && streamError !== undefined) {
+        throw streamError instanceof Error ? streamError : new Error(String(streamError));
       }
     }
 
@@ -192,6 +214,8 @@ export class TurnEngine {
   private readonly defaultModelId: string;
   private readonly defaultFlags: ExperimentFlags;
   private readonly streamExecutor: ModelStreamExecutor;
+  private readonly sandbox?: TurnCodeSandbox;
+  private readonly critic?: TurnCritic;
   private readonly nextId: (prefix: string) => string;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
 
@@ -201,6 +225,8 @@ export class TurnEngine {
     this.router = options.router ?? createHeuristicRouter();
     this.researcher = options.researcher;
     this.memory = options.memory;
+    this.sandbox = options.sandbox;
+    this.critic = options.critic;
     this.defaultModelId = options.defaultModelId ?? DEFAULT_CHAT_MODEL;
     this.defaultFlags = options.defaultFlags ?? { ...DEFAULT_EXPERIMENT_FLAGS };
     this.streamExecutor =
@@ -460,6 +486,133 @@ export class TurnEngine {
       });
     };
 
+    const emitReasoningText = (text: string): void => {
+      if (text.length === 0) {
+        return;
+      }
+      if (openAgentItemId) {
+        queue.push({ type: "item/completed", threadId, turnId, itemId: openAgentItemId });
+        openAgentItemId = null;
+      }
+      if (!openReasoningItemId) {
+        openReasoningItemId = this.nextId("itm");
+        queue.push({
+          type: "item/started",
+          threadId,
+          turnId,
+          itemId: openReasoningItemId,
+          role: "work",
+          itemKind: "reasoningSummary",
+        });
+      }
+      reasoningText += text;
+      queue.push({
+        type: "item/reasoningSummary/delta",
+        threadId,
+        turnId,
+        itemId: openReasoningItemId,
+        summaryIndex: reasoningSummaryIndex,
+        delta: text,
+      });
+    };
+
+    const emitPlan = (checklist: readonly string[]): void => {
+      const planItemId = this.nextId("itm");
+      const text = checklist.map((item) => `- ${item}`).join("\n");
+      queue.push({
+        type: "item/started",
+        threadId,
+        turnId,
+        itemId: planItemId,
+        role: "work",
+        itemKind: "plan",
+      });
+      queue.push({
+        type: "item/reasoningSummary/delta",
+        threadId,
+        turnId,
+        itemId: planItemId,
+        summaryIndex: reasoningSummaryIndex++,
+        delta: `${text}\n`,
+      });
+      queue.push({ type: "item/completed", threadId, turnId, itemId: planItemId });
+    };
+
+    /** Publishes a buffered artifact-shaped answer as an artifact item, or as prose if none is found. */
+    const publishArtifactAnswer = (answer: string): void => {
+      const parsed = parseArtifact(answer);
+      if (!parsed || Buffer.byteLength(parsed.content, "utf8") > MAX_ARTIFACT_BYTES) {
+        recordAttempt({
+          subsystem: "model",
+          target: "artifact_generation",
+          outcome: parsed ? "failed" : "skipped",
+          reason: parsed
+            ? `Artifact exceeded the ${MAX_ARTIFACT_BYTES}-byte limit; returned as text`
+            : "Model answer contained no HTML or SVG artifact; returned as text",
+          durationMs: 0,
+        });
+        emitAgentText(answer);
+        return;
+      }
+      const artifactItemId = this.nextId("itm");
+      const artifactId = this.nextId("art");
+      queue.push({
+        type: "item/started",
+        threadId,
+        turnId,
+        itemId: artifactItemId,
+        role: "keep",
+        itemKind: "artifact",
+      });
+      for (let offset = 0; offset < parsed.content.length; offset += 8_000) {
+        queue.push({
+          type: "item/artifact/delta",
+          threadId,
+          turnId,
+          itemId: artifactItemId,
+          artifactId,
+          mimeType: parsed.mimeType,
+          title: parsed.title,
+          delta: parsed.content.slice(offset, offset + 8_000),
+        });
+      }
+      queue.push({ type: "item/completed", threadId, turnId, itemId: artifactItemId });
+      recordAttempt({
+        subsystem: "model",
+        target: "artifact_generation",
+        outcome: "succeeded",
+        durationMs: 0,
+      });
+      if (ttftMs === null) {
+        ttftMs = elapsedMs(startedAt);
+      }
+      emitAgentText(parsed.prose);
+      // Keep the source in history so follow-up turns can revise the artifact.
+      const fence = parsed.mimeType === "image/svg+xml" ? "svg" : "html";
+      assistantText = `${assistantText ? `${assistantText}\n\n` : ""}\`\`\`${fence}\n${parsed.content}\n\`\`\``;
+    };
+
+    const sandboxEvents: SandboxStepContext["events"] = {
+      stage: (detail) =>
+        queue.push({ type: "turn/stage", threadId, turnId, stage: "running_code", detail }),
+      openCodeItem: () => {
+        const itemId = this.nextId("itm");
+        queue.push({
+          type: "item/started",
+          threadId,
+          turnId,
+          itemId,
+          role: "work",
+          itemKind: "codeExecution",
+        });
+        return itemId;
+      },
+      appendCodeOutput: (itemId, delta) =>
+        queue.push({ type: "item/toolOutput/delta", threadId, turnId, itemId, delta }),
+      closeCodeItem: (itemId) =>
+        queue.push({ type: "item/completed", threadId, turnId, itemId }),
+    };
+
     const closeOpenItems = (): void => {
       if (openSearchItemId) {
         queue.push({
@@ -700,6 +853,51 @@ export class TurnEngine {
         sessionId: threadId,
       });
 
+      const sandboxEnabled =
+        flags.codeSandbox && route.needsCodeSandbox && !isFastPathRoute(route);
+      const codeTask = isCodeTask(route);
+      const sandboxContext: SandboxStepContext = {
+        sandbox: this.sandbox,
+        streamExecutor: this.streamExecutor,
+        model: resolved.model,
+        modelId,
+        profile: resolved.profile,
+        abortSignal: abortController.signal,
+        events: sandboxEvents,
+        recordAttempt,
+        registerResource: (handle) => this.registerResource(threadId, turnId, handle),
+      };
+
+      let computation: SandboxEvidence | undefined;
+      if (sandboxEnabled && !codeTask) {
+        const outcome = await runComputationStep(sandboxContext, { query: input.input });
+        usage = mergeUsage(usage, outcome.usage);
+        computation = outcome.evidence;
+      }
+
+      if (abortController.signal.aborted) {
+        status = "interrupted";
+        return;
+      }
+
+      const shouldVerifyDraft =
+        route.effort === "deep" &&
+        flags.selectiveVerify &&
+        resolved.profile.calibration.needsCriticOnDeep;
+      // Code turns are tested in the sandbox at any effort; the critic + repair pass only
+      // runs off-deep when that execution evidence shows a failure.
+      const testDraftCode = sandboxEnabled && codeTask && flags.selectiveVerify;
+      const checklist =
+        route.effort === "deep" && flags.selectiveVerify
+          ? deriveAnswerChecklist(input.input, {
+              sourceCount: registeredSources.length,
+              hasSandboxResult: Boolean(computation),
+            })
+          : [];
+      if (checklist.length > 0) {
+        emitPlan(checklist);
+      }
+
       const compiled = compileTurnPrompt({
         route,
         profile: resolved.profile,
@@ -707,6 +905,8 @@ export class TurnEngine {
         skill: matchedSkill,
         memoryPromptBlock: combinedMemoryBlock || undefined,
         evidencePromptBlock: combinedEvidenceBlock || undefined,
+        sandboxPromptBlock: computation?.promptBlock,
+        checklist,
       });
 
       queue.push({
@@ -720,85 +920,214 @@ export class TurnEngine {
         ...active.history,
         { role: "user", content: input.input },
       ];
+      const isArtifact = route.answerShape === "artifact";
+      const bufferDraft = shouldVerifyDraft || testDraftCode || isArtifact;
 
-      const streamResult = this.streamExecutor({
-        model: resolved.model,
-        modelId,
-        profile: resolved.profile,
-        system: compiled.system,
-        messages,
-        temperature: resolved.profile.calibration.recommendedTemperature,
-        reasoning: resolveReasoningEffort(resolved.profile, route.effort),
-        abortSignal: abortController.signal,
-      });
-
-      const citationFilter = flags.citationValidation
-        ? new CitationStreamFilter(registeredSources.length)
-        : null;
-
-      for await (const chunk of streamResult.chunks) {
-        if (abortController.signal.aborted) {
-          status = "interrupted";
-          break;
-        }
-
-        if (chunk.type === "reasoning-delta") {
-          if (openAgentItemId) {
-            queue.push({
-              type: "item/completed",
-              threadId,
-              turnId,
-              itemId: openAgentItemId,
-            });
-            openAgentItemId = null;
+      // Streams one model pass; buffered passes return text instead of emitting it.
+      const runPass = async (
+        request: Pick<ModelStreamRequest, "system" | "messages">,
+        buffered: boolean,
+        progress: { emitted: boolean } = { emitted: false },
+      ): Promise<string> => {
+        const stream = this.streamExecutor({
+          model: resolved.model,
+          modelId,
+          profile: resolved.profile,
+          system: request.system,
+          messages: request.messages,
+          temperature: resolved.profile.calibration.recommendedTemperature,
+          reasoning: resolveReasoningEffort(resolved.profile, route.effort),
+          abortSignal: abortController.signal,
+        });
+        // Artifact markup is not prose: [n] stripping would corrupt HTML/JS such as arr[0].
+        const filter =
+          flags.citationValidation && !isArtifact
+            ? new CitationStreamFilter(registeredSources.length)
+            : null;
+        let text = "";
+        const sink = (delta: string): void => {
+          if (delta.length === 0) {
+            return;
           }
-          if (!openReasoningItemId) {
-            openReasoningItemId = this.nextId("itm");
-            queue.push({
-              type: "item/started",
-              threadId,
-              turnId,
-              itemId: openReasoningItemId,
-              role: "work",
-              itemKind: "reasoningSummary",
-            });
+          text += delta;
+          if (!buffered) {
+            progress.emitted = true;
+            emitAgentText(delta);
           }
-          reasoningText += chunk.text;
-          queue.push({
-            type: "item/reasoningSummary/delta",
-            threadId,
-            turnId,
-            itemId: openReasoningItemId,
-            summaryIndex: reasoningSummaryIndex,
-            delta: chunk.text,
-          });
-        } else if (chunk.type === "text-delta") {
-          const filtered = citationFilter
-            ? citationFilter.push(chunk.text)
-            : chunk.text;
-          emitAgentText(filtered);
+        };
+        for await (const chunk of stream.chunks) {
+          if (abortController.signal.aborted) {
+            break;
+          }
+          if (chunk.type === "reasoning-delta") {
+            emitReasoningText(chunk.text);
+          } else {
+            sink(filter ? filter.push(chunk.text) : chunk.text);
+          }
         }
-      }
+        if (!abortController.signal.aborted) {
+          if (filter) {
+            sink(filter.flush());
+          }
+          usage = mergeUsage(usage, await stream.getUsage());
+        }
+        return text;
+      };
 
-      if (citationFilter && !abortController.signal.aborted) {
-        const tail = citationFilter.flush();
-        emitAgentText(tail);
-      }
+      const publishBuffered = (answer: string): void => {
+        if (isArtifact) {
+          publishArtifactAnswer(answer);
+        } else {
+          emitAgentText(answer);
+        }
+      };
 
+      const draft = await runPass({ system: compiled.system, messages }, bufferDraft);
       if (abortController.signal.aborted) {
         status = "interrupted";
-      } else {
-        const streamUsage = await streamResult.getUsage();
-        if (streamUsage) {
-          usage = {
-            inputTokens: streamUsage.inputTokens,
-            outputTokens: streamUsage.outputTokens,
-            reasoningTokens: streamUsage.reasoningTokens,
-            cachedInputTokens: streamUsage.cachedInputTokens,
-            totalTokens: streamUsage.totalTokens,
-            costUsd: streamUsage.costUsd,
-          };
+        return;
+      }
+
+      if (!shouldVerifyDraft && !testDraftCode) {
+        if (sandboxEnabled && codeTask) {
+          recordAttempt({
+            subsystem: "sandbox",
+            target: "draft_code_test",
+            outcome: "skipped",
+            reason: "Draft code testing requires the selectiveVerify flag",
+            durationMs: 0,
+          });
         }
+        if (bufferDraft) {
+          publishBuffered(draft);
+        }
+        return;
+      }
+
+      let codeCheck: SandboxEvidence | undefined;
+      if (testDraftCode) {
+        const outcome = await runDraftCodeCheck(sandboxContext, {
+          query: input.input,
+          draft: draft,
+        });
+        usage = mergeUsage(usage, outcome.usage);
+        codeCheck = outcome.evidence;
+      }
+      if (abortController.signal.aborted) {
+        status = "interrupted";
+        return;
+      }
+      if (!shouldVerifyDraft && (!codeCheck || codeCheck.result.exitCode === 0)) {
+        publishBuffered(draft);
+        return;
+      }
+      const sandboxEvidence = [computation?.promptBlock, codeCheck?.promptBlock]
+        .filter(Boolean)
+        .join("\n\n");
+
+      queue.push({ type: "turn/stage", threadId, turnId, stage: "verifying" });
+      const verifyStartedAt = performance.now();
+      let verdict: { pass: boolean; feedback: string };
+      try {
+        const criticInput = {
+          query: input.input,
+          checklist,
+          draft: draft,
+          evidence: combinedEvidenceBlock,
+          sandboxEvidence,
+          model: resolved.model,
+          modelId,
+          profile: resolved.profile,
+          abortSignal: abortController.signal,
+        };
+        const result = this.critic
+          ? await this.critic(criticInput)
+          : await runModelCritic(this.streamExecutor, criticInput);
+        usage = mergeUsage(usage, result.usage);
+        verdict = result;
+        recordAttempt({
+          subsystem: "model",
+          target: "selective_verifier",
+          outcome: "succeeded",
+          reason: result.pass ? "Draft passed verification" : `Repair requested:\n${result.feedback}`,
+          durationMs: elapsedMs(verifyStartedAt),
+        });
+      } catch (criticError) {
+        if (abortController.signal.aborted || isAbortError(criticError)) {
+          throw criticError;
+        }
+        recordAttempt({
+          subsystem: "model",
+          target: "selective_verifier",
+          outcome: "failed",
+          reason: `${errorMessage(criticError)}; published unverified draft`,
+          durationMs: elapsedMs(verifyStartedAt),
+        });
+        publishBuffered(draft);
+        return;
+      }
+
+      if (verdict.pass) {
+        publishBuffered(draft);
+        return;
+      }
+
+      const repairStartedAt = performance.now();
+      const repairProgress = { emitted: false };
+      let repaired = "";
+      try {
+        repaired = await runPass(
+          buildRepairRequest({
+            system: compiled.system,
+            messages,
+            draft,
+            feedback: verdict.feedback,
+            sandboxEvidence: codeCheck?.promptBlock ?? "",
+          }),
+          isArtifact,
+          repairProgress,
+        );
+      } catch (repairError) {
+        if (
+          abortController.signal.aborted ||
+          isAbortError(repairError) ||
+          repairProgress.emitted
+        ) {
+          throw repairError;
+        }
+        recordAttempt({
+          subsystem: "model",
+          target: "verifier_repair",
+          outcome: "failed",
+          reason: `${errorMessage(repairError)}; published unverified draft`,
+          durationMs: elapsedMs(repairStartedAt),
+        });
+        publishBuffered(draft);
+        return;
+      }
+      if (abortController.signal.aborted) {
+        status = "interrupted";
+        return;
+      }
+      if (repaired.trim().length === 0) {
+        recordAttempt({
+          subsystem: "model",
+          target: "verifier_repair",
+          outcome: "failed",
+          reason: "Repair pass returned an empty answer; published unverified draft",
+          durationMs: elapsedMs(repairStartedAt),
+        });
+        publishBuffered(draft);
+        return;
+      }
+      recordAttempt({
+        subsystem: "model",
+        target: "verifier_repair",
+        outcome: "succeeded",
+        durationMs: elapsedMs(repairStartedAt),
+      });
+      if (isArtifact) {
+        publishArtifactAnswer(repaired);
       }
     } catch (caught) {
       if (abortController.signal.aborted || isAbortError(caught)) {
@@ -814,9 +1143,20 @@ export class TurnEngine {
 
       closeOpenItems();
 
-      await Promise.allSettled(
+      const cleanupResults = await Promise.allSettled(
         active.resources.map((resource) => resource.onTurnEnded(status)),
       );
+      cleanupResults.forEach((result, index) => {
+        if (result.status === "rejected") {
+          recordAttempt({
+            subsystem: "sandbox",
+            target: active.resources[index]!.id,
+            outcome: "failed",
+            reason: `Resource cleanup failed: ${errorMessage(result.reason)}`,
+            durationMs: 0,
+          });
+        }
+      });
 
       if (this.activeTurns.get(threadId)?.turnId === turnId) {
         this.activeTurns.delete(threadId);

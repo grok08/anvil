@@ -5,18 +5,30 @@ import {
   DEFAULT_EXPERIMENT_FLAGS,
   parseTurnEvent,
   RAW_BASELINE_FLAGS,
+  type RouteDecision,
   type TurnCompletionStatus,
   type TurnEvent,
   type TurnResourceHandle,
 } from "@anvil/protocol";
 import { createBuiltinSkillRegistry } from "@anvil/skills";
+import { convertArrayToReadableStream, MockLanguageModelV4 } from "ai/test";
 import {
   classifyHeuristicRoute,
   compileTurnPrompt,
+  createAiSdkStreamExecutor,
+  deriveAnswerChecklist,
+  extractCodeFromModelOutput,
+  extractFirstJsonObject,
+  parseCriticVerdict,
   SteerConflictError,
   TurnEngine,
   type ModelStreamChunk,
   type ModelStreamExecutor,
+  type ModelStreamRequest,
+  type TurnCodeSandbox,
+  type TurnRouter,
+  type TurnSandboxRequest,
+  type TurnSandboxResult,
 } from "../src/index.ts";
 
 function createFakeGateway() {
@@ -556,5 +568,362 @@ describe("@anvil/engine", () => {
     expect(incogEvents.some((e) => e.type === "memory/applied")).toBe(false);
     expect(incogResult.memoryCitations).toHaveLength(0);
     expect(seenSystems.at(-1)).not.toContain("Denver");
+  });
+});
+
+describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
+  type Handler = (req: ModelStreamRequest) => string | Error;
+  interface Script {
+    codegen?: Handler;
+    harness?: Handler;
+    critic?: Handler;
+    repair?: Handler;
+    draft: Handler;
+  }
+
+  function kindOf(req: ModelStreamRequest): keyof Script {
+    if (req.system.includes("self-contained Python 3 script")) return "codegen";
+    if (req.system.includes("test script that verifies")) return "harness";
+    if (req.system.includes("strict answer verifier")) return "critic";
+    if (req.system.includes("Revision pass")) return "repair";
+    return "draft";
+  }
+
+  function scriptedExecutor(script: Script, seen: Array<{ kind: string; req: ModelStreamRequest }>): ModelStreamExecutor {
+    return (req) => {
+      const kind = kindOf(req);
+      seen.push({ kind, req });
+      const handler = script[kind];
+      const output = handler ? handler(req) : new Error(`unexpected ${kind} call`);
+      async function* chunks(): AsyncIterable<ModelStreamChunk> {
+        if (output instanceof Error) throw output;
+        // Split into several deltas so streamed vs buffered publication is observable.
+        for (const part of output.match(/[\s\S]{1,12}/g) ?? []) {
+          yield { type: "text-delta", text: part };
+        }
+      }
+      return {
+        chunks: chunks(),
+        async getUsage() {
+          return { inputTokens: 10, outputTokens: 5, reasoningTokens: 0, cachedInputTokens: 0, totalTokens: 15 };
+        },
+      };
+    };
+  }
+
+  function fixedRouter(route: Partial<RouteDecision>): TurnRouter {
+    return {
+      async route() {
+        return {
+          taskType: "general",
+          effort: "deep",
+          answerShape: "structured_guide",
+          needsWebSearch: false,
+          searchQueries: [],
+          needsCodeSandbox: false,
+          memoryDepth: "none",
+          candidateSkillNames: [],
+          shouldClarify: false,
+          ...route,
+        };
+      },
+    };
+  }
+
+  function fakeSandbox(
+    run: (req: TurnSandboxRequest) => Promise<TurnSandboxResult>,
+    calls: TurnSandboxRequest[] = [],
+  ): TurnCodeSandbox {
+    return {
+      name: "fake",
+      run: async (req) => {
+        calls.push(req);
+        return run(req);
+      },
+    };
+  }
+
+  async function drain(handle: ReturnType<TurnEngine["runTurn"]>) {
+    const events: TurnEvent[] = [];
+    for await (const event of handle.events) events.push(parseTurnEvent(event));
+    return { events, result: await handle.done };
+  }
+
+  const MATH_QUERY =
+    "Compute (1) the mean of 3, 4, 8 and (2) the population variance, each to 2 decimals.";
+
+  test("runs a math_data computation in the sandbox, frames output as uncited ground truth, and derives a real plan", async () => {
+    const seen: Array<{ kind: string; req: ModelStreamRequest }> = [];
+    const calls: TurnSandboxRequest[] = [];
+    const engine = new TurnEngine({
+      gateway: createFakeGateway(),
+      router: fixedRouter({ taskType: "math_data", needsCodeSandbox: true }),
+      sandbox: fakeSandbox(async () => ({ stdout: "mean=5.00\nvariance=4.67\n", stderr: "", exitCode: 0, artifacts: [] }), calls),
+      streamExecutor: scriptedExecutor(
+        {
+          codegen: () => "Here you go:\n```python\nimport statistics\nfrom fractions import Fraction\nprint('mean=5.00')\n```",
+          critic: () => 'Verdict: {"pass": true, "issues": []}',
+          draft: () => "Mean = 5.00, variance = 4.67.",
+        },
+        seen,
+      ),
+    });
+
+    const { events, result } = await drain(engine.runTurn({ threadId: "thr_math", input: MATH_QUERY }));
+
+    expect(result.status).toBe("completed");
+    expect(result.assistantText).toBe("Mean = 5.00, variance = 4.67.");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.language).toBe("python");
+    expect(calls[0]!.networkEnabled).toBe(false);
+    expect(calls[0]!.code).toStartWith("import statistics");
+
+    const draftSystem = seen.find((s) => s.kind === "draft")!.req.system;
+    expect(draftSystem).toContain("Sandbox computation (python, exit code 0");
+    expect(draftSystem).toContain("never cite them with [n]");
+    expect(draftSystem).toContain("- The mean of 3, 4, 8");
+    expect(draftSystem).toContain("- The population variance, each to 2 decimals");
+
+    const planStart = events.find((e) => e.type === "item/started" && e.itemKind === "plan");
+    expect(planStart).toBeDefined();
+    expect(events.some((e) => e.type === "item/started" && e.itemKind === "codeExecution")).toBe(true);
+    expect(result.attempts.map((a) => `${a.target}:${a.outcome}`)).toEqual([
+      "fake:python:succeeded",
+      "selective_verifier:succeeded",
+    ]);
+  });
+
+  test("degrades gracefully when Docker is unavailable, codegen imports disallowed modules, or the critic returns malformed JSON", async () => {
+    const unavailable = new TurnEngine({
+      gateway: createFakeGateway(),
+      router: fixedRouter({ taskType: "math_data", needsCodeSandbox: true }),
+      sandbox: fakeSandbox(async () => {
+        throw Object.assign(new Error("Docker sandbox unavailable: spawn docker ENOENT"), { name: "SandboxUnavailableError" });
+      }),
+      streamExecutor: scriptedExecutor(
+        {
+          codegen: () => "print(1)",
+          critic: () => "I think it looks fine overall.",
+          draft: () => "Mean is 5.",
+        },
+        [],
+      ),
+    });
+    const first = await drain(unavailable.runTurn({ threadId: "thr_deg", input: MATH_QUERY }));
+    expect(first.result.status).toBe("completed");
+    expect(first.result.assistantText).toBe("Mean is 5.");
+    const outcomes = first.result.attempts.map((a) => `${a.subsystem}:${a.target}:${a.outcome}`);
+    expect(outcomes).toContain("sandbox:fake:python:failed");
+    expect(outcomes).toContain("model:selective_verifier:failed");
+    expect(first.result.attempts.find((a) => a.target === "selective_verifier")!.reason).toContain("published unverified draft");
+
+    const seen: Array<{ kind: string; req: ModelStreamRequest }> = [];
+    const calls: TurnSandboxRequest[] = [];
+    const disallowed = new TurnEngine({
+      gateway: createFakeGateway(),
+      router: fixedRouter({ taskType: "math_data", needsCodeSandbox: true, effort: "grounded" }),
+      sandbox: fakeSandbox(async () => ({ stdout: "x", stderr: "", exitCode: 0, artifacts: [] }), calls),
+      streamExecutor: scriptedExecutor(
+        { codegen: () => "import os\nprint(os.listdir('/'))", draft: () => "Answer." },
+        seen,
+      ),
+    });
+    const second = await drain(disallowed.runTurn({ threadId: "thr_imp", input: MATH_QUERY }));
+    expect(second.result.status).toBe("completed");
+    expect(calls).toHaveLength(0);
+    expect(second.result.attempts[0]!.reason).toContain("disallowed modules: os");
+    expect(seen.find((s) => s.kind === "draft")!.req.system).not.toContain("Sandbox computation");
+
+    const noSandbox = new TurnEngine({
+      gateway: createFakeGateway(),
+      router: fixedRouter({ taskType: "math_data", needsCodeSandbox: true, effort: "grounded" }),
+      streamExecutor: scriptedExecutor({ draft: () => "Answer." }, []),
+    });
+    const third = await drain(noSandbox.runTurn({ threadId: "thr_nosbx", input: MATH_QUERY }));
+    expect(third.result.status).toBe("completed");
+    expect(third.result.attempts[0]).toMatchObject({ subsystem: "sandbox", outcome: "skipped" });
+  });
+
+  test("tests drafted TypeScript in the sandbox, parses critic JSON after a preamble, and streams the repair directly", async () => {
+    const seen: Array<{ kind: string; req: ModelStreamRequest }> = [];
+    const calls: TurnSandboxRequest[] = [];
+    const repairText = "```ts\nfunction stopOnce() { /* fixed */ }\n```\nFixed the duplicate stop race.";
+    const engine = new TurnEngine({
+      gateway: createFakeGateway(),
+      router: fixedRouter({ taskType: "debugging", answerShape: "code_first", needsCodeSandbox: true }),
+      sandbox: fakeSandbox(
+        async () => ({ stdout: "PASS abort\nFAIL double-stop: expected 1, got 2\nSUMMARY 1/2\n", stderr: "", exitCode: 1, artifacts: [] }),
+        calls,
+      ),
+      streamExecutor: scriptedExecutor(
+        {
+          draft: () => "```ts\nfunction stopOnce() { /* buggy */ }\n```",
+          harness: (req) => {
+            expect(req.messages[0]!.content).toContain("/* buggy */");
+            return "```ts\nconsole.log('SUMMARY 1/2')\n```";
+          },
+          critic: (req) => {
+            expect(req.messages[0]!.content).toContain("FAIL double-stop");
+            return 'Sure! Here is my review: {"pass": false, "issues": ["stop() runs twice when abort races exec {see test}"]} Hope this helps.';
+          },
+          repair: (req) => {
+            expect(req.messages.at(-1)!.content).toContain("stop() runs twice");
+            return repairText;
+          },
+        },
+        seen,
+      ),
+    });
+
+    const { events, result } = await drain(
+      engine.runTurn({ threadId: "thr_dbg", input: "Fix the abort race in this TypeScript helper so `stopOnce()` is idempotent." }),
+    );
+
+    expect(result.status).toBe("completed");
+    expect(calls.map((c) => c.language)).toEqual(["typescript"]);
+    expect(result.assistantText).toBe(repairText);
+    // Repair is streamed chunk-by-chunk, not published as one buffered delta.
+    const deltas = events.filter((e) => e.type === "item/agentMessage/delta");
+    expect(deltas.length).toBeGreaterThan(3);
+    expect(deltas.map((d) => (d as { delta: string }).delta).join("")).toBe(repairText);
+    expect(result.attempts.find((a) => a.subsystem === "sandbox")!.reason).toBe("Draft tests passed 1/2");
+    expect(result.attempts.find((a) => a.target === "verifier_repair")!.outcome).toBe("succeeded");
+  });
+
+  test("tests draft code on non-deep code turns and only pays for the critic when sandbox tests fail", async () => {
+    const run = async (exitCode: number) => {
+      const seen: Array<{ kind: string; req: ModelStreamRequest }> = [];
+      let criticCalls = 0;
+      const engine = new TurnEngine({
+        gateway: createFakeGateway(),
+        router: fixedRouter({ taskType: "debugging", effort: "grounded", answerShape: "code_first", needsCodeSandbox: true }),
+        sandbox: fakeSandbox(async () => ({
+          stdout: exitCode === 0 ? "PASS a\nSUMMARY 1/1\n" : "FAIL a: off by one\nSUMMARY 0/1\n",
+          stderr: "",
+          exitCode,
+          artifacts: [],
+        })),
+        streamExecutor: scriptedExecutor(
+          {
+            draft: () => "```python\ndef f(): return 1\n```",
+            harness: () => "```python\nprint('SUMMARY 1/1')\n```",
+            critic: () => {
+              criticCalls += 1;
+              // First reply has no JSON; the strict retry recovers it.
+              return criticCalls === 1 ? "Let me think about this." : '{"pass": false, "issues": ["f() is off by one; return 2"]}';
+            },
+            repair: () => "```python\ndef f(): return 2\n```",
+          },
+          seen,
+        ),
+      });
+      const { result } = await drain(engine.runTurn({ threadId: `thr_cd_${exitCode}`, input: "Fix f() so it returns the right count." }));
+      return { result, kinds: seen.map((s) => s.kind) };
+    };
+
+    const passing = await run(0);
+    expect(passing.kinds).toEqual(["draft", "harness"]);
+    expect(passing.result.assistantText).toBe("```python\ndef f(): return 1\n```");
+
+    const failing = await run(1);
+    expect(failing.kinds).toEqual(["draft", "harness", "critic", "critic", "repair"]);
+    expect(failing.result.assistantText).toBe("```python\ndef f(): return 2\n```");
+    expect(failing.result.attempts.find((a) => a.target === "selective_verifier")!.outcome).toBe("succeeded");
+  });
+
+  test("publishes artifacts without citation stripping and falls back to text for non-artifact answers", async () => {
+    const html = "<!doctype html><html><head><title>Revenue</title></head><body><script>const a=[1,2];document.body.textContent=a[0]+a[1];</script></body></html>";
+    const engine = new TurnEngine({
+      gateway: createFakeGateway(),
+      router: fixedRouter({ answerShape: "artifact", effort: "grounded" }),
+      streamExecutor: scriptedExecutor({ draft: () => `Here is the chart.\n\`\`\`html\n${html}\n\`\`\`` }, []),
+    });
+    const { events, result } = await drain(engine.runTurn({ threadId: "thr_art", input: "Create an interactive chart of revenue" }));
+    const artifact = events.filter((e) => e.type === "item/artifact/delta") as Array<Extract<TurnEvent, { type: "item/artifact/delta" }>>;
+    expect(artifact.map((e) => e.delta).join("")).toBe(html);
+    expect(artifact[0]!.mimeType).toBe("text/html");
+    expect(artifact[0]!.title).toBe("Revenue");
+    expect(events.filter((e) => e.type === "item/agentMessage/delta").map((e) => (e as { delta: string }).delta).join("")).toBe("Here is the chart.");
+    expect(result.assistantText).toContain("a[0]+a[1]");
+
+    const prose = new TurnEngine({
+      gateway: createFakeGateway(),
+      router: fixedRouter({ answerShape: "artifact", effort: "grounded" }),
+      streamExecutor: scriptedExecutor({ draft: () => "I can't render that, but revenue grew 12%." }, []),
+    });
+    const fallback = await drain(prose.runTurn({ threadId: "thr_art2", input: "Create an interactive chart" }));
+    expect(fallback.events.some((e) => e.type === "item/artifact/delta")).toBe(false);
+    expect(fallback.result.assistantText).toBe("I can't render that, but revenue grew 12%.");
+    expect(fallback.result.attempts[0]).toMatchObject({ target: "artifact_generation", outcome: "skipped" });
+  });
+
+  test("routes artifacts vs code deliverables and enforces sandbox routing for math/debugging", async () => {
+    const skills = await createBuiltinSkillRegistry();
+    const route = (query: string) =>
+      classifyHeuristicRoute({ query, history: [], availableSkills: skills.listSummaries(), flags: DEFAULT_EXPERIMENT_FLAGS });
+
+    expect(route("Build an HTML parser in TypeScript").answerShape).toBe("code_first");
+    expect(route("Create a Python demo script that prints primes").answerShape).toBe("code_first");
+    expect(route("Create an interactive chart of monthly revenue by region").answerShape).toBe("artifact");
+    expect(route("Build a dashboard visualizing p95 latency").answerShape).toBe("artifact");
+    expect(route("Compute the compound growth of $1,000 at 5% for 10 years").needsCodeSandbox).toBe(true);
+    expect(route("Fix this race condition in my abort handler").needsCodeSandbox).toBe(true);
+    expect(
+      classifyHeuristicRoute({
+        query: "Compute the compound growth",
+        history: [],
+        availableSkills: [],
+        flags: { ...DEFAULT_EXPERIMENT_FLAGS, codeSandbox: false },
+      }).needsCodeSandbox,
+    ).toBe(false);
+  });
+
+  test("surfaces AI SDK stream error parts only when the call produced no text", async () => {
+    const run = (parts: unknown[]) => {
+      const model = new MockLanguageModelV4({
+        doStream: async () => ({ stream: convertArrayToReadableStream(parts as never[]) }),
+      });
+      const stream = createAiSdkStreamExecutor()({
+        model,
+        modelId: "mock/model",
+        profile: undefined as never,
+        system: "s",
+        messages: [{ role: "user", content: "hi" }],
+        abortSignal: new AbortController().signal,
+      });
+      return (async () => {
+        let text = "";
+        for await (const chunk of stream.chunks) {
+          if (chunk.type === "text-delta") text += chunk.text;
+        }
+        return text;
+      })();
+    };
+    await expect(
+      run([{ type: "stream-start", warnings: [] }, { type: "error", error: new Error("upstream 502") }]),
+    ).rejects.toThrow("upstream 502");
+    // A recoverable mid-stream parse error must not discard a real answer.
+    await expect(
+      run([
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "t" },
+        { type: "text-delta", id: "t", delta: "Answer" },
+        { type: "error", error: new Error("JSON Parse error: Invalid escape character (") },
+        { type: "text-end", id: "t" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } } },
+      ]),
+    ).resolves.toBe("Answer");
+  });
+
+  test("extracts the first JSON object across preambles, fences, and braces inside strings", () => {
+    expect(extractFirstJsonObject('Sure. {"a": "x } y", "b": {"c": 1}} trailing {"z": 2}')).toEqual({ a: "x } y", b: { c: 1 } });
+    expect(extractFirstJsonObject('```json\n{"pass": true}\n```')).toEqual({ pass: true });
+    expect(extractFirstJsonObject('{not json} then {"ok": 1}')).toEqual({ ok: 1 });
+    expect(() => extractFirstJsonObject("no json here")).toThrow();
+    expect(parseCriticVerdict('{"pass": false, "feedback": "Fix the total"}')).toEqual({ pass: false, feedback: "Fix the total" });
+    expect(() => parseCriticVerdict('{"pass": false, "issues": []}')).toThrow("without naming any issue");
+    expect(deriveAnswerChecklist("Why is the sky blue?", { sourceCount: 0, hasSandboxResult: false })).toEqual([]);
+    expect(extractCodeFromModelOutput("```python\nprint(1)\nprint(2")).toBe("print(1)\nprint(2");
+    expect(extractCodeFromModelOutput("Sure:\n```py\nx = 1\n```\ndone")).toBe("x = 1");
   });
 });

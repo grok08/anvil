@@ -22,6 +22,8 @@ import {
 } from "lucide-react";
 import { Streamdown, type Components } from "streamdown";
 import type { BranchInfo } from "../state/dag.ts";
+import { ArtifactCard } from "./ArtifactCard.tsx";
+import type { DisplayArtifact } from "./artifact-document.ts";
 import { linkifyValidCitations, parseCitationTitle } from "./citations.ts";
 import { SourcesDrawer } from "./SourcesDrawer.tsx";
 import { WorkTimeline } from "./WorkTimeline.tsx";
@@ -40,6 +42,7 @@ export interface AssistantAnswerProps {
   text: string;
   reasoningText: string;
   toolOutputText?: string;
+  artifacts?: readonly DisplayArtifact[];
   sources?: readonly SourceRecord[];
   memoryCitations?: readonly MemoryCitation[];
   stage?: TurnStage | null;
@@ -60,6 +63,7 @@ export function AssistantAnswer({
   text,
   reasoningText,
   toolOutputText,
+  artifacts = [],
   sources = [],
   memoryCitations = [],
   stage,
@@ -167,13 +171,17 @@ export function AssistantAnswer({
             {renderedMarkdown}
           </Streamdown>
         </div>
-      ) : isStreaming ? (
+      ) : isStreaming && artifacts.length === 0 ? (
         <div className="flex items-center gap-1.5 py-1 text-sm text-muted-foreground">
           <span className="inline-block h-1.5 w-1.5 animate-bounce rounded-full bg-muted-foreground/60 [animation-delay:-0.2s]" />
           <span className="inline-block h-1.5 w-1.5 animate-bounce rounded-full bg-muted-foreground/60 [animation-delay:-0.1s]" />
           <span className="inline-block h-1.5 w-1.5 animate-bounce rounded-full bg-muted-foreground/60" />
         </div>
       ) : null}
+
+      {artifacts.map((artifact) => (
+        <ArtifactCard key={artifact.id} artifact={artifact} />
+      ))}
 
       <SourcesDrawer
         sources={sources}

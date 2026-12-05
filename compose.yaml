@@ -1,0 +1,100 @@
+name: anvil
+
+x-sandbox-images: &sandbox-images
+  ANVIL_SANDBOX_PYTHON_IMAGE: ${ANVIL_SANDBOX_PYTHON_IMAGE:-python:3.13-alpine}
+  ANVIL_SANDBOX_NODE_IMAGE: ${ANVIL_SANDBOX_NODE_IMAGE:-node:22-alpine}
+
+x-sandbox-client: &sandbox-client
+  DOCKER_HOST: tcp://docker:2376
+  DOCKER_TLS_VERIFY: "1"
+  DOCKER_CERT_PATH: /certs/client
+
+services:
+  app:
+    build: .
+    image: anvil:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${ANVIL_PORT:-3001}:3001"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: [*sandbox-images, *sandbox-client]
+      ANVIL_HOST: 0.0.0.0
+      ANVIL_PORT: "3001"
+      ANVIL_DB_PATH: /data/anvil.db
+      ANVIL_CODE_SANDBOX: "on"
+      ANVIL_DOCKER_EXECUTABLE: docker
+    volumes:
+      - anvil-data:/data
+      - sandbox-certs:/certs:ro
+    networks:
+      - egress
+      - sandbox
+    depends_on:
+      sandbox-images:
+        condition: service_completed_successfully
+
+  # Isolated Docker daemon for code execution. It sits only on the internal
+  # `sandbox` network (no egress); jobs additionally run with --network none.
+  docker:
+    image: docker:27-dind
+    hostname: docker
+    privileged: true
+    restart: unless-stopped
+    environment:
+      DOCKER_TLS_CERTDIR: /certs
+    volumes:
+      - sandbox-certs:/certs
+      - sandbox-docker:/var/lib/docker
+    networks:
+      - sandbox
+    healthcheck:
+      test: ["CMD", "docker", "info"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+
+  # One-shot: downloads sandbox images (the daemon above cannot pull them itself).
+  sandbox-image-fetch:
+    image: gcr.io/go-containerregistry/crane:debug
+    entrypoint: ["/busybox/sh", "/scripts/fetch-sandbox-images.sh"]
+    environment:
+      <<: *sandbox-images
+      ANVIL_SANDBOX_PLATFORM: ${ANVIL_SANDBOX_PLATFORM:-linux/amd64}
+    volumes:
+      - sandbox-image-cache:/images
+      - ./docker:/scripts:ro
+    networks:
+      - egress
+
+  # One-shot: loads the fetched tarballs into the isolated sandbox daemon.
+  sandbox-images:
+    image: docker:27-cli
+    entrypoint: ["/bin/sh", "/scripts/load-sandbox-images.sh"]
+    environment:
+      <<: [*sandbox-images, *sandbox-client]
+    volumes:
+      - sandbox-certs:/certs:ro
+      - sandbox-image-cache:/images:ro
+      - ./docker:/scripts:ro
+    networks:
+      - sandbox
+    depends_on:
+      docker:
+        condition: service_healthy
+      sandbox-image-fetch:
+        condition: service_completed_successfully
+
+volumes:
+  anvil-data:
+  sandbox-certs:
+  sandbox-docker:
+  sandbox-image-cache:
+
+networks:
+  egress: {}
+  sandbox:
+    internal: true

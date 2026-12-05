@@ -18,6 +18,15 @@ Most open-source chat UIs stop at chat chrome plus naive vector memory. Anvil fo
 - [Technical Architecture Specification](docs/ARCHITECTURE.md) — module boundaries, typed streaming `TurnEvent` protocol, `ModelProfile` calibration, 4-bucket personalization schema, progressive-disclosure skills, citation validation, and Milestone 0–4 plan.
 - [Milestone 0 Engineering Lessons](docs/ENGINEERING_LESSONS.md) — verified OpenCode Go wire facts, Bun/TS7/Zod v4 rules, eval benchmark discipline, and empirical `deepseek-v4.1-flash` latency findings for M1–M4.
 
+## Self-hosting with Docker Compose
+
+```powershell
+cp .env.example .env   # set OPENCODE_API_KEY
+docker compose up --build -d
+```
+
+Open http://localhost:3001. The stack runs the Anvil server (SQLite in the `anvil-data` volume) plus a private Docker-in-Docker daemon for the code sandbox. The DinD daemon sits on an internal network with no egress; a one-shot `sandbox-image-fetch` step downloads the Python/Node sandbox images over a separate egress network and `sandbox-images` loads them into DinD before the app starts. Every sandbox run uses `--network none`, `--read-only`, `--cap-drop ALL`, a non-root user, and memory/CPU/PID limits. Stop with `docker compose down`.
+
 ## Roadmap
 
 - **Milestone 0:** Eval harness & baseline benchmark (raw fast model vs. ChatGPT)

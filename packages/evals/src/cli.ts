@@ -3,13 +3,17 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { DEFAULT_CHAT_MODEL, createModelGateway } from "@anvil/models";
+import { ExperimentFlagsSchema, type ExperimentFlags } from "@anvil/protocol";
+import { createDockerCodeSandboxFromEnv } from "@anvil/tools";
 import {
   createBlindPairwiseJudge,
   runPairwiseComparison,
   writePairwiseArtifacts,
 } from "./pairwise.ts";
 import {
+  createRunId,
   DEFAULT_CROSS_FAMILY_JUDGE_MODEL,
+  defaultFlagsForArm,
   runEvalSuite,
   selectEvalCases,
 } from "./runner.ts";
@@ -36,6 +40,8 @@ export interface ParsedCliArgs {
   limit?: number;
   concurrency: number;
   outDir: string;
+  disabledFlags: (keyof ExperimentFlags)[];
+  label?: string;
   list: boolean;
   help: boolean;
 }
@@ -57,6 +63,8 @@ Options:
   --limit <n>                  Max number of cases to run
   --concurrency <n>            Parallel case workers (default: 3)
   --out-dir <path>             Output directory for scorecards (default: evals/runs)
+  --disable-flags <names>      Comma-separated ExperimentFlags to turn off for ablations (e.g. codeSandbox,selectiveVerify)
+  --label <name>               Suffix appended to the run ID (e.g. m4-before)
   --list                       Print all matching golden eval cases without invoking models
   --help                       Show this help message
 `;
@@ -90,6 +98,8 @@ export function parseCliArgs(
       limit: { type: "string" },
       concurrency: { type: "string" },
       "out-dir": { type: "string" },
+      "disable-flags": { type: "string", multiple: true },
+      label: { type: "string" },
       list: { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     },
@@ -140,6 +150,14 @@ export function parseCliArgs(
   }
 
   const outDir = resolve(cwd, values["out-dir"] ?? "evals/runs");
+  const knownFlags = Object.keys(ExperimentFlagsSchema.shape) as (keyof ExperimentFlags)[];
+  const disabledFlags = splitListValues(values["disable-flags"]).map((flag) => {
+    if (!knownFlags.includes(flag as keyof ExperimentFlags)) {
+      throw new Error(`Unknown --disable-flags entry "${flag}" (expected one of ${knownFlags.join(", ")})`);
+    }
+    return flag as keyof ExperimentFlags;
+  });
+  const label = values.label?.trim().replace(/[^A-Za-z0-9_-]+/g, "-") || undefined;
 
   return {
     arm,
@@ -153,6 +171,8 @@ export function parseCliArgs(
     limit,
     concurrency,
     outDir,
+    disabledFlags,
+    label,
     list: values.list ?? false,
     help: values.help ?? false,
   };
@@ -231,9 +251,27 @@ export async function runCli(argv: string[]): Promise<number> {
     `Running Anvil evals: arm=${parsed.arm} model=${parsed.modelId} judge=${parsed.judgeModelId}\n`,
   );
 
+  const flags = defaultFlagsForArm(parsed.arm);
+  for (const flag of parsed.disabledFlags) {
+    flags[flag] = false;
+  }
+  if (parsed.arm === "anvil-flash" && flags.codeSandbox) {
+    const sandbox = createDockerCodeSandboxFromEnv();
+    if (sandbox && (await sandbox.isAvailable())) {
+      const images = await sandbox.prepare();
+      process.stdout.write(
+        `Code sandbox images: ${Object.entries(images).map(([image, state]) => `${image}=${state}`).join(", ")}\n`,
+      );
+    } else {
+      process.stdout.write("Code sandbox: Docker unavailable; sandbox steps will degrade gracefully.\n");
+    }
+  }
+
   const candidate = await runEvalSuite({
     arm: parsed.arm,
     modelId: parsed.modelId,
+    flags,
+    runId: createRunId(parsed.arm, parsed.label),
     judgeModelId: parsed.judgeModelId,
     categories: parsed.categories,
     caseIds: parsed.caseIds,

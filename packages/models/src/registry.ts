@@ -35,9 +35,13 @@ const RAW_BUILTIN_PROFILES: ModelProfile[] = [
     calibration: {
       verbosityBias: "verbose",
       needsExplicitOutlineOnDeep: true,
+      // M4 evals: the critic caught real numeric/unsupported-claim defects on deep research
+      // and repairs never regressed a rubric item, so keep the critic on.
       needsCriticOnDeep: true,
       recommendedTemperature: 0.3,
       maxToolSchemaDepth: 3,
+      // M4 evals: 4k caps let 4–9k hidden reasoning tokens empty or truncate sandbox scripts.
+      helperMaxOutputTokens: 16_384,
     },
   },
   {

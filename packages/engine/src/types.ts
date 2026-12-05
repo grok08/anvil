@@ -83,6 +83,7 @@ export interface ModelStreamRequest {
   messages: readonly ConversationMessage[];
   temperature?: number;
   reasoning?: ReasoningEffortLevel;
+  maxOutputTokens?: number;
   abortSignal: AbortSignal;
 }
 
@@ -94,6 +95,52 @@ export interface ModelStreamResult {
 export type ModelStreamExecutor = (
   request: ModelStreamRequest,
 ) => ModelStreamResult;
+
+export type SandboxLanguage = "python" | "javascript" | "typescript";
+
+export interface TurnSandboxRequest {
+  language: SandboxLanguage;
+  code: string;
+  timeoutMs: number;
+  maxOutputBytes: number;
+  networkEnabled: false;
+  signal?: AbortSignal;
+  onResource?: (resource: TurnResourceHandle) => void;
+}
+
+export interface TurnSandboxResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  durationMs?: number;
+  artifacts: Array<{ path: string; mimeType: string; content: string }>;
+}
+
+/** Structural twin of `@anvil/tools` CodeSandbox so the engine stays decoupled from tool drivers. */
+export interface TurnCodeSandbox {
+  readonly name: string;
+  run(request: TurnSandboxRequest): Promise<TurnSandboxResult>;
+}
+
+export interface TurnCriticInput {
+  query: string;
+  checklist: readonly string[];
+  draft: string;
+  evidence: string;
+  sandboxEvidence: string;
+  model: LanguageModel;
+  modelId: string;
+  profile: ModelProfile;
+  abortSignal: AbortSignal;
+}
+
+export interface TurnCriticResult {
+  pass: boolean;
+  feedback: string;
+  usage?: ModelStreamUsage;
+}
+
+export type TurnCritic = (input: TurnCriticInput) => Promise<TurnCriticResult>;
 
 export interface RunTurnInput {
   threadId: string;
