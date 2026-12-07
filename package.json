@@ -14,7 +14,8 @@
     "dev": "bun run scripts/dev.ts",
     "dev:server": "bun --watch apps/server/src/index.ts",
     "dev:web": "bun run --filter @anvil/web dev",
-    "build:web": "bun run --filter @anvil/web build"
+    "build:web": "bun run --filter @anvil/web build",
+    "smoke:compose": "bun run scripts/smoke-compose.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",

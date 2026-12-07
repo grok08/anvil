@@ -2,9 +2,13 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createModelGateway } from "@anvil/models";
+import { DEFAULT_EXPERIMENT_FLAGS } from "@anvil/protocol";
 import {
+  aggregateScorecards,
   analyzeCitations,
   buildNaiveMemorySystemPrompt,
+  buildScorecard,
+  CORE_EVAL_CASE_IDS,
   computeCaseCitationAccuracy,
   createBlindPairwiseJudge,
   estimateTurnCostUsd,
@@ -14,15 +18,19 @@ import {
   GOLDEN_EVAL_SUITE,
   PairwiseScorecardSchema,
   parseCliArgs,
+  renderAggregateMarkdown,
   renderPairwiseMarkdown,
   renderScorecardMarkdown,
   runEvalSuite,
   runPairwiseComparison,
   selectEvalCases,
+  selectSuiteCases,
   writePairwiseArtifacts,
   writeScorecardArtifacts,
+  type CaseExecutionResult,
   type EvalCategory,
 } from "../src/index.ts";
+import { normalizeSkuReference } from "../src/suite/generated.ts";
 
 function sseChunk(payload: unknown): string {
   return `data: ${JSON.stringify(payload)}\n\n`;
@@ -482,5 +490,182 @@ describe("@anvil/evals", () => {
     ).toThrow("Both --compare-candidate and --compare-reference");
     expect(() => parseCliArgs(["--arm", "invalid-arm"])).toThrow();
     expect(() => parseCliArgs(["--limit", "0"])).toThrow();
+  });
+
+  test("parseCliArgs supports named suites, repeats, and offline aggregation", () => {
+    const parsed = parseCliArgs(
+      [
+        "--suite",
+        "core",
+        "--repeat",
+        "3",
+        "--aggregate",
+        "a.json,b.json",
+        "--label",
+        "m4",
+      ],
+      {},
+      "C:\\tmp\\anvil",
+    );
+
+    expect(parsed.suite).toBe("core");
+    expect(parsed.repeat).toBe(3);
+    expect(parsed.aggregatePaths).toEqual([
+      "C:\\tmp\\anvil\\a.json",
+      "C:\\tmp\\anvil\\b.json",
+    ]);
+
+    expect(() =>
+      parseCliArgs(["--repeat", "2", "--reference", "x"], {}, "C:\\tmp\\anvil"),
+    ).toThrow("--repeat cannot be combined");
+    expect(() => parseCliArgs(["--repeat", "0"])).toThrow();
+    expect(() => parseCliArgs(["--suite", "missing"])).toThrow();
+  });
+
+  test("generated execution-bound cases keep exact rubrics and deterministic examples", () => {
+    expect(GOLDEN_EVAL_SUITE.some((c) => c.id === "md-large-ledger-scan")).toBe(true);
+    expect(
+      GOLDEN_EVAL_SUITE.some((c) => c.id === "cd-sku-normalizer-many-examples"),
+    ).toBe(true);
+    expect(CORE_EVAL_CASE_IDS).toContain("md-large-ledger-scan");
+
+    const ledger = GOLDEN_EVAL_SUITE.find((c) => c.id === "md-large-ledger-scan")!;
+    const csvRows = ledger.turns[0]!
+      .split("```csv\n")[1]!
+      .split("\n```")[0]!
+      .trim()
+      .split("\n").length;
+    expect(csvRows).toBeGreaterThan(300);
+    expect(ledger.rubric).toHaveLength(4);
+    expect(ledger.rubric.at(-1)).toContain("FNV-1a 32-bit");
+    expect(ledger.rubric.at(-1)).toMatch(/\d{6,}/);
+
+    expect(normalizeSkuReference(" ab_00012 ")).toBe("AB-00012");
+    expect(normalizeSkuReference("hd/7")).toBe("HD-00007");
+    expect(normalizeSkuReference("x--y")).toBe("X-Y");
+    expect(normalizeSkuReference("---")).toBe("UNKNOWN");
+    expect(normalizeSkuReference("café-12")).toBe("CAF-00012");
+  });
+
+  test("core suite and multi-run aggregation separate before/after arms", () => {    const core = selectSuiteCases("core");
+    expect(core.map((evalCase) => evalCase.id)).toEqual([...CORE_EVAL_CASE_IDS]);
+    expect(selectSuiteCases("full")).toHaveLength(GOLDEN_EVAL_SUITE.length);
+    expect(
+      selectEvalCases({ suite: "core", categories: ["math_data"] })
+        .map((evalCase) => evalCase.id)
+        .every((id) => id.startsWith("md-")),
+    ).toBe(true);
+
+    const makeResult = (
+      caseId: string,
+      category: EvalCategory,
+      passed: boolean,
+      rubricPassRate: number,
+      costUsd: number,
+    ): CaseExecutionResult => ({
+      caseId,
+      category,
+      arm: "anvil-flash",
+      modelId: "opencode-go/deepseek-v4.1-flash",
+      requiresCitations: false,
+      turnResponses: [
+        {
+          prompt: "q",
+          response: passed ? "answer" : "partial",
+          ttftMs: 100,
+          latencyMs: 200,
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 5,
+          reasoningTokens: 0,
+          textTokens: 5,
+          costUsd,
+          citationStats: {
+            bracketMarkers: [],
+            validBracketMarkers: 0,
+            invalidBracketMarkers: 0,
+            urls: [],
+            hasGroundedSource: false,
+          },
+        },
+      ],
+      totalLatencyMs: 200,
+      medianTtftMs: 100,
+      totalInputTokens: 10,
+      totalOutputTokens: 5,
+      totalReasoningTokens: 0,
+      totalTextTokens: 5,
+      totalCostUsd: costUsd,
+      citationAccuracy: null,
+      verdict: {
+        casePassed: passed,
+        rubricPassRate,
+        forbiddenViolationCount: 0,
+        rubricResults: [],
+        forbiddenViolations: [],
+        notes: "",
+      },
+    });
+
+    const build = (
+      runId: string,
+      flags: typeof DEFAULT_EXPERIMENT_FLAGS,
+      results: CaseExecutionResult[],
+    ) =>
+      buildScorecard({
+        runId,
+        startedAt: "2026-12-05T00:00:00.000Z",
+        completedAt: "2026-12-05T00:01:00.000Z",
+        arm: "anvil-flash",
+        modelId: "opencode-go/deepseek-v4.1-flash",
+        judgeModelId: "opencode-go/gpt-6-luna",
+        flags,
+        results,
+      });
+
+    const after1 = build("after-1", { ...DEFAULT_EXPERIMENT_FLAGS }, [
+      makeResult("md-a", "math_data", true, 1, 0.01),
+    ]);
+    const after2 = build("after-2", { ...DEFAULT_EXPERIMENT_FLAGS }, [
+      makeResult("md-a", "math_data", false, 0.5, 0.02),
+    ]);
+    const before = build(
+      "before-1",
+      { ...DEFAULT_EXPERIMENT_FLAGS, codeSandbox: false, selectiveVerify: false },
+      [makeResult("md-a", "math_data", true, 1, 0.005)],
+    );
+
+    const report = aggregateScorecards([after1, after2, before]);
+    expect(report.groups).toHaveLength(2);
+
+    const afterGroup = report.groups.find((group) => group.disabledFlags.length === 0)!;
+    expect(afterGroup.stats.runs).toBe(2);
+    expect(afterGroup.stats.casePassRate.mean).toBe(0.5);
+    expect(afterGroup.stats.casePassRate.min).toBe(0);
+    expect(afterGroup.stats.casePassRate.max).toBe(1);
+    expect(afterGroup.byCategory.math_data?.rubricPassRate.mean).toBe(0.75);
+    expect(afterGroup.cases[0]!.passedRuns).toBe(1);
+    expect(afterGroup.cases[0]!.runs).toBe(2);
+    expect(afterGroup.stats.totalCostUsd).toBe(0.03);
+
+    const beforeGroup = report.groups.find(
+      (group) => group.disabledFlags.length === 2,
+    )!;
+    expect(beforeGroup.disabledFlags).toEqual(["codeSandbox", "selectiveVerify"]);
+
+    const markdown = renderAggregateMarkdown(report);
+    expect(markdown).toContain("Anvil Eval Aggregate");
+    expect(markdown).toContain("Case stability");
+    expect(markdown).toContain("flags off: codeSandbox, selectiveVerify");
+    expect(markdown).toContain("`md-a`");
+
+    const mixed = build("after-3", { ...DEFAULT_EXPERIMENT_FLAGS }, [
+      makeResult("md-b", "math_data", true, 1, 0.01),
+    ]);
+    const mixedReport = aggregateScorecards([after1, mixed]);
+    expect(mixedReport.groups[0]!.mixedCaseSets).toBe(true);
+    expect(renderAggregateMarkdown(mixedReport)).toContain(
+      "different case sets",
+    );
   });
 });

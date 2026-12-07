@@ -6,4 +6,6 @@ export * from "./judge.ts";
 export * from "./pairwise.ts";
 export * from "./runner.ts";
 export * from "./scorecard.ts";
+export * from "./aggregate.ts";
+export * from "./suites.ts";
 export { parseCliArgs, runCli, type ParsedCliArgs } from "./cli.ts";

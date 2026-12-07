@@ -155,4 +155,27 @@ describe("StreamScheduler", () => {
     expect(released).toBe(payload);
     expect(scheduler.bufferedProseChars).toBe(0);
   });
+
+  test("discardProse drops only the replaced item's unrendered prose", () => {
+    const fake = createFakeHost();
+    const chunks: Array<[string, string]> = [];
+    const scheduler = new StreamScheduler(
+      {
+        onProseDelta: (id, delta) => chunks.push([id, delta]),
+        onReasoningDelta: () => {},
+        onToolOutputDelta: () => {},
+      },
+      { host: fake.host },
+    );
+
+    scheduler.pushProse("draft", "provisional answer that will be replaced");
+    scheduler.pushProse("other", "other item text");
+    expect(scheduler.bufferedProseChars).toBeGreaterThan("other item text".length);
+
+    scheduler.discardProse("draft");
+    expect(scheduler.bufferedProseChars).toBe("other item text".length);
+
+    scheduler.flushAll();
+    expect(chunks).toEqual([["other", "other item text"]]);
+  });
 });

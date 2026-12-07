@@ -33,7 +33,13 @@ import {
   isAbortError,
   mergeUsage,
 } from "./model-calls.ts";
-import { deriveAnswerChecklist } from "./planner.ts";
+import {
+  buildCoverageFollowUpQueries,
+  buildRequirementSearchQueries,
+  deriveAnswerChecklist,
+  deriveAtomicRequirements,
+  evaluateRequirementCoverage,
+} from "./planner.ts";
 import { compileTurnPrompt } from "./prompt-compiler.ts";
 import { createHeuristicRouter } from "./router.ts";
 import {
@@ -63,6 +69,9 @@ import {
   type TurnRouter,
 } from "./types.ts";
 import { buildRepairRequest, runModelCritic } from "./verifier.ts";
+
+/** Total evidence budget for one coverage follow-up round, across all sources. */
+const FOLLOW_UP_EVIDENCE_BUDGET = 24_000;
 
 export interface TurnEngineOptions {
   gateway?: ModelGateway;
@@ -436,6 +445,8 @@ export class TurnEngine {
     let openReasoningItemId: string | null = null;
     let reasoningSummaryIndex = 0;
     let openAgentItemId: string | null = null;
+    /** The item that holds the live (provisional) draft, even if it gets closed. */
+    let liveDraftItemId: string | null = null;
     let openSearchItemId: string | null = null;
 
     const recordAttempt = (attempt: AttemptRecord): void => {
@@ -490,7 +501,7 @@ export class TurnEngine {
       if (text.length === 0) {
         return;
       }
-      if (openAgentItemId) {
+      if (openAgentItemId && openAgentItemId !== liveDraftItemId) {
         queue.push({ type: "item/completed", threadId, turnId, itemId: openAgentItemId });
         openAgentItemId = null;
       }
@@ -513,6 +524,61 @@ export class TurnEngine {
         itemId: openReasoningItemId,
         summaryIndex: reasoningSummaryIndex,
         delta: text,
+      });
+    };
+
+    /**
+     * Replaces the provisional draft in place after verification/repair. The
+     * draft was streamed live to cut TTFT; this keeps the final answer atomic
+     * instead of appending a correction to the old text.
+     */
+    const replaceAgentText = (text: string): void => {
+      if (text.length === 0) {
+        return;
+      }
+      const targetItemId = liveDraftItemId ?? openAgentItemId;
+      if (!targetItemId) {
+        emitAgentText(text);
+        return;
+      }
+      if (openAgentItemId && openAgentItemId !== targetItemId) {
+        // A later item opened after the provisional one; clear it so the final
+        // answer is never duplicated.
+        queue.push({
+          type: "item/agentMessage/replace",
+          threadId,
+          turnId,
+          itemId: openAgentItemId,
+          text: "",
+        });
+        queue.push({
+          type: "item/completed",
+          threadId,
+          turnId,
+          itemId: openAgentItemId,
+        });
+        openAgentItemId = null;
+      }
+      if (openReasoningItemId) {
+        queue.push({
+          type: "item/completed",
+          threadId,
+          turnId,
+          itemId: openReasoningItemId,
+        });
+        openReasoningItemId = null;
+        reasoningSummaryIndex += 1;
+      }
+      assistantText = text;
+      if (ttftMs === null) {
+        ttftMs = Math.round((performance.now() - startedAt) * 100) / 100;
+      }
+      queue.push({
+        type: "item/agentMessage/replace",
+        threadId,
+        turnId,
+        itemId: targetItemId,
+        text,
       });
     };
 
@@ -689,14 +755,33 @@ export class TurnEngine {
 
       let combinedEvidenceBlock = input.evidencePromptBlock?.trim() ?? "";
 
+      // Explicit requirement atoms drive retrieval, not just the checklist: a
+      // query that asks for four dimensions should search for each dimension
+      // rather than hoping one broad page mentions all four.
+      const queryRequirements =
+        route.needsWebSearch && route.effort !== "instant"
+          ? deriveAtomicRequirements(input.input)
+          : [];
+
+      // The router sometimes labels a multi-part research question "grounded"
+      // rather than "deep". A long explicit requirement list is itself a signal
+      // that the checklist, coverage follow-up, and critic are worth paying for.
+      const verificationEligible =
+        route.effort === "deep" ||
+        (route.effort === "grounded" && queryRequirements.length >= 3);
+
       if (
         !isFastPathRoute(route) &&
         flags.fullPageSearch &&
         route.needsWebSearch
       ) {
         if (this.researcher) {
-          const queries =
-            route.searchQueries.length > 0 ? route.searchQueries : [input.input];
+          const queries = buildRequirementSearchQueries({
+            query: input.input,
+            baseQueries: route.searchQueries,
+            requirements: queryRequirements,
+            maxQueries: route.effort === "deep" ? 6 : 4,
+          });
 
           openSearchItemId = this.nextId("itm");
           queue.push({
@@ -717,6 +802,7 @@ export class TurnEngine {
 
           const researchResult = await this.researcher.research({
             queries,
+            maxQueries: queries.length,
             recencyDays: route.taskType === "current_events" ? 365 : undefined,
             signal: abortController.signal,
             onStage: (stage, detail) => {
@@ -744,11 +830,176 @@ export class TurnEngine {
             });
           }
 
+          if (researchResult.evidencePromptBlock.trim().length > 0) {
+            combinedEvidenceBlock = combinedEvidenceBlock
+              ? `${combinedEvidenceBlock}\n\n${researchResult.evidencePromptBlock}`
+              : researchResult.evidencePromptBlock;
+          }
+
+          if (queryRequirements.length > 0 && researchResult.sources.length > 0) {
+            const sourceText = (
+              entries: readonly { source: SourceRecord; markdown: string }[],
+            ): string =>
+              entries
+                .map(
+                  (entry) =>
+                    `${entry.source.title}\n${entry.source.url}\n${entry.source.snippet}\n${entry.markdown}`,
+                )
+                .join("\n")
+                .slice(0, 160_000);
+
+            let combinedSourceText = sourceText(researchResult.sources);
+            let coverage = evaluateRequirementCoverage(
+              queryRequirements,
+              combinedSourceText,
+            );
+            let uncovered = coverage
+              .filter((entry) => !entry.covered)
+              .map((entry) => entry.requirement);
+
+            // One coverage-driven follow-up round. This is what finds facts the
+            // broad query and its top pages missed (e.g. an installed provider
+            // spec name that the official migration guide never mentions).
+            if (uncovered.length > 0 && verificationEligible) {
+              const followUpQueries = buildCoverageFollowUpQueries({
+                query: input.input,
+                requirements: uncovered,
+                maxQueries: 3,
+              });
+              if (followUpQueries.length > 0) {
+                if (openSearchItemId) {
+                  queue.push({
+                    type: "item/toolOutput/delta",
+                    threadId,
+                    turnId,
+                    itemId: openSearchItemId,
+                    delta: `\nCoverage follow-up (${uncovered.length} uncovered requirement${uncovered.length === 1 ? "" : "s"}):\n${followUpQueries
+                      .map((query) => `- ${query}`)
+                      .join("\n")}\n`,
+                  });
+                }
+                const followUpStartedAt = performance.now();
+                let followUp:
+                  | Awaited<ReturnType<TurnResearcher["research"]>>
+                  | undefined;
+                try {
+                  followUp = await this.researcher.research({
+                    queries: followUpQueries,
+                    maxQueries: followUpQueries.length,
+                    recencyDays:
+                      route.taskType === "current_events" ? 365 : undefined,
+                    signal: abortController.signal,
+                    onStage: (stage, detail) => {
+                      queue.push({
+                        type: "turn/stage",
+                        threadId,
+                        turnId,
+                        stage,
+                        detail,
+                      });
+                    },
+                  });
+                } catch (followUpError) {
+                  if (
+                    abortController.signal.aborted ||
+                    isAbortError(followUpError)
+                  ) {
+                    throw followUpError;
+                  }
+                  recordAttempt({
+                    subsystem: "search",
+                    target: "coverage_follow_up",
+                    outcome: "failed",
+                    reason: errorMessage(followUpError),
+                    durationMs: elapsedMs(followUpStartedAt),
+                  });
+                }
+
+                if (followUp) {
+                  for (const attempt of followUp.attempts) {
+                    recordAttempt(attempt);
+                  }
+
+                  const seenUrls = new Set(
+                    registeredSources.map((source) => source.url),
+                  );
+                  const fresh = followUp.sources.filter(
+                    (entry) => !seenUrls.has(entry.source.url),
+                  );
+                  const offset = registeredSources.length;
+                  const followSources = fresh.map((entry, index) => ({
+                    source: {
+                      ...entry.source,
+                      id: offset + index + 1,
+                    },
+                    markdown: entry.markdown,
+                  }));
+
+                  for (const entry of followSources) {
+                    registeredSources.push(entry.source);
+                    queue.push({
+                      type: "source/registered",
+                      threadId,
+                      turnId,
+                      source: entry.source,
+                    });
+                  }
+
+                  if (followSources.length > 0) {
+                    // The research pipeline already applied query-aware section
+                    // excerpting, so keep each excerpt intact and budget across
+                    // sources instead of head-truncating every source at 6k.
+                    let remaining = FOLLOW_UP_EVIDENCE_BUDGET;
+                    const sections: string[] = [];
+                    for (const entry of followSources) {
+                      const header = `[${entry.source.id}] ${entry.source.title} | URL: ${entry.source.url}`;
+                      const bodyBudget = remaining - header.length - 1;
+                      if (bodyBudget <= 0) {
+                        break;
+                      }
+                      const body =
+                        entry.markdown.length <= bodyBudget
+                          ? entry.markdown
+                          : entry.markdown.slice(0, bodyBudget);
+                      sections.push(`${header}\n${body}`);
+                      remaining -= header.length + body.length + 2;
+                    }
+                    const block = sections.join("\n\n");
+                    combinedEvidenceBlock = combinedEvidenceBlock
+                      ? `${combinedEvidenceBlock}\n\n${block}`
+                      : block;
+                    combinedSourceText = `${combinedSourceText}\n\n${sourceText(followUp.sources)}`;
+                    coverage = evaluateRequirementCoverage(
+                      queryRequirements,
+                      combinedSourceText,
+                    );
+                    uncovered = coverage
+                      .filter((entry) => !entry.covered)
+                      .map((entry) => entry.requirement);
+                  }
+                }
+              }
+            }
+
+            for (const entry of coverage) {
+              if (entry.covered) {
+                continue;
+              }
+              recordAttempt({
+                subsystem: "search",
+                target: `requirement_coverage:${entry.requirement}`.slice(0, 160),
+                outcome: "skipped",
+                reason: `No retrieved source covered this explicit requirement (matched ${entry.matchedTerms}/${entry.totalTerms} terms)`,
+                durationMs: 0,
+              });
+            }
+          }
+
           if (openSearchItemId) {
             const summaryLine =
-              researchResult.sources.length > 0
-                ? `\nSources (${researchResult.sources.length}):\n${researchResult.sources
-                    .map((s) => `[${s.source.id}] ${s.source.title} (${s.source.domain})`)
+              registeredSources.length > 0
+                ? `\nSources (${registeredSources.length}):\n${registeredSources
+                    .map((source) => `[${source.id}] ${source.title} (${source.domain})`)
                     .join("\n")}`
                 : "\nNo grounded web sources extracted.";
             queue.push({
@@ -765,12 +1016,6 @@ export class TurnEngine {
               itemId: openSearchItemId,
             });
             openSearchItemId = null;
-          }
-
-          if (researchResult.evidencePromptBlock.trim().length > 0) {
-            combinedEvidenceBlock = combinedEvidenceBlock
-              ? `${combinedEvidenceBlock}\n\n${researchResult.evidencePromptBlock}`
-              : researchResult.evidencePromptBlock;
           }
         } else {
           recordAttempt({
@@ -881,18 +1126,22 @@ export class TurnEngine {
       }
 
       const shouldVerifyDraft =
-        route.effort === "deep" &&
+        verificationEligible &&
         flags.selectiveVerify &&
         resolved.profile.calibration.needsCriticOnDeep;
       // Code turns are tested in the sandbox at any effort; the critic + repair pass only
       // runs off-deep when that execution evidence shows a failure.
       const testDraftCode = sandboxEnabled && codeTask && flags.selectiveVerify;
       const checklist =
-        route.effort === "deep" && flags.selectiveVerify
-          ? deriveAnswerChecklist(input.input, {
-              sourceCount: registeredSources.length,
-              hasSandboxResult: Boolean(computation),
-            })
+        verificationEligible && flags.selectiveVerify
+          ? deriveAnswerChecklist(
+              input.input,
+              {
+                sourceCount: registeredSources.length,
+                hasSandboxResult: Boolean(computation),
+              },
+              queryRequirements,
+            )
           : [];
       if (checklist.length > 0) {
         emitPlan(checklist);
@@ -921,13 +1170,17 @@ export class TurnEngine {
         { role: "user", content: input.input },
       ];
       const isArtifact = route.answerShape === "artifact";
-      const bufferDraft = shouldVerifyDraft || testDraftCode || isArtifact;
+      // Verified prose streams provisionally so TTFT is the model's first token;
+      // a failed verification atomically replaces it. Artifacts stay buffered
+      // because partial HTML/JS must not be rendered.
+      const bufferDraft = isArtifact;
 
       // Streams one model pass; buffered passes return text instead of emitting it.
       const runPass = async (
         request: Pick<ModelStreamRequest, "system" | "messages">,
         buffered: boolean,
         progress: { emitted: boolean } = { emitted: false },
+        emitReasoning = true,
       ): Promise<string> => {
         const stream = this.streamExecutor({
           model: resolved.model,
@@ -953,6 +1206,9 @@ export class TurnEngine {
           if (!buffered) {
             progress.emitted = true;
             emitAgentText(delta);
+            if (!liveDraftItemId && openAgentItemId) {
+              liveDraftItemId = openAgentItemId;
+            }
           }
         };
         for await (const chunk of stream.chunks) {
@@ -960,7 +1216,9 @@ export class TurnEngine {
             break;
           }
           if (chunk.type === "reasoning-delta") {
-            emitReasoningText(chunk.text);
+            if (emitReasoning) {
+              emitReasoningText(chunk.text);
+            }
           } else {
             sink(filter ? filter.push(chunk.text) : chunk.text);
           }
@@ -983,6 +1241,12 @@ export class TurnEngine {
       };
 
       const draft = await runPass({ system: compiled.system, messages }, bufferDraft);
+      const ensureDraftPublished = (): void => {
+        // Live-streamed drafts are already on screen; only artifacts are buffered.
+        if (bufferDraft) {
+          publishBuffered(draft);
+        }
+      };
       if (abortController.signal.aborted) {
         status = "interrupted";
         return;
@@ -998,9 +1262,7 @@ export class TurnEngine {
             durationMs: 0,
           });
         }
-        if (bufferDraft) {
-          publishBuffered(draft);
-        }
+        ensureDraftPublished();
         return;
       }
 
@@ -1018,7 +1280,7 @@ export class TurnEngine {
         return;
       }
       if (!shouldVerifyDraft && (!codeCheck || codeCheck.result.exitCode === 0)) {
-        publishBuffered(draft);
+        ensureDraftPublished();
         return;
       }
       const sandboxEvidence = [computation?.promptBlock, codeCheck?.promptBlock]
@@ -1060,15 +1322,15 @@ export class TurnEngine {
           subsystem: "model",
           target: "selective_verifier",
           outcome: "failed",
-          reason: `${errorMessage(criticError)}; published unverified draft`,
+          reason: `${errorMessage(criticError)}; kept the provisional draft`,
           durationMs: elapsedMs(verifyStartedAt),
         });
-        publishBuffered(draft);
+        ensureDraftPublished();
         return;
       }
 
       if (verdict.pass) {
-        publishBuffered(draft);
+        ensureDraftPublished();
         return;
       }
 
@@ -1084,8 +1346,9 @@ export class TurnEngine {
             feedback: verdict.feedback,
             sandboxEvidence: codeCheck?.promptBlock ?? "",
           }),
-          isArtifact,
+          true,
           repairProgress,
+          false,
         );
       } catch (repairError) {
         if (
@@ -1099,10 +1362,10 @@ export class TurnEngine {
           subsystem: "model",
           target: "verifier_repair",
           outcome: "failed",
-          reason: `${errorMessage(repairError)}; published unverified draft`,
+          reason: `${errorMessage(repairError)}; kept the provisional draft`,
           durationMs: elapsedMs(repairStartedAt),
         });
-        publishBuffered(draft);
+        ensureDraftPublished();
         return;
       }
       if (abortController.signal.aborted) {
@@ -1114,10 +1377,10 @@ export class TurnEngine {
           subsystem: "model",
           target: "verifier_repair",
           outcome: "failed",
-          reason: "Repair pass returned an empty answer; published unverified draft",
+          reason: "Repair pass returned an empty answer; kept the provisional draft",
           durationMs: elapsedMs(repairStartedAt),
         });
-        publishBuffered(draft);
+        ensureDraftPublished();
         return;
       }
       recordAttempt({
@@ -1128,6 +1391,8 @@ export class TurnEngine {
       });
       if (isArtifact) {
         publishArtifactAnswer(repaired);
+      } else {
+        replaceAgentText(repaired);
       }
     } catch (caught) {
       if (abortController.signal.aborted || isAbortError(caught)) {

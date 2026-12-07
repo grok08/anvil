@@ -17,6 +17,11 @@ import {
   runEvalSuite,
   selectEvalCases,
 } from "./runner.ts";
+import {
+  aggregateScorecards,
+  renderAggregateMarkdown,
+  writeAggregateArtifacts,
+} from "./aggregate.ts";
 import { writeScorecardArtifacts } from "./scorecard.ts";
 import { GOLDEN_EVAL_SUITE } from "./suite/golden.ts";
 import {
@@ -24,8 +29,11 @@ import {
   EvalArmSchema,
   EvalCategorySchema,
   EvalRunScorecardSchema,
+  EvalSuiteNameSchema,
   type EvalArm,
   type EvalCategory,
+  type EvalRunScorecard,
+  type EvalSuiteName,
 } from "./types.ts";
 
 export interface ParsedCliArgs {
@@ -37,8 +45,11 @@ export interface ParsedCliArgs {
   compareReferencePath?: string;
   categories: EvalCategory[];
   caseIds: string[];
+  suite: EvalSuiteName;
   limit?: number;
   concurrency: number;
+  repeat: number;
+  aggregatePaths: string[];
   outDir: string;
   disabledFlags: (keyof ExperimentFlags)[];
   label?: string;
@@ -60,8 +71,11 @@ Options:
   --compare-reference <file>   Existing reference JSON scorecard path for offline blind pairwise judging
   --category <name>            Filter by category (repeatable or comma-separated)
   --case <id>                  Filter by specific eval case ID (repeatable or comma-separated)
+  --suite <name>               Named case set: core | full (default: full)
   --limit <n>                  Max number of cases to run
   --concurrency <n>            Parallel case workers (default: 3)
+  --repeat <n>                 Run the whole selected suite n times and aggregate (default: 1)
+  --aggregate <file>           Aggregate existing scorecard JSON files instead of running models
   --out-dir <path>             Output directory for scorecards (default: evals/runs)
   --disable-flags <names>      Comma-separated ExperimentFlags to turn off for ablations (e.g. codeSandbox,selectiveVerify)
   --label <name>               Suffix appended to the run ID (e.g. m4-before)
@@ -95,8 +109,11 @@ export function parseCliArgs(
       "compare-reference": { type: "string" },
       category: { type: "string", multiple: true },
       case: { type: "string", multiple: true },
+      suite: { type: "string" },
       limit: { type: "string" },
       concurrency: { type: "string" },
+      repeat: { type: "string" },
+      aggregate: { type: "string", multiple: true },
       "out-dir": { type: "string" },
       "disable-flags": { type: "string", multiple: true },
       label: { type: "string" },
@@ -134,6 +151,10 @@ export function parseCliArgs(
     EvalCategorySchema.parse(cat),
   );
   const caseIds = splitListValues(values.case);
+  const suite = EvalSuiteNameSchema.parse(values.suite ?? "full");
+  const aggregatePaths = splitListValues(values.aggregate).map((path) =>
+    resolve(cwd, path),
+  );
 
   const limit =
     values.limit !== undefined ? Number.parseInt(values.limit, 10) : undefined;
@@ -147,6 +168,17 @@ export function parseCliArgs(
       : 3;
   if (!Number.isInteger(concurrency) || concurrency <= 0) {
     throw new Error(`Invalid --concurrency value: "${values.concurrency}"`);
+  }
+
+  const repeat =
+    values.repeat !== undefined ? Number.parseInt(values.repeat, 10) : 1;
+  if (!Number.isInteger(repeat) || repeat <= 0) {
+    throw new Error(`Invalid --repeat value: "${values.repeat}"`);
+  }
+  if (repeat > 1 && (referenceModelId || compareCandidatePath)) {
+    throw new Error(
+      "--repeat cannot be combined with --reference or --compare-*; aggregate the runs afterwards instead",
+    );
   }
 
   const outDir = resolve(cwd, values["out-dir"] ?? "evals/runs");
@@ -168,8 +200,11 @@ export function parseCliArgs(
     compareReferencePath,
     categories,
     caseIds,
+    suite,
     limit,
     concurrency,
+    repeat,
+    aggregatePaths,
     outDir,
     disabledFlags,
     label,
@@ -188,6 +223,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (parsed.list) {
     const cases = selectEvalCases({
+      suite: parsed.suite,
       categories: parsed.categories,
       caseIds: parsed.caseIds,
       limit: parsed.limit,
@@ -204,6 +240,24 @@ export async function runCli(argv: string[]): Promise<number> {
         `  [${c.category}] ${c.id} (${c.turns.length} turn${c.turns.length === 1 ? "" : "s"}, ${c.rubric.length} rubric checks${c.requiresCitations ? ", citations" : ""})\n`,
       );
     }
+    return 0;
+  }
+
+  if (parsed.aggregatePaths.length > 0) {
+    const scorecards: EvalRunScorecard[] = [];
+    for (const path of parsed.aggregatePaths) {
+      const raw = await readFile(path, "utf8");
+      scorecards.push(EvalRunScorecardSchema.parse(JSON.parse(raw)));
+    }
+    const report = aggregateScorecards(scorecards);
+    const paths = await writeAggregateArtifacts(
+      report,
+      parsed.outDir,
+      parsed.label,
+    );
+    process.stdout.write(renderAggregateMarkdown(report));
+    process.stdout.write(`\nAggregate JSON:     ${paths.jsonPath}\n`);
+    process.stdout.write(`Aggregate Markdown: ${paths.markdownPath}\n`);
     return 0;
   }
 
@@ -267,35 +321,65 @@ export async function runCli(argv: string[]): Promise<number> {
     }
   }
 
-  const candidate = await runEvalSuite({
-    arm: parsed.arm,
-    modelId: parsed.modelId,
-    flags,
-    runId: createRunId(parsed.arm, parsed.label),
-    judgeModelId: parsed.judgeModelId,
-    categories: parsed.categories,
-    caseIds: parsed.caseIds,
-    limit: parsed.limit,
-    concurrency: parsed.concurrency,
-    gateway,
-    onCaseFinished(result, index, total) {
-      const status = result.error
-        ? "ERROR"
-        : result.verdict.casePassed
-          ? "PASS"
-          : "FAIL";
-      process.stdout.write(
-        `[${index}/${total}] ${status} ${result.caseId} (${result.category}) ttft=${result.medianTtftMs}ms rtok=${result.totalReasoningTokens} ttok=${result.totalTextTokens} cost=$${result.totalCostUsd.toFixed(5)}\n`,
-      );
-    },
-  });
+  const scorecards: EvalRunScorecard[] = [];
+  for (let runIndex = 0; runIndex < parsed.repeat; runIndex += 1) {
+    const runLabel =
+      parsed.repeat > 1
+        ? `${parsed.label ?? "run"}-r${runIndex + 1}`
+        : parsed.label;
+    const scorecard = await runEvalSuite({
+      arm: parsed.arm,
+      modelId: parsed.modelId,
+      flags,
+      runId: createRunId(parsed.arm, runLabel),
+      judgeModelId: parsed.judgeModelId,
+      suite: parsed.suite,
+      categories: parsed.categories,
+      caseIds: parsed.caseIds,
+      limit: parsed.limit,
+      concurrency: parsed.concurrency,
+      gateway,
+      onCaseFinished(result, index, total) {
+        const status = result.error
+          ? "ERROR"
+          : result.verdict.casePassed
+            ? "PASS"
+            : "FAIL";
+        const prefix =
+          parsed.repeat > 1 ? `[run ${runIndex + 1}/${parsed.repeat}] ` : "";
+        process.stdout.write(
+          `${prefix}[${index}/${total}] ${status} ${result.caseId} (${result.category}) ttft=${result.medianTtftMs}ms rtok=${result.totalReasoningTokens} ttok=${result.totalTextTokens} cost=$${result.totalCostUsd.toFixed(5)}\n`,
+        );
+      },
+    });
+    scorecards.push(scorecard);
 
-  const candidatePaths = await writeScorecardArtifacts(candidate, parsed.outDir);
-  process.stdout.write(
-    `\nCompleted ${candidate.summary.passedCases}/${candidate.summary.totalCases} passed (${(candidate.summary.casePassRate * 100).toFixed(1)}%), rubric ${(candidate.summary.rubricPassRate * 100).toFixed(1)}%, cost=$${candidate.summary.totalCostUsd.toFixed(5)}\n`,
-  );
-  process.stdout.write(`JSON scorecard:     ${candidatePaths.jsonPath}\n`);
-  process.stdout.write(`Markdown scorecard: ${candidatePaths.markdownPath}\n`);
+    const runPaths = await writeScorecardArtifacts(scorecard, parsed.outDir);
+    process.stdout.write(
+      `\nCompleted ${scorecard.summary.passedCases}/${scorecard.summary.totalCases} passed (${(scorecard.summary.casePassRate * 100).toFixed(1)}%), rubric ${(scorecard.summary.rubricPassRate * 100).toFixed(1)}%, cost=$${scorecard.summary.totalCostUsd.toFixed(5)}\n`,
+    );
+    process.stdout.write(`JSON scorecard:     ${runPaths.jsonPath}\n`);
+    process.stdout.write(`Markdown scorecard: ${runPaths.markdownPath}\n`);
+  }
+
+  const candidate = scorecards[0]!;
+
+  if (parsed.repeat > 1) {
+    const report = aggregateScorecards(scorecards);
+    const aggregatePaths = await writeAggregateArtifacts(
+      report,
+      parsed.outDir,
+      parsed.label,
+    );
+    process.stdout.write(`\n${renderAggregateMarkdown(report)}\n`);
+    process.stdout.write(`Aggregate JSON:     ${aggregatePaths.jsonPath}\n`);
+    process.stdout.write(
+      `Aggregate Markdown: ${aggregatePaths.markdownPath}\n`,
+    );
+    return scorecards.some((scorecard) => scorecard.summary.erroredCases > 0)
+      ? 1
+      : 0;
+  }
 
   if (parsed.referenceModelId) {
     process.stdout.write(

@@ -107,6 +107,12 @@ function persistAndStreamTurn(
           itemBuffers.set(event.itemId, buf);
           break;
         }
+        case "item/agentMessage/replace": {
+          const buf = itemBuffers.get(event.itemId) ?? { text: "" };
+          buf.text = event.text;
+          itemBuffers.set(event.itemId, buf);
+          break;
+        }
         case "item/artifact/delta": {
           const buf = itemBuffers.get(event.itemId) ?? { text: "" };
           buf.text += event.delta;

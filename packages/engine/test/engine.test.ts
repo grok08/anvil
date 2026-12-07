@@ -26,6 +26,7 @@ import {
   type ModelStreamExecutor,
   type ModelStreamRequest,
   type TurnCodeSandbox,
+  type TurnResearchRequest,
   type TurnRouter,
   type TurnSandboxRequest,
   type TurnSandboxResult,
@@ -652,6 +653,297 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
   const MATH_QUERY =
     "Compute (1) the mean of 3, 4, 8 and (2) the population variance, each to 2 decimals.";
 
+  test("turns explicit requirements into targeted research queries and records coverage gaps", async () => {
+    const skills = await createBuiltinSkillRegistry();
+    const captured: TurnResearchRequest[] = [];
+    const researcher = {
+      providerName: "requirement-test",
+      async research(request: TurnResearchRequest) {
+        captured.push(request);
+        return {
+          sources: [
+            {
+              source: {
+                id: 1,
+                url: "https://example.com/generic",
+                title: "Generic database notes",
+                domain: "example.com",
+                snippet: "A generic page about databases.",
+                extractedChars: 40,
+                kind: "web" as const,
+              },
+              markdown: "A generic page about databases that covers nothing requested.",
+            },
+          ],
+          attempts: [],
+          evidencePromptBlock:
+            "[1] Generic database notes | URL: https://example.com/generic\nA generic page about databases.",
+        };
+      },
+    };
+
+    const engine = new TurnEngine({
+      gateway: createFakeGateway(),
+      skills,
+      router: fixedRouter({
+        taskType: "deep_research",
+        effort: "deep",
+        needsWebSearch: true,
+        searchQueries: ["sqlite vs postgres pgvector local ai"],
+      }),
+      researcher,
+      streamExecutor: scriptedExecutor({ draft: () => "Database comparison." }, []),
+    });
+
+    const { result } = await drain(
+      engine.runTurn({
+        threadId: "thr_requirements",
+        input:
+          "Analyze storing an AI memory graph (100,000 facts + 1536-dim float32 embeddings) in local SQLite with in-process cosine scoring versus PostgreSQL with pgvector. Include exact raw float32 vector RAM, float16/int8/halfvec storage reductions, memory-bandwidth latency floor, multi-process memory duplication failure mode, and a concrete crossover table.",
+        flags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: false },
+      }),
+    );
+
+    expect(captured.length).toBeGreaterThanOrEqual(2);
+    const initial = captured[0]!;
+    expect(initial.queries[0]).toBe("sqlite vs postgres pgvector local ai");
+    expect(initial.queries.length).toBeGreaterThan(1);
+    expect(initial.maxQueries).toBe(initial.queries.length);
+    expect(
+      initial.queries.some((query) => query.toLowerCase().includes("vector ram")),
+    ).toBe(true);
+
+    // Uncovered requirements trigger one follow-up round led by product nouns.
+    const followUp = captured[1]!;
+    expect(followUp.queries.length).toBeGreaterThan(0);
+    expect(
+      followUp.queries.some((query) =>
+        query.toLowerCase().includes("float16/int8/halfvec"),
+      ),
+    ).toBe(true);
+
+    const coverageAttempts = result.attempts.filter((attempt) =>
+      attempt.target.startsWith("requirement_coverage:"),
+    );
+    expect(coverageAttempts.length).toBeGreaterThan(0);
+    expect(coverageAttempts.every((attempt) => attempt.outcome === "skipped")).toBe(
+      true,
+    );
+    // Coverage gaps are informational: the turn still completes.
+    expect(result.status).toBe("completed");
+  });
+
+  test("preserves follow-up source content past the old 6k head-truncation point", async () => {
+    const skills = await createBuiltinSkillRegistry();
+    const seen: Array<{ kind: string; req: ModelStreamRequest }> = [];
+    const marker = "ZETA-PACKAGING-FRICTION-MARKER";
+    let calls = 0;
+    const researcher = {
+      providerName: "excerpt-test",
+      async research(request: TurnResearchRequest) {
+        calls += 1;
+        const base = {
+          url: `https://example.com/${calls}`,
+          domain: "example.com",
+          snippet: "example",
+          extractedChars: 10,
+          kind: "web" as const,
+        };
+        if (calls === 1) {
+          return {
+            sources: [
+              {
+                source: {
+                  ...base,
+                  id: 1,
+                  title: "Generic page",
+                },
+                markdown: "Generic unrelated text.",
+              },
+            ],
+            attempts: [],
+            evidencePromptBlock: "[1] Generic page\nGeneric unrelated text.",
+          };
+        }
+        return {
+          sources: [
+            {
+              source: {
+                ...base,
+                id: 1,
+                title: "Deep source",
+              },
+              markdown: `${"x".repeat(6_100)} ${marker} zeta packaging friction`,
+            },
+          ],
+          attempts: [],
+          evidencePromptBlock: "",
+        };
+      },
+    };
+
+    const engine = new TurnEngine({
+      gateway: createFakeGateway(),
+      skills,
+      router: fixedRouter({
+        taskType: "deep_research",
+        effort: "deep",
+        needsWebSearch: true,
+        searchQueries: ["broad query"],
+      }),
+      researcher,
+      streamExecutor: scriptedExecutor({ draft: () => "Answer." }, seen),
+    });
+
+    const { result } = await drain(
+      engine.runTurn({
+        threadId: "thr_excerpt",
+        input:
+          "Compare alpha, beta, and gamma across zeta packaging friction, idle RAM footprint, and writer concurrency.",
+        flags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: false },
+      }),
+    );
+
+    expect(calls).toBe(2);
+    expect(result.status).toBe("completed");
+    const draft = seen.find((entry) => entry.kind === "draft");
+    expect(draft).toBeDefined();
+    expect(draft!.req.system).toContain(marker);
+  });
+
+  test("keeps one provisional agent item across interleaved reasoning and replaces it once", async () => {
+    const skills = await createBuiltinSkillRegistry();
+    const streamExecutor: ModelStreamExecutor = (req) => {
+      const kind = kindOf(req);
+      async function* chunks(): AsyncIterable<ModelStreamChunk> {
+        if (kind === "draft") {
+          yield { type: "text-delta", text: "Part A" };
+          yield { type: "reasoning-delta", text: "thinking" };
+          yield { type: "text-delta", text: " part B" };
+          return;
+        }
+        if (kind === "critic") {
+          yield {
+            type: "text-delta",
+            text: '{"pass": false, "issues": ["Fix the thing"]}',
+          };
+          return;
+        }
+        if (kind === "repair") {
+          yield { type: "text-delta", text: "Fixed answer." };
+          return;
+        }
+        throw new Error(`unexpected ${kind} call`);
+      }
+      return {
+        chunks: chunks(),
+        async getUsage() {
+          return {
+            inputTokens: 10,
+            outputTokens: 5,
+            reasoningTokens: 0,
+            cachedInputTokens: 0,
+            totalTokens: 15,
+          };
+        },
+      };
+    };
+
+    const engine = new TurnEngine({
+      gateway: createFakeGateway(),
+      skills,
+      router: fixedRouter({ effort: "deep" }),
+      streamExecutor,
+    });
+
+    const { events, result } = await drain(
+      engine.runTurn({
+        threadId: "thr_interleaved",
+        input: "Explain the thing.",
+        flags: { ...DEFAULT_EXPERIMENT_FLAGS },
+      }),
+    );
+
+    const agentStarts = events.filter(
+      (event): event is Extract<TurnEvent, { type: "item/started" }> =>
+        event.type === "item/started" && event.itemKind === "agentMessage",
+    );
+    const replaces = events.filter(
+      (event): event is Extract<TurnEvent, { type: "item/agentMessage/replace" }> =>
+        event.type === "item/agentMessage/replace",
+    );
+
+    expect(agentStarts).toHaveLength(1);
+    expect(replaces).toHaveLength(1);
+    expect(replaces[0]!.itemId).toBe(agentStarts[0]!.itemId);
+    expect(result.assistantText).toBe("Fixed answer.");
+  });
+
+  test("degrades gracefully when the coverage follow-up search fails", async () => {
+    const skills = await createBuiltinSkillRegistry();
+    let calls = 0;
+    const researcher = {
+      providerName: "flaky-followup",
+      async research() {
+        calls += 1;
+        if (calls > 1) {
+          throw new Error("follow-up search unavailable");
+        }
+        return {
+          sources: [
+            {
+              source: {
+                id: 1,
+                url: "https://example.com/generic",
+                title: "Generic page",
+                domain: "example.com",
+                snippet: "Nothing relevant.",
+                extractedChars: 20,
+                kind: "web" as const,
+              },
+              markdown: "Nothing relevant to the requested requirements.",
+            },
+          ],
+          attempts: [],
+          evidencePromptBlock: "[1] Generic page\nNothing relevant.",
+        };
+      },
+    };
+
+    const engine = new TurnEngine({
+      gateway: createFakeGateway(),
+      skills,
+      router: fixedRouter({
+        taskType: "deep_research",
+        effort: "deep",
+        needsWebSearch: true,
+        searchQueries: ["broad query"],
+      }),
+      researcher,
+      streamExecutor: scriptedExecutor({ draft: () => "Partial answer." }, []),
+    });
+
+    const { result } = await drain(
+      engine.runTurn({
+        threadId: "thr_followup_failure",
+        input:
+          "Compare alpha, beta, and gamma across RAM footprint, Windows packaging, and concurrent writers.",
+        flags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: false },
+      }),
+    );
+
+    expect(calls).toBe(2);
+    expect(result.status).toBe("completed");
+    expect(result.assistantText).toBe("Partial answer.");
+    expect(
+      result.attempts.some(
+        (attempt) =>
+          attempt.target === "coverage_follow_up" &&
+          attempt.outcome === "failed",
+      ),
+    ).toBe(true);
+  });
+
   test("runs a math_data computation in the sandbox, frames output as uncited ground truth, and derives a real plan", async () => {
     const seen: Array<{ kind: string; req: ModelStreamRequest }> = [];
     const calls: TurnSandboxRequest[] = [];
@@ -715,7 +1007,7 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
     const outcomes = first.result.attempts.map((a) => `${a.subsystem}:${a.target}:${a.outcome}`);
     expect(outcomes).toContain("sandbox:fake:python:failed");
     expect(outcomes).toContain("model:selective_verifier:failed");
-    expect(first.result.attempts.find((a) => a.target === "selective_verifier")!.reason).toContain("published unverified draft");
+    expect(first.result.attempts.find((a) => a.target === "selective_verifier")!.reason).toContain("kept the provisional draft");
 
     const seen: Array<{ kind: string; req: ModelStreamRequest }> = [];
     const calls: TurnSandboxRequest[] = [];
@@ -744,7 +1036,7 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
     expect(third.result.attempts[0]).toMatchObject({ subsystem: "sandbox", outcome: "skipped" });
   });
 
-  test("tests drafted TypeScript in the sandbox, parses critic JSON after a preamble, and streams the repair directly", async () => {
+  test("tests drafted TypeScript in the sandbox, parses critic JSON after a preamble, and replaces the provisional draft with the repair", async () => {
     const seen: Array<{ kind: string; req: ModelStreamRequest }> = [];
     const calls: TurnSandboxRequest[] = [];
     const repairText = "```ts\nfunction stopOnce() { /* fixed */ }\n```\nFixed the duplicate stop race.";
@@ -782,10 +1074,19 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
     expect(result.status).toBe("completed");
     expect(calls.map((c) => c.language)).toEqual(["typescript"]);
     expect(result.assistantText).toBe(repairText);
-    // Repair is streamed chunk-by-chunk, not published as one buffered delta.
+    // The draft streams provisionally, then an atomic replace swaps in the repair.
+    let published = "";
+    for (const event of events) {
+      if (event.type === "item/agentMessage/delta") {
+        published += event.delta;
+      } else if (event.type === "item/agentMessage/replace") {
+        published = event.text;
+      }
+    }
+    expect(events.some((e) => e.type === "item/agentMessage/replace")).toBe(true);
     const deltas = events.filter((e) => e.type === "item/agentMessage/delta");
     expect(deltas.length).toBeGreaterThan(3);
-    expect(deltas.map((d) => (d as { delta: string }).delta).join("")).toBe(repairText);
+    expect(published).toBe(repairText);
     expect(result.attempts.find((a) => a.subsystem === "sandbox")!.reason).toBe("Draft tests passed 1/2");
     expect(result.attempts.find((a) => a.target === "verifier_repair")!.outcome).toBe("succeeded");
   });

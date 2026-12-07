@@ -57,6 +57,7 @@ export interface GroundedSource {
 
 export interface ResearchRequest {
   queries: readonly string[];
+  maxQueries?: number;
   maxResultsPerQuery?: number;
   maxPages?: number;
   recencyDays?: number;

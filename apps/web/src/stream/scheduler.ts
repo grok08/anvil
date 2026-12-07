@@ -183,6 +183,32 @@ export class StreamScheduler {
     this.proseBufferedChars = 0;
   }
 
+  /**
+   * Drops unrendered prose for an item when the server replaces it wholesale
+   * (verified draft -> corrected answer). Already-rendered characters are
+   * overwritten by the replacement text in the caller's state.
+   */
+  discardProse(itemId: string): void {
+    if (this.proseQueue.length === 0) {
+      return;
+    }
+    const kept: ProseEntry[] = [];
+    for (const entry of this.proseQueue) {
+      if (entry.itemId === itemId) {
+        this.proseBufferedChars -= entry.text.length;
+      } else {
+        kept.push(entry);
+      }
+    }
+    this.proseQueue = kept;
+    if (this.proseBufferedChars <= 0) {
+      this.proseBufferedChars = 0;
+      if (!this.draining) {
+        this.cancelPendingFrame();
+      }
+    }
+  }
+
   dispose(): void {
     this.cancelPendingFrame();
     if (this.toolTimer !== null) {

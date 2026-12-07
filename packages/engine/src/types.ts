@@ -34,6 +34,7 @@ export interface TurnRouter {
 
 export interface TurnResearchRequest {
   queries: readonly string[];
+  maxQueries?: number;
   maxResultsPerQuery?: number;
   maxPages?: number;
   recencyDays?: number;

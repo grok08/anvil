@@ -441,6 +441,13 @@ export function App() {
             case "item/agentMessage/delta":
               scheduler.pushProse(event.itemId, event.delta);
               break;
+            case "item/agentMessage/replace":
+              // A verified draft was replaced wholesale by the repaired answer.
+              scheduler.discardProse(event.itemId);
+              setLiveTurn((prev) =>
+                prev ? { ...prev, assistantText: event.text } : prev,
+              );
+              break;
             case "item/toolOutput/delta":
               scheduler.pushToolOutput(event.itemId, event.delta);
               break;

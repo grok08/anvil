@@ -26,6 +26,13 @@ export type EvalCategory = z.infer<typeof EvalCategorySchema>;
 export const EVAL_CATEGORIES: readonly EvalCategory[] =
   EvalCategorySchema.options;
 
+/**
+ * Named case selections. `core` is the fast loop for iterative work; `full` is
+ * the milestone gate. Keep the core set stable so before/after runs compare.
+ */
+export const EvalSuiteNameSchema = z.enum(["core", "full"]);
+export type EvalSuiteName = z.infer<typeof EvalSuiteNameSchema>;
+
 export const EvalArmSchema = z.enum([
   "baseline-raw",
   "baseline-naive-memory",

@@ -25,6 +25,7 @@ export interface ResearchPipelineConfig {
   searchProvider: SearchProvider;
   pageExtractor?: PageExtractor;
   defaultMaxResultsPerQuery?: number;
+  defaultMaxQueries?: number;
   defaultMaxPages?: number;
   defaultPageTimeoutMs?: number;
   defaultMaxCharsPerPage?: number;
@@ -32,6 +33,7 @@ export interface ResearchPipelineConfig {
 }
 
 const DEFAULT_MAX_RESULTS_PER_QUERY = 5;
+const DEFAULT_MAX_QUERIES = 4;
 const DEFAULT_MAX_PAGES = 5;
 const DEFAULT_PAGE_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_CHARS_PER_PAGE = 6_500;
@@ -91,6 +93,7 @@ export function createResearchPipeline(
   const pageExtractor = config.pageExtractor ?? createReadabilityPageExtractor();
   const defaultMaxResultsPerQuery =
     config.defaultMaxResultsPerQuery ?? DEFAULT_MAX_RESULTS_PER_QUERY;
+  const defaultMaxQueries = config.defaultMaxQueries ?? DEFAULT_MAX_QUERIES;
   const defaultMaxPages = config.defaultMaxPages ?? DEFAULT_MAX_PAGES;
   const defaultPageTimeoutMs =
     config.defaultPageTimeoutMs ?? DEFAULT_PAGE_TIMEOUT_MS;
@@ -103,13 +106,17 @@ export function createResearchPipeline(
     providerName: searchProvider.name,
 
     async research(request: ResearchRequest): Promise<ResearchResult> {
+      const maxQueries = Math.max(
+        1,
+        request.maxQueries ?? defaultMaxQueries,
+      );
       const queries = Array.from(
         new Set(
           request.queries
             .map((q) => q.trim())
             .filter((q) => q.length > 0),
         ),
-      ).slice(0, 4);
+      ).slice(0, maxQueries);
 
       if (queries.length === 0) {
         return { sources: [], attempts: [], evidencePromptBlock: "" };

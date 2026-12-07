@@ -130,7 +130,7 @@ export function compileTurnPrompt(input: CompilePromptInput): CompiledPrompt {
   if (input.checklist && input.checklist.length > 0) {
     pushSection(
       "plan",
-      `Answer checklist (derived from the request; cover every item, without echoing this list):\n${input.checklist.map((item) => `- ${item}`).join("\n")}`,
+      `Answer checklist (derived from the request; cover every item explicitly and omit none, without echoing this list):\n${input.checklist.map((item) => `- ${item}`).join("\n")}`,
     );
   }
 

@@ -34,3 +34,35 @@ Open http://localhost:3001. The stack runs the Anvil server (SQLite in the `anvi
 - **Milestone 2:** Adaptive router, full-page web research, and verified inline citations
 - **Milestone 3:** 4-layer personalization engine + Memory Inspector UI
 - **Milestone 4:** Selective verification loop, sandboxed execution, and rich artifacts
+- **Post-M4 hardening:** repeatable measurement (`core` suite, `--repeat`, `--aggregate`), requirement-targeted retrieval, harder execution-dependent evals, and provisional draft streaming
+
+## Development
+
+```powershell
+bun install
+bun run dev          # server + web with single-key shutdown
+bun test             # all workspace tests
+bun run typecheck    # tsc --noEmit in every package
+```
+
+### Evals
+
+```powershell
+# Fast iterative loop: 15 core cases, 3 repeats, aggregate mean/min/max.
+bun run eval -- --arm anvil-flash --suite core --repeat 3 --label core-check
+
+# Aggregate existing scorecards offline (no model calls).
+bun run eval -- --aggregate "evals/runs/run-a.json,evals/runs/run-b.json" --label recheck
+```
+
+The full 39-case suite remains the milestone gate (`--suite full`, the default). A single run is noisy: compare means and min–max ranges across at least three repeats, and add harder cases instead of re-reading a favorable run.
+
+### Compose smoke test
+
+```powershell
+docker compose up --build -d
+bun run smoke:compose
+docker compose down
+```
+
+`smoke:compose` waits for `/api/health` and the static shell without spending model tokens.

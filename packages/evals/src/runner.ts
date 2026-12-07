@@ -35,12 +35,14 @@ import { createHeuristicJudge, createModelJudge, type EvalJudge } from "./judge.
 import { estimateTurnCostUsd } from "./pricing.ts";
 import { buildScorecard, median } from "./scorecard.ts";
 import { GOLDEN_EVAL_SUITE } from "./suite/golden.ts";
+import { selectSuiteCases } from "./suites.ts";
 import type {
   CaseExecutionResult,
   EvalArm,
   EvalCase,
   EvalCategory,
   EvalRunScorecard,
+  EvalSuiteName,
   TurnResponseRecord,
 } from "./types.ts";
 
@@ -65,6 +67,7 @@ export interface EvalRunOptions {
   judge?: EvalJudge;
   flags?: ExperimentFlags;
   cases?: readonly EvalCase[];
+  suite?: EvalSuiteName;
   categories?: readonly EvalCategory[];
   caseIds?: readonly string[];
   limit?: number;
@@ -311,11 +314,15 @@ export function createAnvilEngineExecutor(options: {
 
 export function selectEvalCases(options: {
   cases?: readonly EvalCase[];
+  suite?: EvalSuiteName;
   categories?: readonly EvalCategory[];
   caseIds?: readonly string[];
   limit?: number;
 }): EvalCase[] {
-  let selected = [...(options.cases ?? GOLDEN_EVAL_SUITE)];
+  let selected = selectSuiteCases(
+    options.suite ?? "full",
+    options.cases ?? GOLDEN_EVAL_SUITE,
+  );
 
   if (options.categories && options.categories.length > 0) {
     const allowed = new Set(options.categories);
@@ -359,6 +366,7 @@ export async function runEvalSuite(
   const startedAt = new Date().toISOString();
   const cases = selectEvalCases({
     cases: options.cases,
+    suite: options.suite,
     categories: options.categories,
     caseIds: options.caseIds,
     limit: options.limit,

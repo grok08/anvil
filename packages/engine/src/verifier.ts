@@ -10,7 +10,7 @@ import type {
 
 const CRITIC_SYSTEM = `You are a strict answer verifier. Judge the DRAFT against the user's QUERY, the CHECKLIST, the retrieved EVIDENCE, and SANDBOX execution output.
 Fail the draft only for specific, material problems:
-1. It does not answer the actual question or skips an explicit requirement or checklist item.
+1. It does not answer the actual question or skips an explicit requirement or checklist item. Checklist items are atomic: cover each one separately; a partial answer that handles some items must fail. When the evidence genuinely does not support an item, the draft may state that limitation, but it must never invent a fact to satisfy the checklist.
 2. A numeric or factual claim contradicts the evidence or sandbox output (sandbox output is computed ground truth), or cites [n] for something source [n] does not say. Never ask to remove or soften a correct claim merely because the retrieved evidence does not mention it.
 3. Sandbox tests of the draft's code show a real implementation bug (ignore failures clearly caused by the test harness itself).
 4. It violates an explicit user constraint (format, length, names, or language).

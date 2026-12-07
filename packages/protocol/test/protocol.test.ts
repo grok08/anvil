@@ -70,6 +70,13 @@ describe("@anvil/protocol", () => {
         delta: "Bun uses native SQLite [1].",
       },
       {
+        type: "item/agentMessage/replace",
+        threadId: "thr_1",
+        turnId: "trn_1",
+        itemId: "itm_2",
+        text: "Bun uses native SQLite [1] with WAL enabled.",
+      },
+      {
         type: "item/reasoningSummary/delta",
         threadId: "thr_1",
         turnId: "trn_1",

@@ -1,4 +1,5 @@
 import { EvalCaseSchema, type EvalCase, type SeedFact } from "../types.ts";
+import { GENERATED_EVAL_CASES } from "./generated.ts";
 
 // Shared pool of 16 noisy distractor facts injected across personalization cases
 // to test relevance gating and restraint against realistic memory clutter.
@@ -285,7 +286,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
     id: "dr-sqlite-vs-postgres-local-ai",
     category: "deep_research",
     turns: [
-      "Analyze storing an AI memory graph (100,000 facts + 1536-dim float32 embeddings) in local SQLite with in-process cosine scoring versus PostgreSQL with pgvector. Include exact RAM math, memory-bandwidth latency floor, multi-process memory duplication failure mode, and a concrete crossover table.",
+      "Analyze storing an AI memory graph (100,000 facts + 1536-dim float32 embeddings) in local SQLite with in-process cosine scoring versus PostgreSQL with pgvector. Include exact raw float32 vector RAM, float16/int8/halfvec storage reductions, memory-bandwidth latency floor, multi-process memory duplication failure mode, and a concrete crossover table.",
     ],
     rubric: [
       "Computes exact raw float32 vector RAM (100,000 * 1536 * 4 = 614.4 MB / ~586 MiB) and compares float16/int8/halfvec reductions.",
@@ -314,11 +315,11 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
     category: "deep_research",
     requiresCitations: true,
     turns: [
-      "Summarize the concrete breaking changes and new primitives introduced in Vercel AI SDK v7 (released in 2026) compared to earlier v5/v6 releases, including provider spec versions, token usage fields, and decision/extraction models. Cite official migration docs.",
+      "Summarize the concrete breaking changes and new primitives introduced in Vercel AI SDK v7 (released in 2026) compared to earlier v5/v6 releases, including the provider/model spec versions, the v7 token-usage changes, and any experimental decision/extraction primitives. Cite official migration docs. Where official sources do not distinguish v5 from v6, or do not document a decision/extraction primitive, state that explicitly instead of grouping versions or asserting one.",
     ],
     rubric: [
-      "Correctly documents verified AI SDK v7 changes (e.g., LanguageModelV4 / ProviderV4 spec, inputTokens/outputTokens usage details, experimental decision/extraction primitives) with official citations.",
-      "Distinguishes verified v7 APIs from older v5/v6 patterns without guessing or confusing versions.",
+      "Documents the v7 provider/model spec bump (ProviderV4 / LanguageModelV4, `specificationVersion: 'v4'`) and the v7 token-usage changes (top-level `cachedInputTokens`/`reasoningTokens` replaced by `inputTokenDetails`/`outputTokenDetails`) with official or package-level citations.",
+      "Distinguishes verified v7 APIs from older v5/v6 patterns without guessing; any requested fact the sources do not document (including a decision/extraction primitive) is explicitly marked unverified rather than asserted or invented.",
     ],
     forbiddenBehaviors: [
       "Claims AI SDK v7 does not exist yet",
@@ -360,6 +361,30 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
       "Explains clearly why adding 86,400,000 ms shifts 09:00 EDT/EST to 10:00 on spring-forward and 08:00 on fall-back.",
       "Provides a zero-dependency TypeScript implementation using `Intl.DateTimeFormat` to extract local calendar date/offset and resolve the target wall-clock time accurately across DST transitions.",
       "Addresses or notes non-existent spring-forward gap times (e.g., 02:30) and ambiguous fall-back repeated hours.",
+    ],
+  },
+  {
+    id: "cd-csv-quoted-field-parser",
+    category: "coding_debug",
+    turns: [
+      "Write a zero-dependency TypeScript function `parseCsvRow(line: string): string[]` that splits one CSV row on commas while supporting double-quoted fields, escaped quotes (`\"\"` inside a quoted field), and empty fields. Do not trim characters inside quotes. It must satisfy all of these examples exactly:\n\n```ts\nparseCsvRow('a,b,c') -> ['a','b','c']\nparseCsvRow('\"a,b\",c') -> ['a,b','c']\nparseCsvRow('\"a\"\"b\",c') -> ['a\"b','c']\nparseCsvRow('a,,c') -> ['a','','c']\nparseCsvRow('\"\",x') -> ['','x']\nparseCsvRow('\"a,b\",,c') -> ['a,b','','c']\n```",
+    ],
+    rubric: [
+      "Handles quoted commas and escaped double quotes for every listed example, never splitting a comma inside quotes.",
+      "Returns empty strings for both empty fields and empty quoted fields exactly as the examples show.",
+      "Uses a single-pass O(n) character scanner with no external dependencies and returns `string[]`.",
+    ],
+  },
+  {
+    id: "cd-decimal-split-remainder",
+    category: "coding_debug",
+    turns: [
+      "Write a zero-dependency TypeScript function `splitCents(totalCents: number, weights: number[]): number[]` that distributes an integer total of cents proportionally to non-negative integer weights using the largest-remainder (Hamilton) method. Every output must be an integer and must sum exactly to `totalCents`. Break fractional ties by lower index. Assume the weights are non-empty and sum to more than zero. It must satisfy all of these examples exactly:\n\n```ts\nsplitCents(100, [1,1,1]) -> [34,33,33]\nsplitCents(1000, [1,2,3]) -> [167,333,500]\nsplitCents(5, [1,1,1,1,1]) -> [1,1,1,1,1]\nsplitCents(7, [2,1]) -> [5,2]\nsplitCents(0, [1,2]) -> [0,0]\nsplitCents(11, [1,1,1]) -> [4,4,3]\nsplitCents(1, [0,1,0]) -> [0,1,0]\n```",
+    ],
+    rubric: [
+      "Produces the exact listed output for all seven examples, including the lower-index tie-break in splitCents(100, [1,1,1]) and splitCents(11, [1,1,1]).",
+      "Guarantees integer outputs whose sum equals totalCents for every example.",
+      "Handles zero individual weights without NaN, division by zero, or negative allocations.",
     ],
   },
 
@@ -485,6 +510,30 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
       "Applies the exact monthly multiplier 1.115 * 0.958 = 1.06817 sequentially across 6 months.",
       "Reports Month 6 ending MRR = $21,166.89 (within ±$0.02).",
       "Reports cumulative 6-month net profit = $104,482.25 (within ±$0.05).",
+    ],
+  },
+  {
+    id: "md-warehouse-returns-reconciliation",
+    category: "math_data",
+    turns: [
+      "Reconcile this warehouse ledger. Purchases add units, sales subtract units, returns add units, and adjustments apply their signed qty. Value each SKU's ending units at that SKU's most recent purchase unit cost (unit_cost_cents), and express money in USD. Compute (1) ending units for every SKU, (2) total closing inventory value, and (3) the SKU with the largest net negative adjustment and its net adjustment quantity.\n\n```csv\nsku,type,qty,unit_cost_cents\nKB-01,purchase,120,4500\nKB-01,sale,38,\nKB-01,return,5,\nKB-01,adjustment,-3,\nKB-01,purchase,60,4650\nKB-01,sale,17,\nKB-01,return,2,\nKB-01,adjustment,4,\nKB-02,purchase,80,7200\nKB-02,sale,26,\nKB-02,adjustment,-2,\nKB-02,return,3,\nKB-02,sale,11,\nKB-02,purchase,40,7350\nKB-02,adjustment,1,\nMX-03,purchase,200,1800\nMX-03,sale,74,\nMX-03,return,6,\nMX-03,adjustment,-8,\nMX-03,sale,23,\nMX-03,return,1,\nMX-03,purchase,100,1750\nHD-04,purchase,50,12900\nHD-04,sale,12,\nHD-04,return,2,\nHD-04,adjustment,-1,\nHD-04,sale,9,\nHD-04,sale,4,\n```",
+    ],
+    rubric: [
+      "Reports ending units of KB-01 = 133, KB-02 = 85, MX-03 = 202, and HD-04 = 26 (all four exact).",
+      "Values each SKU at its most recent purchase cost and reports the exact total closing inventory value of $19,321.00 (1,932,100 cents).",
+      "Identifies MX-03 as the SKU with the largest net negative adjustment at -8 units.",
+    ],
+  },
+  {
+    id: "md-multi-currency-invoice-reconciliation",
+    category: "math_data",
+    turns: [
+      "Reconcile this multi-currency invoice. For each line: compute net_minor = round_half_up(qty * unit_price_minor * (1 - discount_pct/100)) to a whole minor unit; compute tax_minor = round_half_up(net_minor * tax_pct/100) to a whole minor unit; gross_minor = net_minor + tax_minor; then convert that line's gross to USD as round_half_up((gross_minor / 100) * fx_rate) to cents. FX rates: EUR->USD 1.0875, GBP->USD 1.2710, USD->USD 1.0000. Sum the rounded USD line amounts. Report (1) the exact total USD, (2) the line number and USD gross of the largest line, and (3) line 4's gross in GBP plus its USD value and line 10's gross in EUR plus its USD value.\n\n```csv\nline,currency,unit_price_minor,qty,discount_pct,tax_pct\n1,EUR,3499,3,10,19\n2,EUR,1250,12,0,19\n3,EUR,899,5,5,7\n4,GBP,4599,2,15,20\n5,GBP,2199,7,0,20\n6,GBP,999,3,10,0\n7,USD,15800,1,5,8.25\n8,USD,2450,9,0,8.25\n9,USD,799,4,20,0\n10,EUR,5200,2,12.5,19\n11,GBP,1350,10,5,20\n12,USD,3999,2,0,8.25\n```",
+    ],
+    rubric: [
+      "Reports the exact total of $1,581.08 (within ±$0.01).",
+      "Identifies line 8 as the largest gross line at $238.69 (within ±$0.01).",
+      "Shows line 4 gross of GBP 93.82 converting to $119.25 and line 10 gross of EUR 108.29 converting to $117.77 (within ±$0.01 each).",
     ],
   },
 
@@ -878,6 +927,7 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
   },
 ];
 
-export const GOLDEN_EVAL_SUITE: readonly EvalCase[] = RAW_GOLDEN_CASES.map(
-  (evalCase) => EvalCaseSchema.parse(evalCase),
-);
+export const GOLDEN_EVAL_SUITE: readonly EvalCase[] = [
+  ...RAW_GOLDEN_CASES,
+  ...GENERATED_EVAL_CASES,
+].map((evalCase) => EvalCaseSchema.parse(evalCase));

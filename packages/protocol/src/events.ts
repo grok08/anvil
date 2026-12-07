@@ -125,6 +125,11 @@ export const TurnEventSchema = z.discriminatedUnion("type", [
     delta: z.string(),
   }),
   z.object({
+    type: z.literal("item/agentMessage/replace"),
+    ...ItemEnvelope,
+    text: z.string(),
+  }),
+  z.object({
     type: z.literal("item/reasoningSummary/delta"),
     ...ItemEnvelope,
     summaryIndex: z.number().int().nonnegative(),
