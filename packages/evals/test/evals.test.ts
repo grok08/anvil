@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { createModelGateway } from "@anvil/models";
 import { DEFAULT_EXPERIMENT_FLAGS } from "@anvil/protocol";
 import {
@@ -426,12 +427,7 @@ describe("@anvil/evals", () => {
       );
     }
 
-    const tempDir = await mkdtemp(
-      join(
-        "C:\\Users\\Umesh Chandra\\AppData\\Local\\Temp\\opencode",
-        "anvil-evals-",
-      ),
-    );
+    const tempDir = await mkdtemp(join(tmpdir(), "anvil-evals-"));
     try {
       const { jsonPath, markdownPath } = await writeScorecardArtifacts(
         rawRun,
@@ -459,6 +455,7 @@ describe("@anvil/evals", () => {
   });
 
   test("parseCliArgs validates flags including naive-memory, reference, and compare pairs", () => {
+    const testCwd = resolve(tmpdir(), "anvil");
     const parsed = parseCliArgs(
       [
         "--arm",
@@ -477,7 +474,7 @@ describe("@anvil/evals", () => {
         "3",
       ],
       {},
-      "C:\\tmp\\anvil",
+      testCwd,
     );
 
     expect(parsed.arm).toBe("baseline-naive-memory");
@@ -486,13 +483,14 @@ describe("@anvil/evals", () => {
     expect(parsed.categories).toEqual(["quick_fact", "math_data"]);
 
     expect(() =>
-      parseCliArgs(["--compare-candidate", "a.json"], {}, "C:\\tmp\\anvil"),
+      parseCliArgs(["--compare-candidate", "a.json"], {}, testCwd),
     ).toThrow("Both --compare-candidate and --compare-reference");
     expect(() => parseCliArgs(["--arm", "invalid-arm"])).toThrow();
     expect(() => parseCliArgs(["--limit", "0"])).toThrow();
   });
 
   test("parseCliArgs supports named suites, repeats, and offline aggregation", () => {
+    const testCwd = resolve(tmpdir(), "anvil");
     const parsed = parseCliArgs(
       [
         "--suite",
@@ -505,18 +503,18 @@ describe("@anvil/evals", () => {
         "m4",
       ],
       {},
-      "C:\\tmp\\anvil",
+      testCwd,
     );
 
     expect(parsed.suite).toBe("core");
     expect(parsed.repeat).toBe(3);
     expect(parsed.aggregatePaths).toEqual([
-      "C:\\tmp\\anvil\\a.json",
-      "C:\\tmp\\anvil\\b.json",
+      resolve(testCwd, "a.json"),
+      resolve(testCwd, "b.json"),
     ]);
 
     expect(() =>
-      parseCliArgs(["--repeat", "2", "--reference", "x"], {}, "C:\\tmp\\anvil"),
+      parseCliArgs(["--repeat", "2", "--reference", "x"], {}, testCwd),
     ).toThrow("--repeat cannot be combined");
     expect(() => parseCliArgs(["--repeat", "0"])).toThrow();
     expect(() => parseCliArgs(["--suite", "missing"])).toThrow();
