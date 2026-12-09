@@ -13,6 +13,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@ai-sdk/openai": "^4.0.130",
     "@ai-sdk/openai-compatible": "^3.0.96",
     "@anvil/protocol": "workspace:*",
     "ai": "^7.0.184",

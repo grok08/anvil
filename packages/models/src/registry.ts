@@ -24,6 +24,7 @@ const RAW_BUILTIN_PROFILES: ModelProfile[] = [
   {
     id: "opencode-go/deepseek-v4.1-flash",
     provider: "opencode-go",
+    tier: "fast",
     contextWindow: 128_000,
     effectiveContextBudget: 48_000,
     capabilities: {
@@ -101,6 +102,23 @@ const RAW_BUILTIN_PROFILES: ModelProfile[] = [
       maxToolSchemaDepth: 5,
     },
   },
+  ...["gpt-6.1-terra", "gpt-6.2-sol", "claude-sonnet-5.5", "gemini-4-neon", "gpt-6-luna"].map(
+    (model): ModelProfile => ({
+      ...GENERIC_FALLBACK_PROFILE,
+      id: "github-copilot/" + model,
+      provider: "github-copilot",
+      tier: "frontier",
+      contextWindow: 128_000,
+      effectiveContextBudget: 64_000,
+      capabilities: {
+        nativeReasoning: true,
+        strictJsonSchema: true,
+        parallelToolCalls: true,
+        vision: true,
+      },
+      calibration: { ...GENERIC_FALLBACK_PROFILE.calibration, needsCriticOnDeep: false },
+    }),
+  ),
   GENERIC_FALLBACK_PROFILE,
 ];
 

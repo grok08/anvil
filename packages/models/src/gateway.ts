@@ -6,6 +6,7 @@ import {
   OPENCODE_GO_BASE_URL,
 } from "./constants.ts";
 import type { FetchLike } from "./providers/fetch-headers.ts";
+import { createGitHubCopilotAdapter, type GitHubCopilotAdapter } from "./providers/github-copilot.ts";
 import {
   createOpenAICompatibleAdapter,
   type OpenAICompatibleAdapter,
@@ -58,6 +59,7 @@ export interface GatewayEmbedResponse {
 export interface ModelGateway {
   readonly registry: ModelProfileRegistry;
   getOpenCodeGo(): OpenCodeGoAdapter | undefined;
+  getGitHubCopilot?(): GitHubCopilotAdapter;
   hasEmbedder(modelId?: string): boolean;
   embed(request: GatewayEmbedRequest): Promise<GatewayEmbedResponse>;
   resolveChatModel(
@@ -69,6 +71,12 @@ export interface ModelGateway {
 export function createModelGateway(config: ModelGatewayConfig = {}): ModelGateway {
   const env = config.env ?? process.env;
   const registry = config.registry ?? defaultModelRegistry;
+  const copilot = createGitHubCopilotAdapter({
+    clientId: env.ANVIL_COPILOT_CLIENT_ID?.trim() || undefined,
+    authFile: env.ANVIL_AUTH_FILE?.trim() || undefined,
+    token: env.GITHUB_COPILOT_TOKEN?.trim() || undefined,
+    fetch: config.fetch,
+  });
 
   let openCodeGo: OpenCodeGoAdapter | undefined;
   if (config.openCodeGo) {
@@ -208,6 +216,7 @@ export function createModelGateway(config: ModelGatewayConfig = {}): ModelGatewa
 
   return {
     registry,
+    getGitHubCopilot: () => copilot,
 
     getOpenCodeGo() {
       return openCodeGo;
@@ -258,6 +267,10 @@ export function createModelGateway(config: ModelGatewayConfig = {}): ModelGatewa
     ): ResolvedChatModel {
       const { provider, model } = splitModelId(modelId);
       const profile = registry.resolve(modelId);
+
+      if (provider === "github-copilot") {
+        return { model: copilot.chatModel(model), profile, provider, modelName: model };
+      }
 
       if (provider === "opencode-go") {
         if (!openCodeGo) {
