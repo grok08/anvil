@@ -140,19 +140,52 @@ export function createMemoryCurator(
       const appliedFacts: TemporalFact[] = [];
       const appliedEpisodes: EpisodicSummaryMeta[] = [];
 
-      // 1. CUSTOM_INSTRUCTIONS + compact UserProfile (unless incognito)
+      // 1. CUSTOM_INSTRUCTIONS (global + project) + compact UserProfile (unless incognito)
       const profile = await store.getUserProfile(input.userId);
       const { lines: profileLines, summary: profileSummary } =
         buildCompactProfileBlock(profile);
+      const projectCustom = input.projectCustomInstructions?.trim() ?? "";
       let passiveContextHash: string | undefined;
       let passiveContextUnchanged = false;
 
-      if (profileLines.length > 0) {
-        const rawProfileBlock = profileLines.join("\n");
-        const cappedProfileBlock = truncateToTokenBudget(
-          rawProfileBlock,
-          Math.min(PROFILE_TOKEN_CAP, Math.max(60, tokenBudget - usedTokens)),
+      if (profileLines.length > 0 || projectCustom.length > 0) {
+        const capTokens = Math.min(
+          PROFILE_TOKEN_CAP,
+          Math.max(60, tokenBudget - usedTokens),
         );
+        let cappedProfileBlock = "";
+        if (profileLines.length > 0 && projectCustom.length > 0) {
+          const combinedRaw = [
+            ...profileLines,
+            `Project instructions: ${projectCustom}`,
+          ].join("\n");
+          if (estimateTokens(combinedRaw) <= capTokens) {
+            cappedProfileBlock = combinedRaw;
+          } else {
+            const globalCap = Math.max(30, Math.floor(capTokens * 0.55));
+            const projectCap = Math.max(30, capTokens - globalCap);
+            const globalPart = truncateToTokenBudget(
+              profileLines.join("\n"),
+              globalCap,
+            );
+            const projectPart = truncateToTokenBudget(
+              `Project instructions: ${projectCustom}`,
+              projectCap,
+            );
+            cappedProfileBlock = `${globalPart}\n${projectPart}`;
+          }
+        } else if (profileLines.length > 0) {
+          cappedProfileBlock = truncateToTokenBudget(
+            profileLines.join("\n"),
+            capTokens,
+          );
+        } else {
+          cappedProfileBlock = truncateToTokenBudget(
+            `Project instructions: ${projectCustom}`,
+            capTokens,
+          );
+        }
+
         passiveContextHash = computeSha256Hex(cappedProfileBlock);
         passiveContextUnchanged =
           input.lastPassiveContextHash !== undefined &&
@@ -161,12 +194,28 @@ export function createMemoryCurator(
         if (usedTokens + profileTokens <= tokenBudget) {
           blocks.push(cappedProfileBlock);
           usedTokens += profileTokens;
-          citations.push({
-            memoryId: `profile:${profile.userId}`,
-            bucket: "CUSTOM_INSTRUCTIONS",
-            summary: profileSummary || "Active profile preferences",
-            confidence: 1,
-          });
+          if (profileLines.length > 0) {
+            citations.push({
+              memoryId: `profile:${profile.userId}`,
+              bucket: "CUSTOM_INSTRUCTIONS",
+              summary: profileSummary || "Active profile preferences",
+              confidence: 1,
+            });
+          }
+          if (projectCustom.length > 0) {
+            citations.push({
+              memoryId: input.projectId
+                ? `project:${input.projectId}`
+                : "project:custom_instructions",
+              bucket: "CUSTOM_INSTRUCTIONS",
+              summary: `Project: ${
+                projectCustom.length > 72
+                  ? `${projectCustom.slice(0, 69)}...`
+                  : projectCustom
+              }`,
+              confidence: 1,
+            });
+          }
         }
       }
 
@@ -174,9 +223,16 @@ export function createMemoryCurator(
       //    - skipFactGating (e.g. instant fast-path with depth="none"): skip fact gating completely (zero network calls)
       //    - depth === "none" | "profile_only": scope to high-signal SAVED_MEMORY facts only (skips noisy GENERAL_MEMORY)
       //    - depth === "full_curated": gate both SAVED_MEMORY and GENERAL_MEMORY facts
+      const targetProjectId = input.projectId ?? null;
       if (!input.skipFactGating && usedTokens < tokenBudget - 20) {
-        const allFacts = await store.listFacts(input.userId);
-        const activeFacts = selectActiveFacts(allFacts, {
+        const allFacts = await store.listFacts(input.userId, {
+          projectId: targetProjectId,
+        });
+        const scopedByProject = allFacts.filter((fact) => {
+          const fp = fact.projectId ?? null;
+          return fp === null || (targetProjectId !== null && fp === targetProjectId);
+        });
+        const activeFacts = selectActiveFacts(scopedByProject, {
           minConfidence: minFactConfidence,
         });
         const scopedFacts =
@@ -224,10 +280,16 @@ export function createMemoryCurator(
         embedder &&
         usedTokens < tokenBudget - 30
       ) {
-        const episodes = await store.listEpisodes(input.userId);
-        const crossThreadEpisodes = episodes.filter(
-          (ep) => ep.threadId !== input.threadId && ep.embedding.length > 0,
-        );
+        const episodes = await store.listEpisodes(input.userId, {
+          projectId: targetProjectId,
+        });
+        const crossThreadEpisodes = episodes.filter((ep) => {
+          if (ep.threadId === input.threadId || ep.embedding.length === 0) {
+            return false;
+          }
+          const epProject = ep.projectId ?? null;
+          return epProject === null || (targetProjectId !== null && epProject === targetProjectId);
+        });
 
         if (crossThreadEpisodes.length > 0) {
           try {
@@ -256,6 +318,7 @@ export function createMemoryCurator(
                 appliedEpisodes.push({
                   id: episode.id,
                   userId: episode.userId,
+                  projectId: episode.projectId ?? null,
                   threadId: episode.threadId,
                   topicTags: episode.topicTags,
                   summary: episode.summary,
@@ -309,7 +372,10 @@ export function createMemoryCurator(
         return [];
       }
 
-      const allFacts = await store.listFacts(turn.userId);
+      const targetProjectId = turn.projectId ?? null;
+      const allFacts = await store.listFacts(turn.userId, {
+        projectId: targetProjectId,
+      });
       const existingActiveFacts = selectActiveFacts(allFacts, {
         minConfidence: 0,
       });
@@ -327,6 +393,7 @@ export function createMemoryCurator(
         if (proposal.kind === "upsert_fact") {
           await store.upsertFactWithSupersession({
             userId: turn.userId,
+            projectId: targetProjectId,
             bucket: proposal.bucket,
             entity: proposal.entity,
             statement: proposal.statement,
@@ -377,6 +444,7 @@ export function createMemoryCurator(
           const episode: EpisodicSummary = {
             id: newEpisodeId(),
             userId: turn.userId,
+            projectId: targetProjectId,
             threadId: turn.threadId,
             topicTags: proposal.topicTags,
             summary: proposal.summary,

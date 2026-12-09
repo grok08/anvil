@@ -445,4 +445,152 @@ describe("@anvil/memory", () => {
     expect(deciderCalls).toEqual([["saved_fact"]]);
     expect(secondRes.appliedFacts.map((f) => f.id)).toEqual(["saved_fact"]);
   });
+
+  test("isolates project-scoped facts, episodes, supersession, and merges projectCustomInstructions", async () => {
+    const store = new InMemoryStore();
+    store.upsertUserProfile({
+      userId: "u1",
+      customInstructions: "Always be concise.",
+      expertiseMap: {},
+      stylePreferences: {
+        conciseness: "balanced",
+        codeFirst: false,
+        tone: "neutral",
+        units: "auto",
+      },
+      updatedAt: "2026-11-01T00:00:00.000Z",
+    });
+
+    // Global fact, Project A fact, Project B fact sharing the same entity key "db_engine"
+    const globalFact = store.upsertFactWithSupersession({
+      userId: "u1",
+      projectId: null,
+      bucket: "SAVED_MEMORY",
+      entity: "db_engine",
+      statement: "Global database preference is PostgreSQL 17.",
+      confidence: 0.95,
+      validFrom: "2026-11-01T00:00:00.000Z",
+      pinned: false,
+    });
+    const projAFact = store.upsertFactWithSupersession({
+      userId: "u1",
+      projectId: "prj_alpha",
+      bucket: "SAVED_MEMORY",
+      entity: "db_engine",
+      statement: "Alpha project uses SQLite in WAL mode.",
+      confidence: 0.95,
+      validFrom: "2026-11-02T00:00:00.000Z",
+      pinned: false,
+    });
+    const projBFact = store.upsertFactWithSupersession({
+      userId: "u1",
+      projectId: "prj_beta",
+      bucket: "SAVED_MEMORY",
+      entity: "db_engine",
+      statement: "Beta project uses DuckDB for analytics.",
+      confidence: 0.95,
+      validFrom: "2026-11-03T00:00:00.000Z",
+      pinned: false,
+    });
+
+    // Updating Project A's db_engine must NOT supersede global or Project B's fact
+    const projAFactUpdated = store.upsertFactWithSupersession({
+      userId: "u1",
+      projectId: "prj_alpha",
+      bucket: "SAVED_MEMORY",
+      entity: "db_engine",
+      statement: "Alpha project uses SQLite 3.47 with FTS5.",
+      confidence: 0.97,
+      validFrom: "2026-11-04T00:00:00.000Z",
+    });
+    expect(projAFactUpdated.supersededIds).toEqual([projAFact.fact.id]);
+    expect(store.getFact(globalFact.fact.id)?.validTo).toBeNull();
+    expect(store.getFact(projBFact.fact.id)?.validTo).toBeNull();
+
+    // Episodes: global, Project A, Project B
+    store.insertEpisode({
+      id: "epi_global",
+      userId: "u1",
+      projectId: null,
+      threadId: "thr_global_old",
+      topicTags: ["db"],
+      summary: "Global discussion on PostgreSQL indexing.",
+      createdAt: "2026-11-01T00:00:00.000Z",
+      embedding: new Float32Array([1, 0, 0]),
+    });
+    store.insertEpisode({
+      id: "epi_alpha",
+      userId: "u1",
+      projectId: "prj_alpha",
+      threadId: "thr_alpha_old",
+      topicTags: ["db"],
+      summary: "Alpha discussion on SQLite FTS5 schema.",
+      createdAt: "2026-11-02T00:00:00.000Z",
+      embedding: new Float32Array([1, 0, 0]),
+    });
+    store.insertEpisode({
+      id: "epi_beta",
+      userId: "u1",
+      projectId: "prj_beta",
+      threadId: "thr_beta_old",
+      topicTags: ["db"],
+      summary: "Beta discussion on DuckDB parquet partitioning.",
+      createdAt: "2026-11-03T00:00:00.000Z",
+      embedding: new Float32Array([1, 0, 0]),
+    });
+
+    const curator = createMemoryCurator({
+      store,
+      decider: async ({ candidates }) =>
+        Object.fromEntries(candidates.map((c) => [c.id, 0.95])),
+      embedder: async () => [new Float32Array([1, 0, 0])],
+    });
+
+    // Project Alpha gets global + alpha, NEVER beta, plus projectCustomInstructions citation
+    const alphaCurated = await curator.curate({
+      userId: "u1",
+      projectId: "prj_alpha",
+      projectCustomInstructions: "Always format Alpha schemas in SQL.",
+      threadId: "thr_alpha_new",
+      query: "What database schema should we use?",
+      mode: "full",
+      depth: "full_curated",
+    });
+    expect(alphaCurated.appliedFacts.map((f) => f.id).sort()).toEqual(
+      [globalFact.fact.id, projAFactUpdated.fact.id].sort(),
+    );
+    expect(alphaCurated.appliedEpisodes.map((e) => e.id).sort()).toEqual([
+      "epi_alpha",
+      "epi_global",
+    ]);
+    expect(alphaCurated.promptBlock).toContain("SQLite 3.47 with FTS5");
+    expect(alphaCurated.promptBlock).toContain("PostgreSQL 17");
+    expect(alphaCurated.promptBlock).toContain("Always format Alpha schemas in SQL.");
+    expect(alphaCurated.promptBlock).not.toContain("DuckDB");
+    expect(
+      alphaCurated.citations.some(
+        (c) =>
+          c.bucket === "CUSTOM_INSTRUCTIONS" &&
+          c.memoryId === "project:prj_alpha",
+      ),
+    ).toBe(true);
+
+    // Global thread (projectId: null) gets ONLY global facts & episodes
+    const globalCurated = await curator.curate({
+      userId: "u1",
+      projectId: null,
+      threadId: "thr_global_new",
+      query: "What database schema should we use?",
+      mode: "full",
+      depth: "full_curated",
+    });
+    expect(globalCurated.appliedFacts.map((f) => f.id)).toEqual([
+      globalFact.fact.id,
+    ]);
+    expect(globalCurated.appliedEpisodes.map((e) => e.id)).toEqual([
+      "epi_global",
+    ]);
+    expect(globalCurated.promptBlock).not.toContain("SQLite");
+    expect(globalCurated.promptBlock).not.toContain("DuckDB");
+  });
 });

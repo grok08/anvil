@@ -47,11 +47,21 @@ export class InMemoryStore implements MemoryStore {
 
   listFacts(
     userId: string,
-    options?: { activeOnly?: boolean },
+    options?: { activeOnly?: boolean; projectId?: string | null },
   ): TemporalFact[] {
     const activeOnly = options?.activeOnly ?? false;
+    const hasProjectFilter = options !== undefined && options.projectId !== undefined;
+    const filterProjectId = options?.projectId ?? null;
     const rows = Array.from(this.facts.values()).filter((fact) => {
       if (fact.userId !== userId) return false;
+      if (hasProjectFilter) {
+        const factProject = fact.projectId ?? null;
+        if (filterProjectId === null) {
+          if (factProject !== null) return false;
+        } else if (factProject !== null && factProject !== filterProjectId) {
+          return false;
+        }
+      }
       if (activeOnly && (fact.validTo !== null || fact.supersededById !== null)) {
         return false;
       }
@@ -106,11 +116,13 @@ export class InMemoryStore implements MemoryStore {
     supersededIds: string[];
   } {
     const now = input.validFrom ?? new Date().toISOString();
+    const targetProjectId = input.projectId ?? null;
     const targetEntity = normalizeEntity(input.entity);
     const targetKey = normalizeStatementKey(input.statement);
     const activeForEntity = Array.from(this.facts.values()).filter(
       (fact) =>
         fact.userId === input.userId &&
+        (fact.projectId ?? null) === targetProjectId &&
         fact.validTo === null &&
         fact.supersededById === null &&
         normalizeEntity(fact.entity) === targetEntity,
@@ -149,6 +161,7 @@ export class InMemoryStore implements MemoryStore {
     const created: TemporalFact = {
       id: newFactId,
       userId: input.userId,
+      projectId: targetProjectId,
       bucket: input.bucket,
       entity: input.entity.trim(),
       statement: input.statement.trim(),
@@ -163,10 +176,24 @@ export class InMemoryStore implements MemoryStore {
     return { fact: { ...created }, supersededIds };
   }
 
-  listEpisodes(userId: string): EpisodicSummary[] {
-    const rows = Array.from(this.episodes.values()).filter(
-      (ep) => ep.userId === userId,
-    );
+  listEpisodes(
+    userId: string,
+    options?: { projectId?: string | null },
+  ): EpisodicSummary[] {
+    const hasProjectFilter = options !== undefined && options.projectId !== undefined;
+    const filterProjectId = options?.projectId ?? null;
+    const rows = Array.from(this.episodes.values()).filter((ep) => {
+      if (ep.userId !== userId) return false;
+      if (hasProjectFilter) {
+        const epProject = ep.projectId ?? null;
+        if (filterProjectId === null) {
+          if (epProject !== null) return false;
+        } else if (epProject !== null && epProject !== filterProjectId) {
+          return false;
+        }
+      }
+      return true;
+    });
     rows.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     return rows.map((ep) => ({
       ...ep,

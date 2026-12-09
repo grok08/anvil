@@ -14,6 +14,7 @@ import type {
 
 export interface CompletedTurnRecord {
   userId: string;
+  projectId?: string | null;
   threadId: string;
   turnId: string;
   userText: string;
@@ -24,6 +25,8 @@ export interface CompletedTurnRecord {
 
 export interface CurateMemoryInput {
   userId: string;
+  projectId?: string | null;
+  projectCustomInstructions?: string;
   threadId: string;
   query: string;
   mode: ThreadMemoryMode;
@@ -46,6 +49,7 @@ export interface CurateMemoryResult {
 export interface UpsertFactInput {
   id?: string;
   userId: string;
+  projectId?: string | null;
   bucket: FactBucket;
   entity: string;
   statement: string;
@@ -71,7 +75,7 @@ export interface MemoryStore {
 
   listFacts(
     userId: string,
-    options?: { activeOnly?: boolean },
+    options?: { activeOnly?: boolean; projectId?: string | null },
   ): Promise<TemporalFact[]> | TemporalFact[];
   getFact(factId: string): Promise<TemporalFact | undefined> | TemporalFact | undefined;
   insertFact(fact: TemporalFact): Promise<TemporalFact> | TemporalFact;
@@ -87,7 +91,10 @@ export interface MemoryStore {
     supersededIds: string[];
   };
 
-  listEpisodes(userId: string): Promise<EpisodicSummary[]> | EpisodicSummary[];
+  listEpisodes(
+    userId: string,
+    options?: { projectId?: string | null },
+  ): Promise<EpisodicSummary[]> | EpisodicSummary[];
   insertEpisode(
     episode: EpisodicSummary,
   ): Promise<EpisodicSummary> | EpisodicSummary;

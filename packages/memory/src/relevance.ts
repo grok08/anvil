@@ -139,11 +139,13 @@ export function selectActiveFacts(
       fact.confidence >= minConfidence,
   );
 
-  // Deduplicate active facts per normalized entity by newest validFrom so even
-  // flat timestamp-only contradictions resolve cleanly to the latest value.
+  // Deduplicate active facts per (projectId, normalized entity) by newest validFrom so even
+  // flat timestamp-only contradictions resolve cleanly to the latest value without
+  // clobbering across global vs project scopes.
   const latestByEntity = new Map<string, TemporalFact>();
   for (const fact of active) {
-    const key = normalizeEntity(fact.entity) || fact.id;
+    const entityKey = normalizeEntity(fact.entity) || fact.id;
+    const key = `${fact.projectId ?? ""}:${entityKey}`;
     const existing = latestByEntity.get(key);
     if (!existing) {
       latestByEntity.set(key, fact);
