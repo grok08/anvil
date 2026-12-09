@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { fetchProviderAuth } from "../api/client.ts";
+import { CopilotConnection } from "./CopilotConnection.tsx";
+import { McpSettingsModal } from "./McpSettingsModal.tsx";
 import type {
+  McpServerStatus,
   ModelProfile,
   ProviderQuotaSummary,
   ThreadMemoryMode,
@@ -14,6 +18,7 @@ import {
   Moon,
   PanelLeft,
   PanelLeftClose,
+  Plug,
   Shield,
   Sparkles,
   Sun,
@@ -30,12 +35,17 @@ export interface TopBarProps {
   memoryInspectorOpen: boolean;
   activeMemoryCount: number;
   onToggleMemoryInspector: () => void;
+  mcpServers: readonly McpServerStatus[];
+  onMcpServersChange: (servers: McpServerStatus[]) => void;
   quota: ProviderQuotaSummary | null;
   darkMode: boolean;
   onToggleTheme: () => void;
 }
 
 function formatModelLabel(id: string): { title: string; provider: string } {
+  if (id === "auto") {
+    return { title: "Auto", provider: "hybrid" };
+  }
   const slash = id.indexOf("/");
   const provider = slash > 0 ? id.slice(0, slash) : "local";
   const rawName = slash > 0 ? id.slice(slash + 1) : id;
@@ -43,6 +53,7 @@ function formatModelLabel(id: string): { title: string; provider: string } {
     .split("-")
     .map((part) => {
       if (part === "glm") return "GLM";
+      if (part === "gpt") return "GPT";
       if (part === "hy4") return "HY4";
       if (/^v?\d/.test(part)) return part;
       return part.charAt(0).toUpperCase() + part.slice(1);
@@ -50,6 +61,11 @@ function formatModelLabel(id: string): { title: string; provider: string } {
     .join(" ");
   return { title, provider };
 }
+
+const providerLabels: Record<string, string> = {
+  "github-copilot": "GitHub Copilot",
+  "opencode-go": "OpenCode Go",
+};
 
 function QuotaMeterRow({
   label,
@@ -119,6 +135,8 @@ export function TopBar({
   memoryInspectorOpen,
   activeMemoryCount,
   onToggleMemoryInspector,
+  mcpServers,
+  onMcpServersChange,
   quota,
   darkMode,
   onToggleTheme,
@@ -126,6 +144,18 @@ export function TopBar({
   const [modelOpen, setModelOpen] = useState(false);
   const [quotaOpen, setQuotaOpen] = useState(false);
   const [memoryModeOpen, setMemoryModeOpen] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [copilotConnected, setCopilotConnected] = useState(false);
+  useEffect(() => {
+    let mounted = true;
+    void fetchProviderAuth().then((providers) => {
+      if (mounted) setCopilotConnected(providers.some((entry) =>
+        entry.provider === "github-copilot" && entry.connected,
+      ));
+    }).catch(() => {});
+    return () => { mounted = false; };
+  }, []);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const quotaMenuRef = useRef<HTMLDivElement>(null);
   const memoryMenuRef = useRef<HTMLDivElement>(null);
@@ -156,9 +186,22 @@ export function TopBar({
   }, []);
 
   const activeLabel = formatModelLabel(selectedModelId);
+  const modelGroups = Map.groupBy(models, (profile) => profile.provider);
+  const connectedMcpCount = mcpServers.filter((s) => s.connected).length;
 
   return (
     <header className="sticky top-0 z-20 flex h-13 shrink-0 items-center justify-between border-b border-border/60 bg-background/85 px-3 backdrop-blur-md">
+      {copilotOpen && (
+        <CopilotConnection connected={copilotConnected} onClose={() => setCopilotOpen(false)}
+          onChange={setCopilotConnected} />
+      )}
+      {mcpOpen && (
+        <McpSettingsModal
+          servers={mcpServers}
+          onServersChange={onMcpServersChange}
+          onClose={() => setMcpOpen(false)}
+        />
+      )}
       <div className="flex items-center gap-2">
         <button
           type="button"
@@ -190,23 +233,52 @@ export function TopBar({
           </button>
 
           {modelOpen && (
-            <div className="absolute left-0 top-full mt-1.5 w-76 overflow-hidden rounded-xl border border-border bg-popover p-1.5 shadow-xl shadow-black/25">
+            <div className="absolute left-0 top-full mt-1.5 max-h-[70vh] w-76 overflow-y-auto rounded-xl border border-border bg-popover p-1.5 shadow-xl shadow-black/25">
               <div className="px-2.5 py-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                 Select model
               </div>
               <div className="space-y-0.5">
-                {models.map((profile) => {
+                <button
+                  type="button"
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                    selectedModelId === "auto"
+                      ? "bg-accent text-foreground"
+                      : "text-foreground/85 hover:bg-accent/60"
+                  }`}
+                  aria-pressed={selectedModelId === "auto"}
+                  onClick={() => { onSelectModel("auto"); setModelOpen(false); }}>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-medium">Auto</span>
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      hybrid
+                    </span>
+                  </div>
+                  {selectedModelId === "auto" && (
+                    <Check className="h-4 w-4 shrink-0 text-amber-500" />
+                  )}
+                </button>
+                <button type="button" className="w-full rounded-lg px-2.5 py-2 text-left text-xs hover:bg-accent"
+                  onClick={() => { setModelOpen(false); setCopilotOpen(true); }}>
+                  {copilotConnected ? "GitHub Copilot · Connected" : "Connect GitHub Copilot"}
+                </button>
+                {Array.from(modelGroups, ([provider, profiles]) => (
+                  <section key={provider}>
+                    <h3 className="px-2.5 pt-2 text-xs font-medium text-muted-foreground">
+                      {providerLabels[provider] ?? provider}
+                    </h3>
+                    {profiles.map((profile) => {
                   const formatted = formatModelLabel(profile.id);
                   const isSelected = profile.id === selectedModelId;
                   return (
                     <button
                       key={profile.id}
                       type="button"
+                      disabled={provider === "github-copilot" && !copilotConnected}
                       onClick={() => {
                         onSelectModel(profile.id);
                         setModelOpen(false);
                       }}
-                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors ${
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors disabled:opacity-50 ${
                         isSelected
                           ? "bg-accent text-foreground"
                           : "text-foreground/85 hover:bg-accent/60"
@@ -236,7 +308,9 @@ export function TopBar({
                       )}
                     </button>
                   );
-                })}
+                    })}
+                  </section>
+                ))}
               </div>
             </div>
           )}
@@ -313,6 +387,30 @@ export function TopBar({
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMcpOpen(true);
+            setModelOpen(false);
+            setQuotaOpen(false);
+            setMemoryModeOpen(false);
+          }}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors ${
+            connectedMcpCount > 0
+              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20"
+              : "border-border/70 bg-card/60 text-muted-foreground hover:bg-accent hover:text-foreground"
+          }`}
+          title="Configure MCP servers"
+        >
+          <Plug className="h-3.5 w-3.5" />
+          <span className="hidden md:inline">MCP</span>
+          {connectedMcpCount > 0 && (
+            <span className="rounded bg-emerald-500/20 px-1 py-0.25 font-mono text-[10px] font-semibold">
+              {connectedMcpCount}
+            </span>
+          )}
+        </button>
 
         <button
           type="button"

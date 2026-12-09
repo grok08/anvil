@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ARTIFACT_CSP, buildArtifactSrcDoc } from "../src/components/artifact-document.ts";
+import { chartSpecToCsv, parseChartArtifact } from "../src/components/ChartArtifactView.tsx";
 
 describe("buildArtifactSrcDoc", () => {
   test("injects the CSP as the first element of an existing <head> without nesting documents", () => {
@@ -34,5 +35,38 @@ describe("buildArtifactSrcDoc", () => {
     expect(doc.indexOf("Content-Security-Policy")).toBeLessThan(doc.indexOf("<script>"));
     expect(ARTIFACT_CSP).not.toContain("navigate-to");
     expect(ARTIFACT_CSP).toContain("connect-src 'none'");
+  });
+
+  test("parses valid chart artifacts, normalizes columns/series, exports CSV, and falls back gracefully on invalid JSON", () => {
+    const valid = parseChartArtifact(
+      JSON.stringify({
+        type: "bar",
+        title: "Quarterly Spend",
+        xLabel: "Quarter",
+        yLabel: "USD",
+        columns: ["quarter", { key: "compute", label: "Compute" }, "storage"],
+        data: [
+          { quarter: "Q1", compute: 1200, storage: 300 },
+          { quarter: "Q2", compute: 1450, storage: 340 },
+        ],
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.spec.type).toBe("bar");
+      expect(valid.spec.xKey).toBe("quarter");
+      expect(valid.spec.series.map((s) => s.key)).toEqual(["compute", "storage"]);
+      const csv = chartSpecToCsv(valid.spec);
+      expect(csv).toBe("quarter,Compute,storage\nQ1,1200,300\nQ2,1450,340");
+    }
+
+    const malformed = parseChartArtifact("{not valid json");
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) {
+      expect(malformed.formattedSource).toBe("{not valid json");
+    }
+
+    const emptyRows = parseChartArtifact(JSON.stringify({ type: "line", data: [] }));
+    expect(emptyRows.ok).toBe(false);
   });
 });

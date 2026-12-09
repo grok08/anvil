@@ -1,11 +1,24 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { CHART_ARTIFACT_MIME_TYPE } from "@anvil/protocol";
 import { Check, Copy, Download } from "lucide-react";
 import { buildArtifactSrcDoc, type DisplayArtifact } from "./artifact-document.ts";
+import { ChartArtifactView } from "./ChartArtifactView.tsx";
 
 export function ArtifactCard({ artifact }: { artifact: DisplayArtifact }) {
   const [copied, setCopied] = useState(false);
-  const srcDoc = useMemo(() => buildArtifactSrcDoc(artifact), [artifact]);
-  const extension = artifact.mimeType === "image/svg+xml" ? "svg" : "html";
+  const [showSource, setShowSource] = useState(false);
+  const container = useRef<HTMLElement>(null);
+  const isChart = artifact.mimeType === CHART_ARTIFACT_MIME_TYPE;
+  const srcDoc = useMemo(
+    () => (isChart ? "" : buildArtifactSrcDoc(artifact)),
+    [artifact, isChart],
+  );
+  const extension =
+    artifact.mimeType === "image/svg+xml"
+      ? "svg"
+      : isChart
+        ? "json"
+        : "html";
 
   const handleCopy = async () => {
     try {
@@ -27,10 +40,23 @@ export function ArtifactCard({ artifact }: { artifact: DisplayArtifact }) {
   };
 
   return (
-    <section className="my-3 overflow-hidden rounded-xl border border-border bg-card">
+    <section ref={container} className="my-3 flex flex-col overflow-hidden rounded-xl border border-border bg-card fullscreen:rounded-none">
       <header className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5">
         <span className="truncate text-xs font-medium text-foreground">{artifact.title}</span>
         <div className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+          <button type="button" aria-pressed={showSource} onClick={() => setShowSource((value) => !value)}
+            className="rounded-md px-2 py-1 hover:bg-accent hover:text-foreground">
+            {showSource ? "Preview" : "Source"}
+          </button>
+          <button type="button" onClick={() => {
+            if (document.fullscreenElement === container.current) {
+              void document.exitFullscreen();
+            } else {
+              void container.current?.requestFullscreen()?.catch(() => {});
+            }
+          }} className="rounded-md px-2 py-1 hover:bg-accent hover:text-foreground">
+            Full screen
+          </button>
           <button
             type="button"
             onClick={handleCopy}
@@ -49,13 +75,19 @@ export function ArtifactCard({ artifact }: { artifact: DisplayArtifact }) {
           </button>
         </div>
       </header>
-      <iframe
-        title={artifact.title}
-        sandbox="allow-scripts"
-        referrerPolicy="no-referrer"
-        srcDoc={srcDoc}
-        className="block h-[440px] w-full border-0 bg-white"
-      />
+      {showSource ? (
+        <pre className="h-[440px] flex-1 overflow-auto p-4 text-xs"><code>{artifact.content}</code></pre>
+      ) : isChart ? (
+        <ChartArtifactView content={artifact.content} title={artifact.title} />
+      ) : (
+        <iframe
+          title={artifact.title}
+          sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
+          srcDoc={srcDoc}
+          className="block min-h-[440px] w-full flex-1 border-0 bg-white"
+        />
+      )}
     </section>
   );
 }

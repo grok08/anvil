@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AttachmentKind,
+  AttachmentRecord,
+  McpServerStatus,
   MemoryCitation,
   MemoryInspectorSnapshot,
   ModelProfile,
+  Project,
   ProviderQuotaSummary,
   RouteDecision,
   SkillSummary,
@@ -11,8 +15,10 @@ import type {
   ThreadSnapshot,
   ThreadSummary,
   TokenUsage,
+  ToolApprovalDecision,
   TurnError,
   TurnEvent,
+  TurnRecord,
   TurnStage,
   TurnStatus,
 } from "@anvil/protocol";
@@ -30,32 +36,50 @@ import {
   CornerDownLeft,
   GitBranch,
   Hammer,
+  Paperclip,
   Square,
   X,
 } from "lucide-react";
 import {
+  createProject,
   createTemporalFact,
   createThread,
+  deleteAttachment,
   deleteEpisode,
+  deleteProject,
   deleteTemporalFact,
   deleteThread,
+  fetchMcpServers,
   fetchMemorySnapshot,
   fetchModels,
   forkThread,
   getThreadSnapshot,
   interruptTurn,
+  listProjects,
   listThreads,
+  resolveToolApproval,
   revertThread,
   steerTurnStream,
   streamTurn,
   submitMemoryFeedback,
+  updateProject,
   updateTemporalFact,
   updateThreadMemoryMode,
   updateUserProfile,
+  uploadAttachment,
 } from "./api/client.ts";
-import { AssistantAnswer } from "./components/AssistantAnswer.tsx";
+import {
+  AssistantAnswer,
+  type PendingToolApproval,
+} from "./components/AssistantAnswer.tsx";
+import {
+  AttachmentBar,
+  AttachmentList,
+  type PendingAttachment,
+} from "./components/AttachmentBar.tsx";
 import type { DisplayArtifact } from "./components/artifact-document.ts";
 import { MemoryInspector } from "./components/MemoryInspector.tsx";
+import { ModelComparison } from "./components/ModelComparison.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { TopBar } from "./components/TopBar.tsx";
 import {
@@ -67,10 +91,14 @@ import { StreamScheduler } from "./stream/scheduler.ts";
 
 interface LiveTurnState {
   turnId: string;
+  modelId?: string;
+  escalated?: boolean;
   userText: string;
+  attachments: AttachmentRecord[];
   reasoningText: string;
   assistantText: string;
   toolOutputText: string;
+  pendingApprovals: PendingToolApproval[];
   artifacts: DisplayArtifact[];
   sources: SourceRecord[];
   memoryCitations: MemoryCitation[];
@@ -83,10 +111,14 @@ interface LiveTurnState {
 
 interface DisplayTurn {
   id: string;
+  modelId?: string;
+  escalated?: boolean;
   userText: string;
+  attachments: AttachmentRecord[];
   reasoningText: string;
   assistantText: string;
   toolOutputText: string;
+  pendingApprovals: PendingToolApproval[];
   artifacts: DisplayArtifact[];
   sources: SourceRecord[];
   memoryCitations: MemoryCitation[];
@@ -121,6 +153,28 @@ const STARTER_PROMPTS = [
   },
 ];
 
+function inferPendingKind(file: File): AttachmentKind {
+  const mime = file.type.toLowerCase();
+  const lower = file.name.toLowerCase();
+  if (mime.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/.test(lower)) {
+    return "image";
+  }
+  if (mime === "text/csv" || lower.endsWith(".csv")) {
+    return "csv";
+  }
+  if (mime === "application/pdf" || lower.endsWith(".pdf")) {
+    return "pdf";
+  }
+  if (
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    /\.(txt|md|json|ts|tsx|js|jsx|py|rs|go|yaml|yml|xml|html|css|sql|log)$/.test(lower)
+  ) {
+    return "text";
+  }
+  return "binary";
+}
+
 function extractTextFromAppend(message: AppendMessage): string {
   return message.content
     .filter((part): part is { type: "text"; text: string } => part.type === "text")
@@ -141,6 +195,8 @@ export function App() {
   const [defaultMemoryMode, setDefaultMemoryMode] =
     useState<ThreadMemoryMode>("full");
   const [darkMode, setDarkMode] = useState(true);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<ThreadSnapshot | null>(null);
@@ -149,8 +205,14 @@ export function App() {
     "opencode-go/deepseek-v4.1-flash",
   );
   const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
+  const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [quota, setQuota] = useState<ProviderQuotaSummary | null>(null);
   const [liveTurn, setLiveTurn] = useState<LiveTurnState | null>(null);
+  const [verify, setVerify] = useState(false);
+  const [comparison, setComparison] = useState<{ turn: TurnRecord; leaf: string | null }>();
   const [isStreaming, setIsStreaming] = useState(false);
   const [branchParentTurnId, setBranchParentTurnId] = useState<string | null>(
     null,
@@ -158,6 +220,13 @@ export function App() {
   const [steerInput, setSteerInput] = useState("");
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [isNearBottom, setIsNearBottom] = useState(true);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [isDragOver, setIsDragOver] = useState(false);
+
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
 
   const liveTurnRef = useRef<LiveTurnState | null>(null);
   liveTurnRef.current = liveTurn;
@@ -221,20 +290,33 @@ export function App() {
   }, [liveTurn?.assistantText, liveTurn?.reasoningText, snapshot?.activePathTurnIds.length, scrollToBottom]);
 
   const refreshMemorySnapshot = useCallback(
-    async (options?: { waitForExtraction?: boolean }) => {
+    async (options?: { waitForExtraction?: boolean; projectId?: string | null }) => {
       try {
-        setMemorySnapshot(await fetchMemorySnapshot(options));
+        const scopedProjectId =
+          options && "projectId" in options
+            ? options.projectId
+            : activeProjectId ?? undefined;
+        setMemorySnapshot(
+          await fetchMemorySnapshot({
+            waitForExtraction: options?.waitForExtraction,
+            projectId: scopedProjectId,
+          }),
+        );
       } catch {
         // keep existing memory snapshot on transient error
       }
     },
-    [],
+    [activeProjectId],
   );
 
   const refreshThreadsAndSnapshot = useCallback(
     async (threadIdToLoad?: string | null) => {
-      const updatedThreads = await listThreads();
+      const [updatedThreads, updatedProjects] = await Promise.all([
+        listThreads(),
+        listProjects().catch(() => projects),
+      ]);
       setThreads(updatedThreads);
+      setProjects(updatedProjects);
       const targetId =
         threadIdToLoad !== undefined ? threadIdToLoad : activeThreadId;
       if (targetId) {
@@ -245,22 +327,26 @@ export function App() {
       }
       void refreshMemorySnapshot();
     },
-    [activeThreadId, refreshMemorySnapshot],
+    [activeThreadId, projects, refreshMemorySnapshot],
   );
 
   useEffect(() => {
     void (async () => {
       try {
-        const [meta, existingThreads, memSnap] = await Promise.all([
+        const [meta, existingProjects, existingThreads, memSnap, mcpList] = await Promise.all([
           fetchModels(),
+          listProjects().catch(() => []),
           listThreads(),
           fetchMemorySnapshot().catch(() => null),
+          fetchMcpServers().catch(() => []),
         ]);
         setModels(meta.models);
         setSelectedModelId(meta.defaultModelId);
         setSkills(meta.skills);
         setQuota(meta.quota);
+        setProjects(existingProjects);
         setThreads(existingThreads);
+        setMcpServers(mcpList);
         if (memSnap) {
           setMemorySnapshot(memSnap);
         }
@@ -274,6 +360,72 @@ export function App() {
     })();
   }, []);
 
+  const handleSelectProject = useCallback(
+    async (projectId: string | null) => {
+      setActiveProjectId(projectId);
+      setBannerError(null);
+      setBranchParentTurnId(null);
+      setInspectedTurnId(null);
+      if (projectId) {
+        const activeThread = threads.find((t) => t.id === activeThreadId);
+        if (!activeThread || activeThread.projectId !== projectId) {
+          const firstInProject = threads.find((t) => t.projectId === projectId);
+          setActiveThreadId(firstInProject?.id ?? null);
+          setLiveTurn(null);
+          setSnapshot(
+            firstInProject ? await getThreadSnapshot(firstInProject.id) : null,
+          );
+        }
+      }
+      await refreshMemorySnapshot({ projectId: projectId ?? undefined });
+    },
+    [activeThreadId, refreshMemorySnapshot, threads],
+  );
+
+  const handleCreateProject = useCallback(
+    async (input: {
+      name: string;
+      description?: string;
+      customInstructions?: string;
+    }) => {
+      const created = await createProject(input);
+      setProjects((prev) => [created, ...prev]);
+      setActiveProjectId(created.id);
+      setActiveThreadId(null);
+      setLiveTurn(null);
+      setSnapshot(null);
+      await refreshMemorySnapshot({ projectId: created.id });
+    },
+    [refreshMemorySnapshot],
+  );
+
+  const handleUpdateProject = useCallback(
+    async (
+      projectId: string,
+      patch: {
+        name?: string;
+        description?: string;
+        customInstructions?: string;
+      },
+    ) => {
+      const updated = await updateProject(projectId, patch);
+      setProjects((prev) => prev.map((p) => (p.id === projectId ? updated : p)));
+    },
+    [],
+  );
+
+  const handleDeleteProject = useCallback(
+    async (projectId: string) => {
+      await deleteProject(projectId);
+      setProjects((prev) => prev.filter((p) => p.id !== projectId));
+      if (activeProjectId === projectId) {
+        setActiveProjectId(null);
+      }
+      await refreshThreadsAndSnapshot();
+    },
+    [activeProjectId, refreshThreadsAndSnapshot],
+  );
+
   const handleSelectThread = useCallback(async (threadId: string) => {
     setBannerError(null);
     setBranchParentTurnId(null);
@@ -284,15 +436,24 @@ export function App() {
     shouldAutoScrollRef.current = true;
   }, []);
 
-  const handleCreateThread = useCallback(async () => {
-    setBannerError(null);
-    setBranchParentTurnId(null);
-    setInspectedTurnId(null);
-    setLiveTurn(null);
-    const created = await createThread(undefined, defaultMemoryMode);
-    setActiveThreadId(created.id);
-    await refreshThreadsAndSnapshot(created.id);
-  }, [defaultMemoryMode, refreshThreadsAndSnapshot]);
+  const handleCreateThread = useCallback(
+    async (projectIdOverride?: string | null) => {
+      setBannerError(null);
+      setBranchParentTurnId(null);
+      setInspectedTurnId(null);
+      setLiveTurn(null);
+      const targetProjectId =
+        projectIdOverride !== undefined ? projectIdOverride : activeProjectId;
+      const created = await createThread(
+        undefined,
+        defaultMemoryMode,
+        targetProjectId ?? null,
+      );
+      setActiveThreadId(created.id);
+      await refreshThreadsAndSnapshot(created.id);
+    },
+    [activeProjectId, defaultMemoryMode, refreshThreadsAndSnapshot],
+  );
 
   const handleChangeMemoryMode = useCallback(
     async (mode: ThreadMemoryMode) => {
@@ -358,10 +519,101 @@ export function App() {
     [activeThreadId],
   );
 
+  const handleFilesSelected = useCallback(
+    (incoming: FileList | readonly File[]) => {
+      const files = Array.from(incoming);
+      if (files.length === 0) {
+        return;
+      }
+      const remainingSlots = Math.max(0, 10 - pendingAttachmentsRef.current.length);
+      const batch = files.slice(0, remainingSlots);
+      if (batch.length < files.length) {
+        setBannerError("Maximum 10 attachments per message.");
+      }
+
+      for (const file of batch) {
+        const localId = `pending_${crypto.randomUUID()}`;
+        const kind = inferPendingKind(file);
+        const placeholder: PendingAttachment = {
+          localId,
+          filename: file.name || "attachment",
+          mimeType: file.type || "application/octet-stream",
+          sizeBytes: file.size,
+          kind,
+          status: "uploading",
+        };
+        setPendingAttachments((prev) => [...prev, placeholder]);
+
+        void uploadAttachment(file, activeThreadId ?? undefined).then(
+          (record) => {
+            setPendingAttachments((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? { ...item, status: "ready", record, kind: record.kind }
+                  : item,
+              ),
+            );
+          },
+          (err) => {
+            setPendingAttachments((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? {
+                      ...item,
+                      status: "error",
+                      error: err instanceof Error ? err.message : String(err),
+                    }
+                  : item,
+              ),
+            );
+          },
+        );
+      }
+    },
+    [activeThreadId],
+  );
+
+  const handleRemovePendingAttachment = useCallback((localId: string) => {
+    const target = pendingAttachmentsRef.current.find((item) => item.localId === localId);
+    setPendingAttachments((prev) => prev.filter((item) => item.localId !== localId));
+    if (target?.record) {
+      void deleteAttachment(target.record.id).catch(() => undefined);
+    }
+  }, []);
+
+  const handleComposerPaste = useCallback(
+    (event: React.ClipboardEvent) => {
+      const clipboard = event.clipboardData;
+      if (!clipboard) {
+        return;
+      }
+      const imageFiles: File[] = [];
+      for (const item of Array.from(clipboard.items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const blob = item.getAsFile();
+          if (blob) {
+            const ext = item.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+            const name =
+              blob.name && blob.name !== "image.png"
+                ? blob.name
+                : `pasted-image-${Date.now()}.${ext}`;
+            imageFiles.push(new File([blob], name, { type: item.type }));
+          }
+        }
+      }
+      if (imageFiles.length > 0) {
+        event.preventDefault();
+        handleFilesSelected(imageFiles);
+      }
+    },
+    [handleFilesSelected],
+  );
+
   const runStreamLoop = useCallback(
     async (
       threadId: string,
       prompt: string,
+      attachments: AttachmentRecord[],
       streamRunner: (onEvent: (event: TurnEvent) => void) => Promise<void>,
     ) => {
       const scheduler = schedulerRef.current;
@@ -379,9 +631,11 @@ export function App() {
       setLiveTurn({
         turnId: "pending",
         userText: prompt,
+        attachments,
         reasoningText: "",
         assistantText: "",
         toolOutputText: "",
+        pendingApprovals: [],
         artifacts: [],
         sources: [],
         memoryCitations: [],
@@ -427,7 +681,8 @@ export function App() {
             case "turn/started":
               setLiveTurn((prev) =>
                 prev
-                  ? { ...prev, turnId: event.turnId, route: event.route }
+                  ? { ...prev, turnId: event.turnId, route: event.route,
+                      modelId: event.resolvedModelId, escalated: Boolean(event.escalatedFromModelId) }
                   : prev,
               );
               break;
@@ -497,6 +752,44 @@ export function App() {
                   : prev,
               );
               break;
+            case "tool/approvalRequired":
+              setLiveTurn((prev) => {
+                if (!prev) return prev;
+                if (
+                  prev.pendingApprovals.some(
+                    (a) => a.approvalId === event.approvalId,
+                  )
+                ) {
+                  return prev;
+                }
+                return {
+                  ...prev,
+                  pendingApprovals: [
+                    ...prev.pendingApprovals,
+                    {
+                      approvalId: event.approvalId,
+                      itemId: event.itemId,
+                      server: event.server,
+                      toolName: event.toolName,
+                      argsPreview: event.argsPreview,
+                      reason: event.reason,
+                    },
+                  ],
+                };
+              });
+              break;
+            case "tool/approvalResolved":
+              setLiveTurn((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      pendingApprovals: prev.pendingApprovals.filter(
+                        (a) => a.approvalId !== event.approvalId,
+                      ),
+                    }
+                  : prev,
+              );
+              break;
             case "turn/completed":
               scheduler.drainBefore(() => {
                 if (!isCurrent()) {
@@ -506,6 +799,7 @@ export function App() {
                   prev
                     ? {
                         ...prev,
+                        pendingApprovals: [],
                         status: event.status,
                         usage: event.usage ?? null,
                         error: event.error ?? null,
@@ -539,6 +833,16 @@ export function App() {
         return;
       }
 
+      const readyAttachments = pendingAttachmentsRef.current
+        .filter((item): item is PendingAttachment & { record: AttachmentRecord } =>
+          item.status === "ready" && Boolean(item.record),
+        )
+        .map((item) => item.record);
+      const attachmentIds = readyAttachments.map((att) => att.id);
+      if (pendingAttachmentsRef.current.length > 0) {
+        setPendingAttachments([]);
+      }
+
       if (
         isStreaming &&
         activeThreadId &&
@@ -547,12 +851,14 @@ export function App() {
       ) {
         const expectedTurnId = liveTurnRef.current.turnId;
         schedulerRef.current?.flushAll();
-        await runStreamLoop(activeThreadId, prompt, (onEvent) =>
+        await runStreamLoop(activeThreadId, prompt, readyAttachments, (onEvent) =>
           steerTurnStream({
             threadId: activeThreadId,
             expectedTurnId,
             prompt,
             modelId: selectedModelId,
+            verify,
+            attachmentIds,
             onEvent,
           }),
         );
@@ -561,7 +867,11 @@ export function App() {
 
       let threadId = activeThreadId;
       if (!threadId) {
-        const created = await createThread(undefined, defaultMemoryMode);
+        const created = await createThread(
+          undefined,
+          defaultMemoryMode,
+          activeProjectId ?? null,
+        );
         threadId = created.id;
         setActiveThreadId(threadId);
       }
@@ -570,23 +880,27 @@ export function App() {
         branchParentTurnId !== null ? branchParentTurnId : undefined;
       setBranchParentTurnId(null);
 
-      await runStreamLoop(threadId, prompt, (onEvent) =>
+      await runStreamLoop(threadId, prompt, readyAttachments, (onEvent) =>
         streamTurn({
           threadId,
           prompt,
           parentTurnId,
           modelId: selectedModelId,
+          verify,
+          attachmentIds,
           onEvent,
         }),
       );
     },
     [
+      activeProjectId,
       activeThreadId,
       branchParentTurnId,
       defaultMemoryMode,
       isStreaming,
       runStreamLoop,
       selectedModelId,
+      verify,
     ],
   );
 
@@ -601,12 +915,35 @@ export function App() {
     await interruptTurn(activeThreadId, turnId);
   }, [activeThreadId]);
 
+  const handleResolveApproval = useCallback(
+    async (approvalId: string, decision: ToolApprovalDecision) => {
+      if (!activeThreadId) {
+        return;
+      }
+      setResolvingApprovalIds((prev) => new Set(prev).add(approvalId));
+      try {
+        await resolveToolApproval(activeThreadId, approvalId, decision);
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setResolvingApprovalIds((prev) => {
+          const next = new Set(prev);
+          next.delete(approvalId);
+          return next;
+        });
+      }
+    },
+    [activeThreadId],
+  );
+
   const displayTurns = useMemo<DisplayTurn[]>(() => {
     const persisted = getActiveTurns(snapshot)
       .filter((turn) => !liveTurn || turn.id !== liveTurn.turnId)
       .map<DisplayTurn>((turn) => ({
         id: turn.id,
+        modelId: turn.modelId,
         userText: turn.userText,
+        attachments: turn.attachments ?? [],
         reasoningText: turn.items
           .filter((item) => item.kind === "reasoningSummary" || item.kind === "plan")
           .map((item) => item.content.text)
@@ -624,6 +961,7 @@ export function App() {
           )
           .map((item) => item.content.text)
           .join(""),
+        pendingApprovals: [],
         artifacts: turn.items
           .filter((item) => item.kind === "artifact")
           .map((item) => ({
@@ -645,10 +983,14 @@ export function App() {
     if (liveTurn) {
       persisted.push({
         id: liveTurn.turnId,
+        modelId: liveTurn.modelId,
+        escalated: liveTurn.escalated,
         userText: liveTurn.userText,
+        attachments: liveTurn.attachments,
         reasoningText: liveTurn.reasoningText,
         assistantText: liveTurn.assistantText,
         toolOutputText: liveTurn.toolOutputText,
+        pendingApprovals: liveTurn.pendingApprovals,
         artifacts: liveTurn.artifacts,
         sources: liveTurn.sources,
         memoryCitations: liveTurn.memoryCitations,
@@ -704,8 +1046,28 @@ export function App() {
 
   const isEmpty = displayTurns.length === 0;
 
+  const isUploadingAttachments = pendingAttachments.some(
+    (item) => item.status === "uploading",
+  );
+
   const composerElement = (
     <div className="w-full">
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files) {
+            handleFilesSelected(e.target.files);
+          }
+          e.target.value = "";
+        }}
+      />
+      <AttachmentBar
+        items={pendingAttachments}
+        onRemove={handleRemovePendingAttachment}
+      />
       {branchParentTurnId && (
         <div className="mb-2 flex items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-500">
           <span className="flex items-center gap-1.5">
@@ -762,12 +1124,29 @@ export function App() {
         </form>
       ) : (
         <ComposerPrimitive.Root className="flex items-end gap-2 rounded-2xl border border-border bg-card p-2.5 shadow-lg shadow-black/10 transition-all focus-within:border-muted-foreground/50 focus-within:shadow-xl">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            title="Attach files or images"
+            aria-label="Attach files"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <Paperclip className="h-4 w-4" />
+          </button>
           <ComposerPrimitive.Input
             rows={1}
+            onPaste={handleComposerPaste}
             placeholder="Ask Anvil anything..."
             className="max-h-44 min-h-[2.25rem] flex-1 resize-none bg-transparent px-2 py-1.5 text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
           />
-          <ComposerPrimitive.Send className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground transition-all hover:opacity-90 disabled:opacity-25">
+          <button type="button" aria-pressed={verify} onClick={() => setVerify((value) => !value)}
+            className={`h-9 rounded-xl px-2 text-xs ${verify ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-muted"}`}>
+            Verify
+          </button>
+          <ComposerPrimitive.Send
+            disabled={isUploadingAttachments}
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground transition-all hover:opacity-90 disabled:opacity-25"
+          >
             <ArrowUp className="h-4 w-4" />
           </ComposerPrimitive.Send>
         </ComposerPrimitive.Root>
@@ -795,13 +1174,29 @@ export function App() {
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+        {comparison && (
+          <ModelComparison
+            original={comparison.turn}
+            activeLeaf={comparison.leaf}
+            models={models}
+            verify={verify}
+            onSnapshot={setSnapshot}
+            onClose={() => setComparison(undefined)}
+          />
+        )}
         <Sidebar
           open={sidebarOpen}
+          projects={projects}
+          activeProjectId={activeProjectId}
           threads={threads}
           activeThreadId={activeThreadId}
           skills={skills}
+          onSelectProject={(projectId) => void handleSelectProject(projectId)}
+          onCreateProject={handleCreateProject}
+          onUpdateProject={handleUpdateProject}
+          onDeleteProject={handleDeleteProject}
           onSelectThread={handleSelectThread}
-          onCreateThread={handleCreateThread}
+          onCreateThread={(projectId) => void handleCreateThread(projectId)}
           onDeleteThread={handleDeleteThread}
         />
 
@@ -819,6 +1214,8 @@ export function App() {
             onToggleMemoryInspector={() =>
               setMemoryInspectorOpen((prev) => !prev)
             }
+            mcpServers={mcpServers}
+            onMcpServersChange={setMcpServers}
             quota={quota}
             darkMode={darkMode}
             onToggleTheme={() => setDarkMode((prev) => !prev)}
@@ -837,7 +1234,41 @@ export function App() {
             </div>
           )}
 
-          <ThreadPrimitive.Root className="relative flex min-h-0 flex-1 flex-col">
+          <ThreadPrimitive.Root
+            className="relative flex min-h-0 flex-1 flex-col"
+            onDragEnter={(e) => {
+              if (!e.dataTransfer?.types.includes("Files")) return;
+              e.preventDefault();
+              dragDepthRef.current += 1;
+              setIsDragOver(true);
+            }}
+            onDragOver={(e) => {
+              if (!e.dataTransfer?.types.includes("Files")) return;
+              e.preventDefault();
+            }}
+            onDragLeave={(e) => {
+              if (!e.dataTransfer?.types.includes("Files")) return;
+              dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+              if (dragDepthRef.current === 0) {
+                setIsDragOver(false);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              dragDepthRef.current = 0;
+              setIsDragOver(false);
+              if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+                handleFilesSelected(e.dataTransfer.files);
+              }
+            }}
+          >
+            {isDragOver && (
+              <div className="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-amber-500/70 bg-background/80 backdrop-blur-sm">
+                <div className="rounded-xl border border-border bg-card px-4 py-2 text-sm font-medium text-foreground shadow-lg">
+                  Drop files or images to attach
+                </div>
+              </div>
+            )}
             {isEmpty ? (
               <div className="flex flex-1 flex-col items-center justify-center px-4 pb-16">
                 <div className="w-full max-w-2xl">
@@ -893,14 +1324,22 @@ export function App() {
                           <div className="flex justify-end">
                             <div className="max-w-[82%] whitespace-pre-wrap rounded-2xl rounded-br-md border border-border/70 bg-secondary px-4 py-2.5 text-[15px] leading-relaxed text-secondary-foreground">
                               {turn.userText}
+                              <AttachmentList attachments={turn.attachments} />
                             </div>
                           </div>
 
+                          {turn.modelId && (
+                            <p className="text-xs text-muted-foreground">
+                              {turn.modelId.split("/").at(-1)}{turn.escalated ? " · escalated" : ""}
+                            </p>
+                          )}
                           <AssistantAnswer
                             turnId={turn.id}
                             text={turn.assistantText}
                             reasoningText={turn.reasoningText}
                             toolOutputText={turn.toolOutputText}
+                            pendingApprovals={turn.pendingApprovals}
+                            resolvingApprovalIds={resolvingApprovalIds}
                             artifacts={turn.artifacts}
                             sources={turn.sources}
                             memoryCitations={turn.memoryCitations}
@@ -911,11 +1350,21 @@ export function App() {
                             error={turn.error}
                             branchInfo={branchInfo}
                             isStreaming={turn.isLive && isStreaming}
+                            onResolveApproval={(approvalId, decision) =>
+                              void handleResolveApproval(approvalId, decision)
+                            }
                             onInspectMemory={handleInspectMemory}
                             onSelectBranch={handleSelectBranch}
                             onBranchFromHere={(id) => setBranchParentTurnId(id)}
                             onForkThread={handleForkThread}
                           />
+                          {!isStreaming && persistedTurn?.status === "completed" && (
+                            <button type="button" onClick={() => setComparison({
+                              turn: persistedTurn, leaf: snapshot?.thread.activeLeafTurnId ?? null,
+                            })} className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground">
+                              Compare with…
+                            </button>
+                          )}
                         </div>
                       );
                     })}
@@ -949,6 +1398,8 @@ export function App() {
         <MemoryInspector
           open={memoryInspectorOpen}
           snapshot={memorySnapshot}
+          projects={projects}
+          activeProjectId={activeProjectId}
           activeTurnCitations={inspectedTurn?.memoryCitations ?? []}
           activeTurnId={inspectedTurn?.id ?? null}
           isViewingLatestTurn={isViewingLatestTurn}

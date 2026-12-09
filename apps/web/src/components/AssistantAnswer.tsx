@@ -5,6 +5,7 @@ import type {
   RouteDecision,
   SourceRecord,
   TokenUsage,
+  ToolApprovalDecision,
   TurnError,
   TurnStage,
   TurnStatus,
@@ -18,6 +19,7 @@ import {
   ChevronRight,
   Copy,
   GitBranch,
+  ShieldAlert,
   Split,
 } from "lucide-react";
 import { Streamdown, type Components } from "streamdown";
@@ -37,11 +39,22 @@ const MEMORY_BUCKET_BADGE: Record<MemoryBucket, string> = {
   CUSTOM_INSTRUCTIONS: "Profile",
 };
 
+export interface PendingToolApproval {
+  approvalId: string;
+  itemId: string;
+  server: string;
+  toolName: string;
+  argsPreview: string;
+  reason: string;
+}
+
 export interface AssistantAnswerProps {
   turnId: string;
   text: string;
   reasoningText: string;
   toolOutputText?: string;
+  pendingApprovals?: readonly PendingToolApproval[];
+  resolvingApprovalIds?: ReadonlySet<string>;
   artifacts?: readonly DisplayArtifact[];
   sources?: readonly SourceRecord[];
   memoryCitations?: readonly MemoryCitation[];
@@ -52,6 +65,7 @@ export interface AssistantAnswerProps {
   error?: TurnError | null;
   branchInfo?: BranchInfo;
   isStreaming: boolean;
+  onResolveApproval?: (approvalId: string, decision: ToolApprovalDecision) => void;
   onInspectMemory?: (memoryId: string, turnId: string) => void;
   onSelectBranch?: (siblingTurnId: string) => void;
   onBranchFromHere?: (turnId: string) => void;
@@ -63,6 +77,8 @@ export function AssistantAnswer({
   text,
   reasoningText,
   toolOutputText,
+  pendingApprovals = [],
+  resolvingApprovalIds,
   artifacts = [],
   sources = [],
   memoryCitations = [],
@@ -73,6 +89,7 @@ export function AssistantAnswer({
   error,
   branchInfo,
   isStreaming,
+  onResolveApproval,
   onInspectMemory,
   onSelectBranch,
   onBranchFromHere,
@@ -155,6 +172,80 @@ export function AssistantAnswer({
         route={route}
         isStreaming={isStreaming}
       />
+
+      {pendingApprovals.length > 0 && (
+        <div className="mb-3 space-y-2.5">
+          {pendingApprovals.map((approval) => {
+            const busy = resolvingApprovalIds?.has(approval.approvalId) ?? false;
+            return (
+              <div
+                key={approval.approvalId}
+                role="region"
+                aria-label={`Tool approval required for ${approval.server} ${approval.toolName}`}
+                className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-3.5 shadow-sm"
+              >
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold text-foreground">
+                        Approval required
+                      </span>
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-medium text-amber-500">
+                        {approval.server}
+                      </span>
+                      <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                        {approval.toolName}
+                      </code>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      {approval.reason}
+                    </p>
+                    <pre className="max-h-36 overflow-auto rounded-lg border border-border/70 bg-background/80 p-2 font-mono text-[11px] text-foreground/90 whitespace-pre-wrap break-all">
+                      {approval.argsPreview}
+                    </pre>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          onResolveApproval?.(approval.approvalId, "approve")
+                        }
+                        className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          onResolveApproval?.(
+                            approval.approvalId,
+                            "always_allow_session",
+                          )
+                        }
+                        className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                      >
+                        Always allow in thread
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          onResolveApproval?.(approval.approvalId, "deny")
+                        }
+                        className="rounded-lg border border-destructive/40 bg-destructive/15 px-3 py-1.5 text-xs font-medium text-destructive transition-colors hover:bg-destructive/25 disabled:opacity-50"
+                      >
+                        Deny
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {text.length > 0 ? (
         <div className="anvil-prose">

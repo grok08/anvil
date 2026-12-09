@@ -6,6 +6,7 @@ import type {
   MemoryCitation,
   MemoryFeedbackVerdict,
   MemoryInspectorSnapshot,
+  Project,
   StylePreferences,
   TemporalFact,
 } from "@anvil/protocol";
@@ -29,6 +30,8 @@ import {
 export interface MemoryInspectorProps {
   open: boolean;
   snapshot: MemoryInspectorSnapshot | null;
+  projects?: readonly Project[];
+  activeProjectId?: string | null;
   activeTurnCitations: readonly MemoryCitation[];
   activeTurnId: string | null;
   isViewingLatestTurn?: boolean;
@@ -41,6 +44,7 @@ export interface MemoryInspectorProps {
   }) => Promise<void>;
   onCreateFact: (input: {
     bucket: FactBucket;
+    projectId?: string | null;
     entity: string;
     statement: string;
     pinned: boolean;
@@ -87,6 +91,8 @@ function formatShortDate(iso: string): string {
 export function MemoryInspector({
   open,
   snapshot,
+  projects = [],
+  activeProjectId = null,
   activeTurnCitations,
   activeTurnId,
   isViewingLatestTurn = true,
@@ -111,7 +117,19 @@ export function MemoryInspector({
   const [newEntity, setNewEntity] = useState("");
   const [newStatement, setNewStatement] = useState("");
   const [newBucket, setNewBucket] = useState<FactBucket>("SAVED_MEMORY");
+  const [newProjectId, setNewProjectId] = useState<string | null>(activeProjectId);
   const [newPinned, setNewPinned] = useState(true);
+
+  useEffect(() => {
+    if (!addingFact) {
+      setNewProjectId(activeProjectId);
+    }
+  }, [activeProjectId, addingFact]);
+
+  const projectById = useMemo(
+    () => new Map(projects.map((p) => [p.id, p])),
+    [projects],
+  );
 
   // Inline edit state
   const [editingFactId, setEditingFactId] = useState<string | null>(null);
@@ -191,6 +209,7 @@ export function MemoryInspector({
     if (!newEntity.trim() || !newStatement.trim()) return;
     await onCreateFact({
       bucket: newBucket,
+      projectId: newProjectId,
       entity: newEntity.trim(),
       statement: newStatement.trim(),
       pinned: newPinned,
@@ -312,6 +331,24 @@ export function MemoryInspector({
                   placeholder="Concise fact (e.g. Primary code editor is Zed.)"
                   className="w-full resize-none rounded-lg border border-border bg-background px-2 py-1.5 text-xs focus:outline-none"
                 />
+                {projects.length > 0 && (
+                  <label className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <span>Scope</span>
+                    <select
+                      aria-label="Fact project scope"
+                      value={newProjectId ?? ""}
+                      onChange={(e) => setNewProjectId(e.target.value || null)}
+                      className="flex-1 rounded-lg border border-border bg-background px-1.5 py-1 text-[11px] text-foreground"
+                    >
+                      <option value="">Global (all chats)</option>
+                      {projects.map((proj) => (
+                        <option key={proj.id} value={proj.id}>
+                          Project: {proj.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <div className="flex items-center justify-between">
                   <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
                     <input
@@ -365,6 +402,17 @@ export function MemoryInspector({
                             className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${BUCKET_STYLES[fact.bucket]}`}
                           >
                             {BUCKET_LABELS[fact.bucket]}
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                              fact.projectId
+                                ? "border-amber-500/30 bg-amber-500/10 text-amber-500"
+                                : "border-border bg-muted/50 text-muted-foreground"
+                            }`}
+                          >
+                            {fact.projectId
+                              ? (projectById.get(fact.projectId)?.name ?? "Project")
+                              : "Global"}
                           </span>
                           <span className="truncate font-mono text-[11px] text-muted-foreground">
                             {fact.entity}

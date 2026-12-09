@@ -23,6 +23,7 @@ function makeTurn(id: string, parentTurnId: string | null): TurnRecord {
     items: [],
     sources: [],
     memoryCitations: [],
+    attachments: [],
   };
 }
 
