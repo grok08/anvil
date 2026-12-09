@@ -1,8 +1,8 @@
 import { extractFirstJsonObject } from "./json-extract.ts";
 import { collectModelText, helperOutputTokenBudget } from "./model-calls.ts";
 import type {
-  ConversationMessage,
   ModelStreamExecutor,
+  ModelStreamMessage,
   ModelStreamUsage,
   TurnCriticInput,
   TurnCriticResult,
@@ -71,7 +71,7 @@ export async function runModelCritic(
     section("SANDBOX", input.sandboxEvidence),
     section("DRAFT", input.draft),
   ].join("\n\n");
-  const messages: ConversationMessage[] = [{ role: "user", content: userContent }];
+  const messages: ModelStreamMessage[] = [{ role: "user", content: userContent }];
   let usage: ModelStreamUsage | undefined;
   let lastError: unknown;
   // One strict retry: reasoning models occasionally answer in prose or stop before the JSON.
@@ -131,11 +131,11 @@ function mergeStreamUsage(
 
 export function buildRepairRequest(input: {
   system: string;
-  messages: readonly ConversationMessage[];
+  messages: readonly ModelStreamMessage[];
   draft: string;
   feedback: string;
   sandboxEvidence: string;
-}): { system: string; messages: ConversationMessage[] } {
+}): { system: string; messages: ModelStreamMessage[] } {
   return {
     system: `${input.system}\n\nRevision pass: a verifier found material issues in your previous draft. Return the complete corrected answer as a standalone reply (never mention the verifier, the draft, or that this is a revision). Keep everything that was correct, fix every listed issue, and keep the requested answer shape.`,
     messages: [

@@ -42,7 +42,7 @@ function isIdentifierOrCallChar(ch: string): boolean {
  * scanning accumulated history.
  */
 export class CitationStreamFilter {
-  private readonly maxSourceId: number;
+  private readonly maxSourceId: number | (() => number);
   private readonly preserveCodeContext: boolean;
   private readonly maxBufferChars: number;
 
@@ -58,10 +58,10 @@ export class CitationStreamFilter {
   private strippedCount = 0;
 
   constructor(
-    maxSourceId: number,
+    maxSourceId: number | (() => number),
     options: CitationStreamFilterOptions = {},
   ) {
-    this.maxSourceId = Math.max(0, Math.floor(maxSourceId));
+    this.maxSourceId = typeof maxSourceId === "number" ? Math.max(0, Math.floor(maxSourceId)) : maxSourceId;
     this.preserveCodeContext = options.preserveCodeContext ?? true;
     this.maxBufferChars = Math.max(3, options.maxBufferChars ?? 8);
   }
@@ -161,7 +161,8 @@ export class CitationStreamFilter {
         if (ch === "]") {
           if (this.pending.length > 1) {
             const id = Number.parseInt(this.pending.slice(1), 10);
-            if (id >= 1 && id <= this.maxSourceId) {
+            const limit = typeof this.maxSourceId === "function" ? this.maxSourceId() : this.maxSourceId;
+            if (id >= 1 && id <= limit) {
               out += `${this.pending}]`;
               this.validCount += 1;
               this.prevChar = "]";

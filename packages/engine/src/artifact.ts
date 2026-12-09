@@ -1,7 +1,12 @@
+import {
+  CHART_ARTIFACT_MIME_TYPE,
+  ChartArtifactSpecSchema,
+} from "@anvil/protocol";
+
 export const MAX_ARTIFACT_BYTES = 200_000;
 
 export interface ParsedArtifact {
-  mimeType: "text/html" | "image/svg+xml";
+  mimeType: "text/html" | "image/svg+xml" | typeof CHART_ARTIFACT_MIME_TYPE;
   title: string;
   content: string;
   /** Prose the model wrote around the artifact, shown as the chat bubble. */
@@ -18,9 +23,34 @@ function extractTitle(content: string, mimeType: ParsedArtifact["mimeType"]): st
   return mimeType === "image/svg+xml" ? "SVG artifact" : "Interactive artifact";
 }
 
-/** Locates an HTML document/fragment or SVG in a model answer (fenced or bare). */
+/** Locates an HTML document/fragment, SVG, or structured anvil-chart JSON block in a model answer. */
 export function parseArtifact(answer: string): ParsedArtifact | null {
   const trimmed = answer.trim();
+
+  const chartFenced = trimmed.match(/```(?:anvil-chart|json-chart)[^\n]*\r?\n([\s\S]*?)```/i);
+  if (chartFenced) {
+    const rawJson = chartFenced[1]!.trim();
+    const prose = `${trimmed.slice(0, chartFenced.index)}${trimmed.slice(chartFenced.index! + chartFenced[0].length)}`.trim();
+    try {
+      const parsedJson = JSON.parse(rawJson);
+      const validated = ChartArtifactSpecSchema.safeParse(parsedJson);
+      if (!validated.success) {
+        return null;
+      }
+      const defaultTitle =
+        validated.data.type === "table" ? "Data table" : "Interactive chart";
+      const title = (validated.data.title ?? defaultTitle).slice(0, 120);
+      return {
+        mimeType: CHART_ARTIFACT_MIME_TYPE,
+        title,
+        content: rawJson,
+        prose,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   let content: string | undefined;
   let prose = "";
 

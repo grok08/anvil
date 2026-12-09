@@ -56,7 +56,7 @@ const ANSWER_SHAPE_CONTRACTS: Readonly<Record<AnswerShape, string>> = {
   code_first:
     "Answer shape: code_first. Lead with clean, runnable code (on line 1 with zero heading before the fence when requested), preserve all invariants and cleanup blocks, then summarize key edge cases briefly.",
   artifact:
-    "Answer shape: artifact. Return exactly one complete, self-contained HTML document (or a standalone SVG) inside a single ```html (or ```svg) fence, with all CSS and JavaScript inline and no external scripts, fonts, images, or network requests. Optionally add one short sentence before the fence; nothing after it.",
+    "Answer shape: artifact. For charts or data tables, return one ```anvil-chart JSON block ({ type: \"bar\"|\"line\"|\"area\"|\"pie\"|\"table\", title, xLabel?, yLabel?, columns?, series?, data: [...] }). Otherwise return exactly one complete, self-contained HTML document (or standalone SVG) inside a single ```html (or ```svg) fence with inline CSS/JS and zero external network requests. Optionally add one short sentence before the fence; nothing after it.",
   prose:
     "Answer shape: prose. Deliver crisp, publication-ready text with active verbs, concrete specifics, and zero filler or buzzwords.",
 };

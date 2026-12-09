@@ -1,4 +1,5 @@
 import type {
+  AttachmentKind,
   AttemptRecord,
   ExperimentFlags,
   MemoryCitation,
@@ -9,16 +10,34 @@ import type {
   SourceRecord,
   ThreadMemoryMode,
   TokenUsage,
+  ToolApprovalDecision,
   TurnCompletionStatus,
   TurnError,
   TurnEvent,
   TurnResourceHandle,
 } from "@anvil/protocol";
-import type { LanguageModel } from "ai";
+import type { LanguageModel, ToolSet } from "ai";
 
 export interface ConversationMessage {
   role: "user" | "assistant";
   content: string;
+}
+
+export type UserContentPart =
+  | { type: "text"; text: string }
+  | { type: "file"; mediaType: string; data: Uint8Array; filename?: string };
+
+export type ModelStreamMessage =
+  | { role: "user"; content: string | readonly UserContentPart[] }
+  | { role: "assistant"; content: string };
+
+export interface TurnAttachment {
+  id: string;
+  filename: string;
+  mimeType: string;
+  kind: AttachmentKind;
+  data: Uint8Array;
+  extractedText?: string;
 }
 
 export interface TurnRouter {
@@ -59,6 +78,26 @@ export interface TurnResearchResult {
 export interface TurnResearcher {
   readonly providerName: string;
   research(request: TurnResearchRequest): Promise<TurnResearchResult>;
+  fetchPage?(
+    url: string,
+    focusQuery?: string,
+    signal?: AbortSignal,
+  ): Promise<TurnGroundedSource>;
+}
+
+export interface TurnPageExtractor {
+  extract(
+    url: string,
+    opts: { timeoutMs: number; maxChars: number; signal?: AbortSignal },
+  ): Promise<{
+    url: string;
+    title: string;
+    domain: string;
+    markdown: string;
+    snippet: string;
+    extractedChars: number;
+    publishedAt?: string;
+  }>;
 }
 
 export type ReasoningEffortLevel = "low" | "medium" | "high" | "provider-default";
@@ -81,10 +120,12 @@ export interface ModelStreamRequest {
   modelId: string;
   profile: ModelProfile;
   system: string;
-  messages: readonly ConversationMessage[];
+  messages: readonly ModelStreamMessage[];
   temperature?: number;
   reasoning?: ReasoningEffortLevel;
   maxOutputTokens?: number;
+  tools?: ToolSet;
+  maxSteps?: number;
   abortSignal: AbortSignal;
 }
 
@@ -102,6 +143,7 @@ export type SandboxLanguage = "python" | "javascript" | "typescript";
 export interface TurnSandboxRequest {
   language: SandboxLanguage;
   code: string;
+  files?: Record<string, string | Uint8Array>;
   timeoutMs: number;
   maxOutputBytes: number;
   networkEnabled: false;
@@ -122,6 +164,42 @@ export interface TurnCodeSandbox {
   readonly name: string;
   run(request: TurnSandboxRequest): Promise<TurnSandboxResult>;
 }
+
+export interface TurnMcpTool {
+  name: string;
+  server: string;
+  toolName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  readOnly: boolean;
+  trust: "ask" | "auto";
+}
+
+export interface TurnMcpClient {
+  listTools(): readonly TurnMcpTool[];
+  callTool(req: {
+    server: string;
+    toolName: string;
+    args: Record<string, unknown>;
+    timeoutMs?: number;
+    maxOutputBytes?: number;
+    signal?: AbortSignal;
+    onResource?: (handle: TurnResourceHandle) => void;
+  }): Promise<{ text: string; isError: boolean }>;
+}
+
+export interface ToolApprovalRequest {
+  itemId: string;
+  server: string;
+  toolName: string;
+  toolKey: string;
+  argsPreview: string;
+  reason: string;
+}
+
+export type RequestToolApproval = (
+  request: ToolApprovalRequest,
+) => Promise<ToolApprovalDecision>;
 
 export interface TurnCriticInput {
   query: string;
@@ -146,6 +224,8 @@ export type TurnCritic = (input: TurnCriticInput) => Promise<TurnCriticResult>;
 export interface RunTurnInput {
   threadId: string;
   userId?: string;
+  projectId?: string | null;
+  projectCustomInstructions?: string;
   memoryMode?: ThreadMemoryMode;
   lastPassiveContextHash?: string;
   memoryTokenBudget?: number;
@@ -154,6 +234,7 @@ export interface RunTurnInput {
   clientMessageId?: string;
   input: string;
   history?: readonly ConversationMessage[];
+  attachments?: readonly TurnAttachment[];
   modelId?: string;
   flags?: Partial<ExperimentFlags>;
   memoryPromptBlock?: string;
@@ -165,6 +246,8 @@ export interface RunTurnInput {
 export interface SteerTurnInput {
   threadId: string;
   userId?: string;
+  projectId?: string | null;
+  projectCustomInstructions?: string;
   memoryMode?: ThreadMemoryMode;
   lastPassiveContextHash?: string;
   memoryTokenBudget?: number;
@@ -174,6 +257,7 @@ export interface SteerTurnInput {
   clientMessageId?: string;
   input: string;
   history?: readonly ConversationMessage[];
+  attachments?: readonly TurnAttachment[];
   modelId?: string;
   flags?: Partial<ExperimentFlags>;
   memoryPromptBlock?: string;

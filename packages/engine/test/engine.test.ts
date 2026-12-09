@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createMemoryCurator, InMemoryStore } from "@anvil/memory";
 import { createModelGateway } from "@anvil/models";
+import { createLocalWasmSandbox, McpManager } from "@anvil/tools";
 import {
   DEFAULT_EXPERIMENT_FLAGS,
   parseTurnEvent,
@@ -19,6 +23,7 @@ import {
   deriveAnswerChecklist,
   extractCodeFromModelOutput,
   extractFirstJsonObject,
+  parseArtifact,
   parseCriticVerdict,
   SteerConflictError,
   TurnEngine,
@@ -426,7 +431,7 @@ describe("@anvil/engine", () => {
     const handle = engine.runTurn({
       threadId: "thr_grounded",
       input: "What is the latest stable Bun 1.4 release version as of November 2026?",
-      flags: DEFAULT_EXPERIMENT_FLAGS,
+      flags: { ...DEFAULT_EXPERIMENT_FLAGS, agenticTools: false },
     });
 
     const events: TurnEvent[] = [];
@@ -450,7 +455,7 @@ describe("@anvil/engine", () => {
     const unvalidated = engine.runTurn({
       threadId: "thr_unvalidated",
       input: "What is the latest stable Bun 1.4 release version as of November 2026?",
-      flags: { ...DEFAULT_EXPERIMENT_FLAGS, citationValidation: false },
+      flags: { ...DEFAULT_EXPERIMENT_FLAGS, agenticTools: false, citationValidation: false },
     });
     for await (const _ of unvalidated.events) {
       // drain
@@ -700,7 +705,7 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
         threadId: "thr_requirements",
         input:
           "Analyze storing an AI memory graph (100,000 facts + 1536-dim float32 embeddings) in local SQLite with in-process cosine scoring versus PostgreSQL with pgvector. Include exact raw float32 vector RAM, float16/int8/halfvec storage reductions, memory-bandwidth latency floor, multi-process memory duplication failure mode, and a concrete crossover table.",
-        flags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: false },
+        flags: { ...DEFAULT_EXPERIMENT_FLAGS, agenticTools: false, selectiveVerify: false },
       }),
     );
 
@@ -800,7 +805,7 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
         threadId: "thr_excerpt",
         input:
           "Compare alpha, beta, and gamma across zeta packaging friction, idle RAM footprint, and writer concurrency.",
-        flags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: false },
+        flags: { ...DEFAULT_EXPERIMENT_FLAGS, agenticTools: false, selectiveVerify: false },
       }),
     );
 
@@ -850,6 +855,7 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
     };
 
     const engine = new TurnEngine({
+      defaultFlags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: true },
       gateway: createFakeGateway(),
       skills,
       router: fixedRouter({ effort: "deep" }),
@@ -860,7 +866,6 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
       engine.runTurn({
         threadId: "thr_interleaved",
         input: "Explain the thing.",
-        flags: { ...DEFAULT_EXPERIMENT_FLAGS },
       }),
     );
 
@@ -928,7 +933,7 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
         threadId: "thr_followup_failure",
         input:
           "Compare alpha, beta, and gamma across RAM footprint, Windows packaging, and concurrent writers.",
-        flags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: false },
+        flags: { ...DEFAULT_EXPERIMENT_FLAGS, agenticTools: false, selectiveVerify: false },
       }),
     );
 
@@ -948,6 +953,7 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
     const seen: Array<{ kind: string; req: ModelStreamRequest }> = [];
     const calls: TurnSandboxRequest[] = [];
     const engine = new TurnEngine({
+      defaultFlags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: true },
       gateway: createFakeGateway(),
       router: fixedRouter({ taskType: "math_data", needsCodeSandbox: true }),
       sandbox: fakeSandbox(async () => ({ stdout: "mean=5.00\nvariance=4.67\n", stderr: "", exitCode: 0, artifacts: [] }), calls),
@@ -987,6 +993,7 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
 
   test("degrades gracefully when Docker is unavailable, codegen imports disallowed modules, or the critic returns malformed JSON", async () => {
     const unavailable = new TurnEngine({
+      defaultFlags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: true },
       gateway: createFakeGateway(),
       router: fixedRouter({ taskType: "math_data", needsCodeSandbox: true }),
       sandbox: fakeSandbox(async () => {
@@ -1020,7 +1027,11 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
         seen,
       ),
     });
-    const second = await drain(disallowed.runTurn({ threadId: "thr_imp", input: MATH_QUERY }));
+    const second = await drain(disallowed.runTurn({
+      threadId: "thr_imp",
+      input: MATH_QUERY,
+      flags: { ...DEFAULT_EXPERIMENT_FLAGS, agenticTools: false },
+    }));
     expect(second.result.status).toBe("completed");
     expect(calls).toHaveLength(0);
     expect(second.result.attempts[0]!.reason).toContain("disallowed modules: os");
@@ -1031,7 +1042,11 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
       router: fixedRouter({ taskType: "math_data", needsCodeSandbox: true, effort: "grounded" }),
       streamExecutor: scriptedExecutor({ draft: () => "Answer." }, []),
     });
-    const third = await drain(noSandbox.runTurn({ threadId: "thr_nosbx", input: MATH_QUERY }));
+    const third = await drain(noSandbox.runTurn({
+      threadId: "thr_nosbx",
+      input: MATH_QUERY,
+      flags: { ...DEFAULT_EXPERIMENT_FLAGS, agenticTools: false },
+    }));
     expect(third.result.status).toBe("completed");
     expect(third.result.attempts[0]).toMatchObject({ subsystem: "sandbox", outcome: "skipped" });
   });
@@ -1041,6 +1056,7 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
     const calls: TurnSandboxRequest[] = [];
     const repairText = "```ts\nfunction stopOnce() { /* fixed */ }\n```\nFixed the duplicate stop race.";
     const engine = new TurnEngine({
+      defaultFlags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: true },
       gateway: createFakeGateway(),
       router: fixedRouter({ taskType: "debugging", answerShape: "code_first", needsCodeSandbox: true }),
       sandbox: fakeSandbox(
@@ -1096,6 +1112,7 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
       const seen: Array<{ kind: string; req: ModelStreamRequest }> = [];
       let criticCalls = 0;
       const engine = new TurnEngine({
+        defaultFlags: { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: true },
         gateway: createFakeGateway(),
         router: fixedRouter({ taskType: "debugging", effort: "grounded", answerShape: "code_first", needsCodeSandbox: true }),
         sandbox: fakeSandbox(async () => ({
@@ -1216,6 +1233,51 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
     ).resolves.toBe("Answer");
   });
 
+  test("Auto executes a native code tool and resumes with the result and cumulative usage", async () => {
+    const finish = (reason: "tool-calls" | "stop") => ({
+      type: "finish" as const,
+      finishReason: { unified: reason, raw: reason },
+      usage: {
+        inputTokens: { total: 5, noCache: 5, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: 2, text: 2, reasoning: undefined },
+      },
+    });
+    const model = new MockLanguageModelV4({
+      doStream: [
+        { stream: convertArrayToReadableStream([
+          { type: "tool-call" as const, toolCallId: "calculation", toolName: "run_code",
+            input: JSON.stringify({ language: "python", code: "print(6 * 7)" }) },
+          finish("tool-calls"),
+        ]) },
+        { stream: convertArrayToReadableStream([
+          { type: "text-start" as const, id: "answer" },
+          { type: "text-delta" as const, id: "answer", delta: "42" },
+          { type: "text-end" as const, id: "answer" },
+          finish("stop"),
+        ]) },
+      ],
+    });
+    const gateway = createFakeGateway();
+    const resolve = gateway.resolveChatModel;
+    gateway.resolveChatModel = (id, options) => ({ ...resolve(id, options), model });
+    const calls: TurnSandboxRequest[] = [];
+    const engine = new TurnEngine({
+      gateway,
+      router: fixedRouter({ effort: "grounded", taskType: "math_data", needsCodeSandbox: true }),
+      sandbox: fakeSandbox(async () => ({ stdout: "42", stderr: "", exitCode: 0, artifacts: [] }), calls),
+    });
+    const { events, result } = await drain(engine.runTurn({
+      threadId: "native-code", modelId: "auto", input: "Multiply 6 by 7.",
+    }));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.networkEnabled).toBe(false);
+    expect(model.doStreamCalls).toHaveLength(2);
+    expect(model.doStreamCalls[1]?.prompt.at(-1)?.role).toBe("tool");
+    expect(events.some((event) => event.type === "item/started" && event.itemKind === "codeExecution")).toBe(true);
+    expect(result.assistantText).toBe("42");
+    expect(result.usage?.totalTokens).toBe(14);
+  });
+
   test("extracts the first JSON object across preambles, fences, and braces inside strings", () => {
     expect(extractFirstJsonObject('Sure. {"a": "x } y", "b": {"c": 1}} trailing {"z": 2}')).toEqual({ a: "x } y", b: { c: 1 } });
     expect(extractFirstJsonObject('```json\n{"pass": true}\n```')).toEqual({ pass: true });
@@ -1226,5 +1288,1014 @@ describe("@anvil/engine M4 verification, sandbox, and artifacts", () => {
     expect(deriveAnswerChecklist("Why is the sky blue?", { sourceCount: 0, hasSandboxResult: false })).toEqual([]);
     expect(extractCodeFromModelOutput("```python\nprint(1)\nprint(2")).toBe("print(1)\nprint(2");
     expect(extractCodeFromModelOutput("Sure:\n```py\nx = 1\n```\ndone")).toBe("x = 1");
+  });
+
+  test("explicit model selection uses all native tools (web_search, fetch_page, run_code, search_memory) and emits clean work summaries", async () => {
+    const finish = (reason: "tool-calls" | "stop") => ({
+      type: "finish" as const,
+      finishReason: { unified: reason, raw: reason },
+      usage: {
+        inputTokens: { total: 4, noCache: 4, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: 2, text: 2, reasoning: undefined },
+      },
+    });
+    const store = new InMemoryStore();
+    store.insertFact({
+      id: "fact_editor",
+      userId: "u_explicit",
+      bucket: "SAVED_MEMORY",
+      entity: "primary_editor",
+      statement: "User prefers Neovim for TypeScript.",
+      confidence: 0.95,
+      validFrom: "2026-11-01T00:00:00.000Z",
+      validTo: null,
+      supersededById: null,
+      sourceTurnId: null,
+      pinned: false,
+    });
+    const memory = createMemoryCurator({ store });
+
+    const model = new MockLanguageModelV4({
+      doStream: [
+        {
+          stream: convertArrayToReadableStream([
+            { type: "reasoning-start" as const, id: "r1" },
+            { type: "reasoning-delta" as const, id: "r1", delta: "Checking tools." },
+            { type: "reasoning-end" as const, id: "r1" },
+            {
+              type: "tool-call" as const,
+              toolCallId: "tc_mem",
+              toolName: "search_memory",
+              input: JSON.stringify({ query: "editor preference" }),
+            },
+            {
+              type: "tool-call" as const,
+              toolCallId: "tc_search",
+              toolName: "web_search",
+              input: JSON.stringify({ queries: ["bun 1.4"] }),
+            },
+            {
+              type: "tool-call" as const,
+              toolCallId: "tc_code",
+              toolName: "run_code",
+              input: JSON.stringify({ language: "python", code: "print(21 * 2)" }),
+            },
+            finish("tool-calls"),
+          ]),
+        },
+        {
+          stream: convertArrayToReadableStream([
+            { type: "text-start" as const, id: "t1" },
+            { type: "text-delta" as const, id: "t1", delta: "Neovim works great with Bun [1] and 42." },
+            { type: "text-end" as const, id: "t1" },
+            finish("stop"),
+          ]),
+        },
+      ],
+    });
+
+    const gateway = createFakeGateway();
+    const resolve = gateway.resolveChatModel;
+    gateway.resolveChatModel = (id, options) => ({ ...resolve(id, options), model });
+
+    const engine = new TurnEngine({
+      gateway,
+      router: fixedRouter({ effort: "grounded", taskType: "coding", memoryDepth: "none" }),
+      memory,
+      researcher: {
+        providerName: "stub-search",
+        async research() {
+          return {
+            sources: [
+              {
+                source: {
+                  id: 1,
+                  url: "https://bun.com/docs/v1.4",
+                  title: "Bun 1.4 Docs",
+                  domain: "bun.com",
+                  snippet: "Bun 1.4 notes",
+                  extractedChars: 50,
+                  kind: "web",
+                },
+                markdown: "Bun 1.4 supports isolated installs.",
+              },
+            ],
+            attempts: [],
+            evidencePromptBlock: "",
+          };
+        },
+        async fetchPage(url) {
+          return {
+            source: {
+              id: 1,
+              url,
+              title: "Fetched Page",
+              domain: "bun.com",
+              snippet: "Fetched",
+              extractedChars: 20,
+              kind: "web",
+            },
+            markdown: "Fetched content",
+          };
+        },
+      },
+      sandbox: fakeSandbox(async () => ({ stdout: "42\n", stderr: "", exitCode: 0, artifacts: [] })),
+    });
+
+    const { events, result } = await drain(
+      engine.runTurn({
+        threadId: "thr_explicit_tools",
+        userId: "u_explicit",
+        modelId: "github-copilot/gpt-6.1-terra",
+        input: "Check my editor, search bun 1.4, and compute 21*2.",
+      }),
+    );
+
+    expect(result.status).toBe("completed");
+    expect(result.modelId).toBe("github-copilot/gpt-6.1-terra");
+    // Explicit model receives all 4 tools in step 1
+    const toolNames = (model.doStreamCalls[0]?.tools ?? []).map((t) => t.name).sort();
+    expect(toolNames).toEqual(["fetch_page", "run_code", "search_memory", "web_search"]);
+    expect(result.memoryCitations.some((c) => c.summary.includes("Neovim"))).toBe(true);
+    expect(events.some((e) => e.type === "memory/applied")).toBe(true);
+    expect(result.assistantText).toBe("Neovim works great with Bun [1] and 42.");
+
+    // Work items must not contain raw JSON dumps and must close open reasoning before starting
+    const toolOutputs = events
+      .filter((e): e is Extract<TurnEvent, { type: "item/toolOutput/delta" }> => e.type === "item/toolOutput/delta")
+      .map((e) => e.delta)
+      .join("");
+    expect(toolOutputs).toContain("Found 1 source");
+    expect(toolOutputs).toContain("Exit 0");
+    expect(toolOutputs).not.toContain('"excerpt":');
+    const firstReasoningStart = events.findIndex((e) => e.type === "item/started" && e.itemKind === "reasoningSummary");
+    const firstToolStart = events.findIndex((e) => e.type === "item/started" && (e.itemKind === "toolCall" || e.itemKind === "webSearch" || e.itemKind === "codeExecution"));
+    const firstCompleted = events.findIndex((e) => e.type === "item/completed");
+    expect(firstReasoningStart).toBeGreaterThanOrEqual(0);
+    expect(firstCompleted).toBeGreaterThan(firstReasoningStart);
+    expect(firstCompleted).toBeLessThan(firstToolStart);
+  });
+
+  test("parallel tool calls within a single step all succeed without tripping the tool budget", async () => {
+    const finish = (reason: "tool-calls" | "stop") => ({
+      type: "finish" as const,
+      finishReason: { unified: reason, raw: reason },
+      usage: {
+        inputTokens: { total: 4, noCache: 4, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: 2, text: 2, reasoning: undefined },
+      },
+    });
+    const model = new MockLanguageModelV4({
+      doStream: [
+        {
+          stream: convertArrayToReadableStream([
+            { type: "tool-call" as const, toolCallId: "c1", toolName: "run_code", input: JSON.stringify({ language: "python", code: "print(1)" }) },
+            { type: "tool-call" as const, toolCallId: "c2", toolName: "run_code", input: JSON.stringify({ language: "python", code: "print(2)" }) },
+            { type: "tool-call" as const, toolCallId: "c3", toolName: "run_code", input: JSON.stringify({ language: "python", code: "print(3)" }) },
+            { type: "tool-call" as const, toolCallId: "c4", toolName: "run_code", input: JSON.stringify({ language: "python", code: "print(4)" }) },
+            { type: "tool-call" as const, toolCallId: "c5", toolName: "run_code", input: JSON.stringify({ language: "python", code: "print(5)" }) },
+            finish("tool-calls"),
+          ]),
+        },
+        {
+          stream: convertArrayToReadableStream([
+            { type: "text-start" as const, id: "t" },
+            { type: "text-delta" as const, id: "t", delta: "All 5 parallel calls succeeded." },
+            { type: "text-end" as const, id: "t" },
+            finish("stop"),
+          ]),
+        },
+      ],
+    });
+
+    const gateway = createFakeGateway();
+    const resolve = gateway.resolveChatModel;
+    gateway.resolveChatModel = (id, options) => ({ ...resolve(id, options), model });
+    const sandboxCalls: TurnSandboxRequest[] = [];
+    const engine = new TurnEngine({
+      gateway,
+      router: fixedRouter({ effort: "grounded", taskType: "math_data", needsCodeSandbox: true }),
+      sandbox: fakeSandbox(async (req) => ({ stdout: req.code, stderr: "", exitCode: 0, artifacts: [] }), sandboxCalls),
+    });
+
+    const { result } = await drain(
+      engine.runTurn({
+        threadId: "thr_parallel_tools",
+        modelId: "opencode-go/deepseek-v4.1-flash",
+        input: "Run 5 calculations in parallel.",
+      }),
+    );
+
+    expect(result.status).toBe("completed");
+    expect(sandboxCalls).toHaveLength(5);
+    expect(result.assistantText).toBe("All 5 parallel calls succeeded.");
+    const toolStepMsg = model.doStreamCalls[1]?.prompt.at(-1);
+    expect(toolStepMsg?.role).toBe("tool");
+    expect(JSON.stringify(toolStepMsg)).not.toContain("reached its tool");
+  });
+
+  test("fetch_page dynamically registers SourceRecord [1] and CitationStreamFilter validates [1] while stripping [99]", async () => {
+    const finish = (reason: "tool-calls" | "stop") => ({
+      type: "finish" as const,
+      finishReason: { unified: reason, raw: reason },
+      usage: {
+        inputTokens: { total: 4, noCache: 4, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: 2, text: 2, reasoning: undefined },
+      },
+    });
+    const model = new MockLanguageModelV4({
+      doStream: [
+        {
+          stream: convertArrayToReadableStream([
+            {
+              type: "tool-call" as const,
+              toolCallId: "fp_1",
+              toolName: "fetch_page",
+              input: JSON.stringify({ url: "https://bun.com/blog/bun-v1.4", focusQuery: "isolated installs" }),
+            },
+            finish("tool-calls"),
+          ]),
+        },
+        {
+          stream: convertArrayToReadableStream([
+            { type: "text-start" as const, id: "t" },
+            { type: "text-delta" as const, id: "t", delta: "Bun 1.4 added isolated installs [" },
+            { type: "text-delta" as const, id: "t", delta: "1][" },
+            { type: "text-delta" as const, id: "t", delta: "99] cleanly." },
+            { type: "text-end" as const, id: "t" },
+            finish("stop"),
+          ]),
+        },
+      ],
+    });
+
+    const gateway = createFakeGateway();
+    const resolve = gateway.resolveChatModel;
+    gateway.resolveChatModel = (id, options) => ({ ...resolve(id, options), model });
+
+    const engine = new TurnEngine({
+      gateway,
+      router: fixedRouter({ effort: "grounded", taskType: "current_events" }),
+      pageExtractor: {
+        async extract(url) {
+          return {
+            url,
+            title: "Bun 1.4 Blog",
+            domain: "bun.com",
+            markdown: "Isolated installs prevent phantom dependencies.",
+            snippet: "Isolated installs",
+            extractedChars: 48,
+          };
+        },
+      },
+    });
+
+    const { events, result } = await drain(
+      engine.runTurn({
+        threadId: "thr_fetch_page",
+        modelId: "github-copilot/gpt-6.1-terra",
+        input: "Read https://bun.com/blog/bun-v1.4 about isolated installs.",
+      }),
+    );
+
+    expect(result.status).toBe("completed");
+    expect(result.sources).toHaveLength(1);
+    expect(result.sources[0]?.id).toBe(1);
+    expect(result.sources[0]?.url).toBe("https://bun.com/blog/bun-v1.4");
+    expect(events.some((e) => e.type === "source/registered" && e.source.id === 1)).toBe(true);
+    expect(result.assistantText).toBe("Bun 1.4 added isolated installs [1] cleanly.");
+  });
+
+  test("Auto mode escalates deep turns to github-copilot/gpt-6.1-terra when Copilot is connected and falls back to opencode-go/kimi-k3.1-pro when disconnected", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anvil-esc-"));
+    try {
+      const dummyStream: ModelStreamExecutor = () => ({
+        chunks: (async function* (): AsyncIterable<ModelStreamChunk> {
+          yield { type: "text-delta", text: "Deep answer." };
+        })(),
+        async getUsage() {
+          return { inputTokens: 1, outputTokens: 1, reasoningTokens: 0, cachedInputTokens: 0, totalTokens: 2 };
+        },
+      });
+
+      const connectedGateway = createModelGateway({
+        openCodeGo: { apiKey: "test-key", baseUrl: "http://127.0.0.1:1" },
+        env: { GITHUB_COPILOT_TOKEN: "gho_connected", ANVIL_AUTH_FILE: join(dir, "a.json") },
+      });
+      const connectedEngine = new TurnEngine({
+        gateway: connectedGateway,
+        router: fixedRouter({ effort: "deep", taskType: "deep_research" }),
+        streamExecutor: dummyStream,
+      });
+      const connectedRun = await drain(
+        connectedEngine.runTurn({
+          threadId: "thr_esc_on",
+          modelId: "auto",
+          input: "Deep architectural comparison.",
+          flags: { ...DEFAULT_EXPERIMENT_FLAGS, agenticTools: false },
+        }),
+      );
+      expect(connectedRun.result.modelId).toBe("github-copilot/gpt-6.1-terra");
+      const connectedStarted = connectedRun.events.find((e) => e.type === "turn/started");
+      expect(connectedStarted).toMatchObject({
+        type: "turn/started",
+        resolvedModelId: "github-copilot/gpt-6.1-terra",
+        escalatedFromModelId: "opencode-go/deepseek-v4.1-flash",
+      });
+
+      const disconnectedGateway = createModelGateway({
+        openCodeGo: { apiKey: "test-key", baseUrl: "http://127.0.0.1:1" },
+        env: { ANVIL_AUTH_FILE: join(dir, "missing.json") },
+      });
+      const disconnectedEngine = new TurnEngine({
+        gateway: disconnectedGateway,
+        router: fixedRouter({ effort: "deep", taskType: "deep_research" }),
+        streamExecutor: dummyStream,
+      });
+      const disconnectedRun = await drain(
+        disconnectedEngine.runTurn({
+          threadId: "thr_esc_off",
+          modelId: "auto",
+          input: "Deep architectural comparison.",
+          flags: { ...DEFAULT_EXPERIMENT_FLAGS, agenticTools: false },
+        }),
+      );
+      expect(disconnectedRun.result.modelId).toBe("opencode-go/kimi-k3.1-pro");
+      const disconnectedStarted = disconnectedRun.events.find((e) => e.type === "turn/started");
+      expect(disconnectedStarted).toMatchObject({
+        type: "turn/started",
+        resolvedModelId: "opencode-go/kimi-k3.1-pro",
+        escalatedFromModelId: "opencode-go/deepseek-v4.1-flash",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("vision auto-routing escalates vision:false models for image attachments and sends AI SDK v7 file parts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anvil-vision-"));
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const finish = () => ({
+      type: "finish" as const,
+      finishReason: { unified: "stop" as const, raw: "stop" },
+      usage: {
+        inputTokens: { total: 4, noCache: 4, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: 2, text: 2, reasoning: undefined },
+      },
+    });
+
+    try {
+      // 1. Copilot connected -> escalates from vision:false model to github-copilot/gpt-6.1-terra
+      const copilotModel = new MockLanguageModelV4({
+        doStream: async () => ({
+          stream: convertArrayToReadableStream([
+            { type: "text-start" as const, id: "t1" },
+            { type: "text-delta" as const, id: "t1", delta: "Screenshot shows a chart." },
+            { type: "text-end" as const, id: "t1" },
+            finish(),
+          ]),
+        }),
+      });
+      const connectedGateway = createModelGateway({
+        openCodeGo: { apiKey: "test-key", baseUrl: "http://127.0.0.1:1" },
+        env: { GITHUB_COPILOT_TOKEN: "gho_connected", ANVIL_AUTH_FILE: join(dir, "a.json") },
+      });
+      const origResolve1 = connectedGateway.resolveChatModel;
+      connectedGateway.resolveChatModel = (id, opts) => ({
+        ...origResolve1(id, opts),
+        model: copilotModel,
+      });
+
+      const connectedEngine = new TurnEngine({
+        gateway: connectedGateway,
+        router: fixedRouter({ effort: "instant", taskType: "quick_fact" }),
+      });
+      const connectedRun = await drain(
+        connectedEngine.runTurn({
+          threadId: "thr_vision_copilot",
+          modelId: "opencode-go/deepseek-v4.1-flash",
+          input: "What is in this screenshot?",
+          history: [{ role: "user", content: "Earlier text question" }, { role: "assistant", content: "Earlier text answer" }],
+          attachments: [
+            {
+              id: "att_img_1",
+              filename: "screen.png",
+              mimeType: "image/png",
+              kind: "image",
+              data: pngBytes,
+            },
+          ],
+        }),
+      );
+      expect(connectedRun.result.status).toBe("completed");
+      expect(connectedRun.result.modelId).toBe("github-copilot/gpt-6.1-terra");
+      expect(connectedRun.events.find((e) => e.type === "turn/started")).toMatchObject({
+        type: "turn/started",
+        resolvedModelId: "github-copilot/gpt-6.1-terra",
+        escalatedFromModelId: "opencode-go/deepseek-v4.1-flash",
+      });
+
+      // Verify AI SDK v7 prompt keeps prior history as text and sends { type: "file", mediaType: "image/png", data } on current turn
+      const prompt = copilotModel.doStreamCalls[0]?.prompt ?? [];
+      const userMsgs = prompt.filter((m) => m.role === "user");
+      expect(userMsgs).toHaveLength(2);
+      expect(userMsgs[0]!.content).toEqual([{ type: "text", text: "Earlier text question" }]);
+      const currentParts = userMsgs[1]!.content as Array<{
+        type: string;
+        mediaType?: string;
+        data?: Uint8Array | { type: string; data: Uint8Array };
+        text?: string;
+      }>;
+      expect(currentParts.some((p) => p.type === "text" && p.text === "What is in this screenshot?")).toBe(true);
+      const filePart = currentParts.find((p) => p.type === "file");
+      expect(filePart).toBeDefined();
+      expect(filePart?.mediaType).toBe("image/png");
+      const rawFileData =
+        filePart?.data instanceof Uint8Array
+          ? filePart.data
+          : filePart?.data?.data;
+      expect(rawFileData).toBeInstanceOf(Uint8Array);
+      expect(Array.from(rawFileData!)).toEqual(Array.from(pngBytes));
+
+      // 2. Copilot disconnected -> falls back to opencode-go/kimi-k3.1-pro
+      const kimiModel = new MockLanguageModelV4({
+        doStream: async () => ({
+          stream: convertArrayToReadableStream([
+            { type: "text-start" as const, id: "t2" },
+            { type: "text-delta" as const, id: "t2", delta: "Kimi vision answer." },
+            { type: "text-end" as const, id: "t2" },
+            finish(),
+          ]),
+        }),
+      });
+      const disconnectedGateway = createModelGateway({
+        openCodeGo: { apiKey: "test-key", baseUrl: "http://127.0.0.1:1" },
+        env: { ANVIL_AUTH_FILE: join(dir, "missing.json") },
+      });
+      const origResolve2 = disconnectedGateway.resolveChatModel;
+      disconnectedGateway.resolveChatModel = (id, opts) => ({
+        ...origResolve2(id, opts),
+        model: kimiModel,
+      });
+
+      const disconnectedEngine = new TurnEngine({
+        gateway: disconnectedGateway,
+        router: fixedRouter({ effort: "instant", taskType: "quick_fact" }),
+      });
+      const disconnectedRun = await drain(
+        disconnectedEngine.runTurn({
+          threadId: "thr_vision_kimi",
+          modelId: "opencode-go/deepseek-v4.1-flash",
+          input: "Describe this image.",
+          attachments: [
+            {
+              id: "att_img_2",
+              filename: "photo.png",
+              mimeType: "image/png",
+              kind: "image",
+              data: pngBytes,
+            },
+          ],
+        }),
+      );
+      expect(disconnectedRun.result.status).toBe("completed");
+      expect(disconnectedRun.result.modelId).toBe("opencode-go/kimi-k3.1-pro");
+      expect(disconnectedRun.events.find((e) => e.type === "turn/started")).toMatchObject({
+        type: "turn/started",
+        resolvedModelId: "opencode-go/kimi-k3.1-pro",
+        escalatedFromModelId: "opencode-go/deepseek-v4.1-flash",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("CSV attachment mounts at /work/sales.csv in real LocalWasmSandbox, upgrades instant to grounded, and returns exact sum", async () => {
+    const csvRows = [
+      "item,revenue",
+      ...Array.from({ length: 50 }, (_, i) => `sku_${i + 1},${(i + 1) * 10}`),
+    ].join("\n") + "\n";
+    // Sum of 10 * (1 + 2 + ... + 50) = 10 * 1275 = 12750
+    const finish = (reason: "tool-calls" | "stop") => ({
+      type: "finish" as const,
+      finishReason: { unified: reason, raw: reason },
+      usage: {
+        inputTokens: { total: 4, noCache: 4, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: 2, text: 2, reasoning: undefined },
+      },
+    });
+
+    const model = new MockLanguageModelV4({
+      doStream: [
+        {
+          stream: convertArrayToReadableStream([
+            {
+              type: "tool-call" as const,
+              toolCallId: "tc_csv_sum",
+              toolName: "run_code",
+              input: JSON.stringify({
+                language: "python",
+                code: [
+                  "import csv",
+                  "with open('/work/sales.csv', 'r', encoding='utf-8') as f:",
+                  "    total = sum(int(row['revenue']) for row in csv.DictReader(f))",
+                  "print(f'SUM={total}')",
+                ].join("\n"),
+              }),
+            },
+            finish("tool-calls"),
+          ]),
+        },
+        {
+          stream: convertArrayToReadableStream([
+            { type: "text-start" as const, id: "t1" },
+            { type: "text-delta" as const, id: "t1", delta: "The total revenue is 12750." },
+            { type: "text-end" as const, id: "t1" },
+            finish("stop"),
+          ]),
+        },
+      ],
+    });
+
+    const gateway = createFakeGateway();
+    const origResolve = gateway.resolveChatModel;
+    gateway.resolveChatModel = (id, opts) => ({ ...origResolve(id, opts), model });
+
+    const sandbox = createLocalWasmSandbox();
+    try {
+      const engine = new TurnEngine({
+        gateway,
+        router: fixedRouter({ effort: "instant", taskType: "quick_fact" }),
+        sandbox,
+      });
+
+      const { events, result } = await drain(
+        engine.runTurn({
+          threadId: "thr_csv_wasm",
+          modelId: "opencode-go/deepseek-v4.1-flash",
+          input: "Sum the revenue column in sales.csv.",
+          attachments: [
+            {
+              id: "att_csv_1",
+              filename: "../../sales.csv",
+              mimeType: "text/csv",
+              kind: "csv",
+              data: new TextEncoder().encode(csvRows),
+            },
+          ],
+        }),
+      );
+
+      expect(result.status).toBe("completed");
+      // Effort upgraded from instant -> grounded so run_code is active
+      expect(result.route.effort).toBe("grounded");
+      expect(events.some((e) => e.type === "item/toolOutput/delta" && e.delta.includes("SUM=12750"))).toBe(true);
+      // Verify step 1 system prompt includes the 40-line preview + /work/sales.csv mount note
+      const step1System = model.doStreamCalls[0]?.prompt.find((m) => m.role === "system")?.content;
+      expect(typeof step1System === "string" ? step1System : "").toContain("/work/sales.csv");
+      expect(typeof step1System === "string" ? step1System : "").toContain("51 lines (50 data rows)");
+      expect(typeof step1System === "string" ? step1System : "").toContain("sku_39,390");
+      expect(typeof step1System === "string" ? step1System : "").not.toContain("sku_45,450");
+      // Verify real LocalWasmSandbox tool output reached step 2 prompt
+      const toolMsg = model.doStreamCalls[1]?.prompt.at(-1);
+      expect(toolMsg?.role).toBe("tool");
+      expect(JSON.stringify(toolMsg)).toContain("SUM=12750");
+      expect(result.assistantText).toBe("The total revenue is 12750.");
+    } finally {
+      sandbox.dispose();
+    }
+  }, 60_000);
+
+  test("PDF attachment registers kind:'file' SourceRecord [1] and CitationStreamFilter validates [1] while stripping [99]", async () => {
+    const gateway = createFakeGateway();
+    const engine = new TurnEngine({
+      gateway,
+      router: fixedRouter({ effort: "instant", taskType: "quick_fact" }),
+      streamExecutor: (req) => {
+        expect(req.system).toContain("[1] report.pdf (PDF attachment)");
+        expect(req.system).toContain("Operating margin rose to 24.5% in Q3.");
+        return {
+          chunks: (async function* (): AsyncIterable<ModelStreamChunk> {
+            yield { type: "text-delta", text: "Operating margin reached 24.5% in Q3 [1][99]." };
+          })(),
+          async getUsage() {
+            return { inputTokens: 10, outputTokens: 8, reasoningTokens: 0, cachedInputTokens: 0, totalTokens: 18 };
+          },
+        };
+      },
+    });
+
+    const { events, result } = await drain(
+      engine.runTurn({
+        threadId: "thr_pdf_cite",
+        modelId: "opencode-go/deepseek-v4.1-flash",
+        input: "What was the Q3 operating margin?",
+        attachments: [
+          {
+            id: "att_pdf_42",
+            filename: "report.pdf",
+            mimeType: "application/pdf",
+            kind: "pdf",
+            data: new Uint8Array([0x25, 0x50, 0x44, 0x46]),
+            extractedText: "[Page 1]\nOperating margin rose to 24.5% in Q3.",
+          },
+        ],
+      }),
+    );
+
+    expect(result.status).toBe("completed");
+    expect(result.sources).toHaveLength(1);
+    expect(result.sources[0]).toMatchObject({
+      id: 1,
+      url: "anvil://attachment/att_pdf_42",
+      title: "report.pdf",
+      domain: "attachment",
+      kind: "file",
+    });
+    expect(events.some((e) => e.type === "source/registered" && e.source.id === 1 && e.source.kind === "file")).toBe(true);
+    expect(result.assistantText).toBe("Operating margin reached 24.5% in Q3 [1].");
+  });
+
+  test("executes read-only MCP tool without approval and handles approve, deny, always_allow_session, and interrupt on mutating MCP tool", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anvil-mcp-engine-"));
+    const configPath = join(dir, "mcp.json");
+    const fixturePath = join(
+      import.meta.dir,
+      "..",
+      "..",
+      "tools",
+      "test",
+      "fixtures",
+      "mcp-echo-server.ts",
+    );
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        servers: {
+          notes: {
+            transport: "stdio",
+            command: process.execPath,
+            args: ["run", fixturePath],
+            env: { MCP_INITIAL_NOTE: "seed-note-v1" },
+            enabled: true,
+            trust: "ask",
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const finish = (reason: "tool-calls" | "stop") => ({
+      type: "finish" as const,
+      finishReason: { unified: reason, raw: reason },
+      usage: {
+        inputTokens: { total: 4, noCache: 4, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: 2, text: 2, reasoning: undefined },
+      },
+    });
+
+    const mcp = new McpManager({ configPath });
+    try {
+      await mcp.initialize();
+
+      // 1. Read-only tool runs automatically without approval prompt
+      {
+        const model = new MockLanguageModelV4({
+          doStream: [
+            {
+              stream: convertArrayToReadableStream([
+                {
+                  type: "tool-call" as const,
+                  toolCallId: "tc_read_1",
+                  toolName: "mcp__notes__read_note",
+                  input: JSON.stringify({}),
+                },
+                finish("tool-calls"),
+              ]),
+            },
+            {
+              stream: convertArrayToReadableStream([
+                { type: "text-start" as const, id: "t1" },
+                { type: "text-delta" as const, id: "t1", delta: "Note is seed-note-v1." },
+                { type: "text-end" as const, id: "t1" },
+                finish("stop"),
+              ]),
+            },
+          ],
+        });
+        const gateway = createFakeGateway();
+        const origResolve = gateway.resolveChatModel;
+        gateway.resolveChatModel = (id, opts) => ({ ...origResolve(id, opts), model });
+
+        const engine = new TurnEngine({
+          gateway,
+          router: fixedRouter({ effort: "instant", taskType: "quick_fact" }),
+          mcp,
+        });
+        const { events, result } = await drain(
+          engine.runTurn({
+            threadId: "thr_mcp_read",
+            modelId: "opencode-go/deepseek-v4.1-flash",
+            input: "Use MCP notes read_note to read my note.",
+          }),
+        );
+        expect(result.status).toBe("completed");
+        expect(events.some((e) => e.type === "tool/approvalRequired")).toBe(false);
+        expect(result.attempts.some((a) => a.subsystem === "mcp" && a.outcome === "succeeded")).toBe(true);
+        const toolMsg = model.doStreamCalls[1]?.prompt.at(-1);
+        expect(JSON.stringify(toolMsg)).toContain("seed-note-v1");
+      }
+
+      // 2. Mutating tool pauses on tool/approvalRequired -> approve path succeeds
+      {
+        const model = new MockLanguageModelV4({
+          doStream: [
+            {
+              stream: convertArrayToReadableStream([
+                {
+                  type: "tool-call" as const,
+                  toolCallId: "tc_write_approve",
+                  toolName: "mcp__notes__write_note",
+                  input: JSON.stringify({ content: "approved-note-v2" }),
+                },
+                finish("tool-calls"),
+              ]),
+            },
+            {
+              stream: convertArrayToReadableStream([
+                { type: "text-start" as const, id: "t2" },
+                { type: "text-delta" as const, id: "t2", delta: "Updated note." },
+                { type: "text-end" as const, id: "t2" },
+                finish("stop"),
+              ]),
+            },
+          ],
+        });
+        const gateway = createFakeGateway();
+        const origResolve = gateway.resolveChatModel;
+        gateway.resolveChatModel = (id, opts) => ({ ...origResolve(id, opts), model });
+
+        const engine = new TurnEngine({
+          gateway,
+          router: fixedRouter({ effort: "grounded", taskType: "general" }),
+          mcp,
+        });
+        const handle = engine.runTurn({
+          threadId: "thr_mcp_approve",
+          modelId: "opencode-go/deepseek-v4.1-flash",
+          input: "Write a note via mcp.",
+        });
+        const events: TurnEvent[] = [];
+        for await (const ev of handle.events) {
+          events.push(ev);
+          if (ev.type === "tool/approvalRequired") {
+            expect(ev.server).toBe("notes");
+            expect(ev.toolName).toBe("write_note");
+            expect(ev.argsPreview).toContain("approved-note-v2");
+            expect(engine.resolveToolApproval(ev.threadId, ev.approvalId, "approve")).toBe(true);
+          }
+        }
+        const result = await handle.done;
+        expect(result.status).toBe("completed");
+        expect(events.some((e) => e.type === "tool/approvalResolved" && e.decision === "approve")).toBe(true);
+        const noteAfter = await mcp.callTool({ server: "notes", toolName: "read_note", args: {} });
+        expect(noteAfter.text).toBe("approved-note-v2");
+      }
+
+      // 3. Mutating tool -> deny path degrades cleanly without failing turn
+      {
+        const model = new MockLanguageModelV4({
+          doStream: [
+            {
+              stream: convertArrayToReadableStream([
+                {
+                  type: "tool-call" as const,
+                  toolCallId: "tc_write_deny",
+                  toolName: "mcp__notes__write_note",
+                  input: JSON.stringify({ content: "should-not-write" }),
+                },
+                finish("tool-calls"),
+              ]),
+            },
+            {
+              stream: convertArrayToReadableStream([
+                { type: "text-start" as const, id: "t3" },
+                { type: "text-delta" as const, id: "t3", delta: "Skipped writing note." },
+                { type: "text-end" as const, id: "t3" },
+                finish("stop"),
+              ]),
+            },
+          ],
+        });
+        const gateway = createFakeGateway();
+        const origResolve = gateway.resolveChatModel;
+        gateway.resolveChatModel = (id, opts) => ({ ...origResolve(id, opts), model });
+
+        const engine = new TurnEngine({
+          gateway,
+          router: fixedRouter({ effort: "grounded", taskType: "general" }),
+          mcp,
+        });
+        const handle = engine.runTurn({
+          threadId: "thr_mcp_deny",
+          modelId: "opencode-go/deepseek-v4.1-flash",
+          input: "Write a note via mcp.",
+        });
+        const events: TurnEvent[] = [];
+        for await (const ev of handle.events) {
+          events.push(ev);
+          if (ev.type === "tool/approvalRequired") {
+            expect(engine.resolveToolApproval(ev.threadId, ev.approvalId, "deny")).toBe(true);
+          }
+        }
+        const result = await handle.done;
+        expect(result.status).toBe("completed");
+        expect(events.some((e) => e.type === "tool/approvalResolved" && e.decision === "deny")).toBe(true);
+        expect(result.attempts.some((a) => a.subsystem === "mcp" && a.outcome === "skipped")).toBe(true);
+        const toolMsg = model.doStreamCalls[1]?.prompt.at(-1);
+        expect(JSON.stringify(toolMsg)).toContain("User denied MCP tool execution");
+        const noteAfter = await mcp.callTool({ server: "notes", toolName: "read_note", args: {} });
+        expect(noteAfter.text).toBe("approved-note-v2");
+      }
+
+      // 4. always_allow_session skips approval on second call in same thread
+      {
+        const model = new MockLanguageModelV4({
+          doStream: [
+            {
+              stream: convertArrayToReadableStream([
+                {
+                  type: "tool-call" as const,
+                  toolCallId: "tc_write_always_1",
+                  toolName: "mcp__notes__write_note",
+                  input: JSON.stringify({ content: "session-allowed-1" }),
+                },
+                finish("tool-calls"),
+              ]),
+            },
+            {
+              stream: convertArrayToReadableStream([
+                {
+                  type: "tool-call" as const,
+                  toolCallId: "tc_write_always_2",
+                  toolName: "mcp__notes__write_note",
+                  input: JSON.stringify({ content: "session-allowed-2" }),
+                },
+                finish("tool-calls"),
+              ]),
+            },
+            {
+              stream: convertArrayToReadableStream([
+                { type: "text-start" as const, id: "t4" },
+                { type: "text-delta" as const, id: "t4", delta: "Both writes finished." },
+                { type: "text-end" as const, id: "t4" },
+                finish("stop"),
+              ]),
+            },
+          ],
+        });
+        const gateway = createFakeGateway();
+        const origResolve = gateway.resolveChatModel;
+        gateway.resolveChatModel = (id, opts) => ({ ...origResolve(id, opts), model });
+
+        const engine = new TurnEngine({
+          gateway,
+          router: fixedRouter({ effort: "grounded", taskType: "general" }),
+          mcp,
+        });
+        const handle = engine.runTurn({
+          threadId: "thr_mcp_session",
+          modelId: "opencode-go/deepseek-v4.1-flash",
+          input: "Write two notes via mcp.",
+        });
+        const approvalEvents: TurnEvent[] = [];
+        for await (const ev of handle.events) {
+          if (ev.type === "tool/approvalRequired") {
+            approvalEvents.push(ev);
+            engine.resolveToolApproval(ev.threadId, ev.approvalId, "always_allow_session");
+          }
+        }
+        const result = await handle.done;
+        expect(result.status).toBe("completed");
+        expect(approvalEvents).toHaveLength(1);
+        const noteAfter = await mcp.callTool({ server: "notes", toolName: "read_note", args: {} });
+        expect(noteAfter.text).toBe("session-allowed-2");
+      }
+
+      // 5. Interrupting turn while awaiting approval unblocks cleanly as status="interrupted"
+      {
+        const model = new MockLanguageModelV4({
+          doStream: [
+            {
+              stream: convertArrayToReadableStream([
+                {
+                  type: "tool-call" as const,
+                  toolCallId: "tc_write_abort",
+                  toolName: "mcp__notes__write_note",
+                  input: JSON.stringify({ content: "aborted-write" }),
+                },
+                finish("tool-calls"),
+              ]),
+            },
+          ],
+        });
+        const gateway = createFakeGateway();
+        const origResolve = gateway.resolveChatModel;
+        gateway.resolveChatModel = (id, opts) => ({ ...origResolve(id, opts), model });
+
+        const engine = new TurnEngine({
+          gateway,
+          router: fixedRouter({ effort: "grounded", taskType: "general" }),
+          mcp,
+        });
+        const handle = engine.runTurn({
+          threadId: "thr_mcp_interrupt",
+          modelId: "opencode-go/deepseek-v4.1-flash",
+          input: "Write note via mcp.",
+        });
+        let seenApprovalId: string | undefined;
+        for await (const ev of handle.events) {
+          if (ev.type === "tool/approvalRequired") {
+            seenApprovalId = ev.approvalId;
+            await engine.interruptTurn("thr_mcp_interrupt", handle.turnId);
+          }
+        }
+        const result = await handle.done;
+        expect(seenApprovalId).toBeDefined();
+        expect(result.status).toBe("interrupted");
+        // Pending approval map was cleaned up
+        expect(
+          engine.resolveToolApproval("thr_mcp_interrupt", seenApprovalId!, "approve"),
+        ).toBe(false);
+      }
+    } finally {
+      await mcp.closeAll();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
+    }
+  }, 30_000);
+
+  test("parses anvil-chart and json-chart artifacts and rejects invalid chart JSON", async () => {
+    const validChart = parseArtifact(
+      'Here is the breakdown.\n\n```anvil-chart\n{"type":"bar","title":"Monthly Revenue","xLabel":"Month","yLabel":"USD","series":["revenue","cost"],"data":[{"month":"Jan","revenue":120,"cost":70},{"month":"Feb","revenue":155,"cost":82}]}\n```',
+    );
+    expect(validChart).not.toBeNull();
+    expect(validChart?.mimeType).toBe("application/vnd.anvil.chart+json");
+    expect(validChart?.title).toBe("Monthly Revenue");
+    expect(validChart?.prose).toBe("Here is the breakdown.");
+
+    const jsonChart = parseArtifact(
+      '```json-chart\n{"type":"table","data":[{"name":"Alice","score":98}]}\n```',
+    );
+    expect(jsonChart?.mimeType).toBe("application/vnd.anvil.chart+json");
+    expect(jsonChart?.title).toBe("Data table");
+
+    const invalidJson = parseArtifact("```anvil-chart\n{bad json\n```");
+    expect(invalidJson).toBeNull();
+
+    const emptyData = parseArtifact('```anvil-chart\n{"type":"bar","data":[]}\n```');
+    expect(emptyData).toBeNull();
+
+    // End-to-end TurnEngine emission of chart artifact event
+    const gateway = createFakeGateway();
+    const engine = new TurnEngine({
+      gateway,
+      router: fixedRouter({ effort: "grounded", answerShape: "artifact" }),
+      streamExecutor: () => {
+        async function* chunks(): AsyncIterable<ModelStreamChunk> {
+          yield {
+            type: "text-delta",
+            text: 'Summary:\n```anvil-chart\n{"type":"line","title":"Latency","data":[{"step":"1","ms":120},{"step":"2","ms":95}]}\n```',
+          };
+        }
+        return {
+          chunks: chunks(),
+          async getUsage() {
+            return {
+              inputTokens: 10,
+              outputTokens: 20,
+              reasoningTokens: 0,
+              cachedInputTokens: 0,
+              totalTokens: 30,
+            };
+          },
+        };
+      },
+    });
+    const handle = engine.runTurn({
+      threadId: "thr_chart_art",
+      modelId: "opencode-go/deepseek-v4.1-flash",
+      input: "Create a chart artifact of latency.",
+    });
+    const events: TurnEvent[] = [];
+    for await (const ev of handle.events) {
+      events.push(ev);
+    }
+    const res = await handle.done;
+    expect(res.status).toBe("completed");
+    const artDelta = events.find((e) => e.type === "item/artifact/delta");
+    expect(artDelta?.type === "item/artifact/delta" ? artDelta.mimeType : "").toBe(
+      "application/vnd.anvil.chart+json",
+    );
+    expect(res.assistantText).toContain("```anvil-chart");
   });
 });

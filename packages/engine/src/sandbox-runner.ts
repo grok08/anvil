@@ -249,6 +249,7 @@ async function execute(
   language: SandboxLanguage,
   code: string,
   label: string,
+  files?: Record<string, Uint8Array>,
 ): Promise<TurnSandboxResult | undefined> {
   const startedAt = performance.now();
   ctx.events.stage(label);
@@ -261,6 +262,7 @@ async function execute(
     const result = await sandbox.run({
       language,
       code,
+      files: files && Object.keys(files).length > 0 ? files : undefined,
       timeoutMs: SANDBOX_TIMEOUT_MS,
       maxOutputBytes: SANDBOX_MAX_OUTPUT_BYTES,
       networkEnabled: false,
@@ -312,7 +314,7 @@ function runOutcomeIsAbort(ctx: SandboxStepContext, error: unknown): boolean {
  */
 export async function runComputationStep(
   ctx: SandboxStepContext,
-  input: { query: string },
+  input: { query: string; files?: Record<string, Uint8Array> },
 ): Promise<SandboxStepOutcome> {
   const sandbox = ctx.sandbox;
   if (!sandbox) {
@@ -322,13 +324,17 @@ export async function runComputationStep(
 
   let usage: TokenUsage | undefined;
   try {
+    const fileNames = input.files ? Object.keys(input.files) : [];
+    const computeSystem = fileNames.length > 0
+      ? `${COMPUTE_SYSTEM}\n- Note: attached files are mounted read-only at ${fileNames.map((f) => `/work/${f}`).join(", ")}. You may read them with open('/work/<filename>', ...).`
+      : COMPUTE_SYSTEM;
     const supplied = findCodeBlocks(input.query)[0];
     let language: SandboxLanguage = supplied?.language ?? "python";
     let code: string;
     if (supplied) {
       code = supplied.code;
     } else {
-      const generated = await generateCode(ctx, COMPUTE_SYSTEM, input.query);
+      const generated = await generateCode(ctx, computeSystem, input.query);
       usage = generated.usage;
       code = generated.code;
       language = "python";
@@ -350,7 +356,7 @@ export async function runComputationStep(
       }
 
       const startedAt = performance.now();
-      const result = await execute(ctx, sandbox, language, code, "Running computation");
+      const result = await execute(ctx, sandbox, language, code, "Running computation", input.files);
       if (!result) {
         return { usage };
       }
@@ -393,7 +399,7 @@ export async function runComputationStep(
       }
       const repaired = await generateCode(
         ctx,
-        COMPUTE_SYSTEM,
+        computeSystem,
         `${input.query}\n\nThe previous script failed:\n\`\`\`python\n${code}\n\`\`\`\nError:\n${failure}\nReturn a corrected script.`,
       );
       usage = mergeUsage(usage, repaired.usage);
