@@ -185,6 +185,11 @@ function extractTextFromAppend(message: AppendMessage): string {
     .trim();
 }
 
+// The runtime invalidates its message cache when the converter identity changes.
+function convertRuntimeMessage(message: ThreadMessageLike): ThreadMessageLike {
+  return message;
+}
+
 export function App() {
   const isDesktop = useMediaQuery("(min-width: 1024px)");
   const [sidebarOpen, setSidebarOpen] = useState(
@@ -1285,7 +1290,7 @@ export function App() {
   const runtime = useExternalStoreRuntime({
     isRunning: isStreaming,
     messages: externalMessages,
-    convertMessage: (msg) => msg,
+    convertMessage: convertRuntimeMessage,
     onNew: async (message) => {
       const prompt = extractTextFromAppend(message);
       await handleSubmitPrompt(prompt);
