@@ -110,7 +110,7 @@ function QuotaMeterRow({
       >
         <div
           className={`h-full rounded-full transition-all ${
-            clamped > 85 ? "bg-destructive" : "bg-amber-500"
+            clamped > 85 ? "bg-destructive" : "bg-brand"
           }`}
           style={{ width: `${clamped}%` }}
         />
@@ -187,7 +187,9 @@ export function TopBar({
 
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const memoryMenuRef = useRef<HTMLDivElement>(null);
+  const memoryTriggerRef = useRef<HTMLButtonElement>(null);
   const settingsMenuRef = useRef<HTMLDivElement>(null);
+  const settingsTriggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!modelOpen) {
@@ -264,7 +266,7 @@ export function TopBar({
   };
 
   return (
-    <header className="relative z-30 flex h-14 shrink-0 items-center gap-1.5 border-b border-border/70 bg-background/85 px-2 backdrop-blur-md sm:px-3">
+    <header className="anvil-toolbar relative z-30 mx-2 mt-2 flex h-12 shrink-0 items-center gap-1.5 rounded-[1.25rem] px-1.5 sm:mx-3 sm:mt-3 sm:px-2">
       {copilotOpen && (
         <CopilotConnection
           connected={copilotConnected}
@@ -313,7 +315,7 @@ export function TopBar({
             aria-haspopup="menu"
             aria-expanded={modelOpen}
             title={selectedModelId === "auto" ? "Auto model" : selectedModelId}
-            className="inline-flex h-9 min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 text-sm font-medium text-foreground transition-colors hover:bg-accent"
+            className="inline-flex h-9 min-w-0 max-w-full items-center gap-1.5 rounded-xl px-2 text-sm font-medium text-foreground transition-colors hover:bg-accent aria-expanded:bg-accent"
           >
             <span className="truncate">{activeLabel.title}</span>
             <span className="hidden rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground md:inline">
@@ -326,7 +328,7 @@ export function TopBar({
             <div
               role="menu"
               aria-label="Choose model"
-              className="absolute left-0 top-full mt-1.5 flex max-h-[min(72vh,34rem)] w-[min(92vw,23rem)] flex-col overflow-hidden rounded-xl border border-border bg-popover shadow-[var(--shadow-popover)] max-sm:fixed max-sm:inset-x-2 max-sm:top-14 max-sm:mt-0 max-sm:w-auto"
+              className="anvil-glass anvil-glass-popover absolute left-0 top-full mt-2.5 flex max-h-[min(72dvh,34rem)] w-[min(92vw,23rem)] flex-col overflow-hidden rounded-2xl max-sm:fixed max-sm:inset-x-2 max-sm:top-16 max-sm:mt-0 max-sm:w-auto"
             >
               <div className="border-b border-border/70 px-3 py-2.5">
                 <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -374,7 +376,7 @@ export function TopBar({
                     </span>
                   </span>
                   {selectedModelId === "auto" && (
-                    <Check className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                    <Check className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
                   )}
                 </button>
 
@@ -437,7 +439,7 @@ export function TopBar({
                                     {formatted.title}
                                   </span>
                                   {profile.capabilities.nativeReasoning && (
-                                    <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-normal text-amber-500">
+                                    <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-brand/15 px-1.5 py-0.5 text-[10px] font-normal text-brand">
                                       <Sparkles className="h-2.5 w-2.5" />
                                       reasoning
                                     </span>
@@ -455,7 +457,7 @@ export function TopBar({
                                 </span>
                               </span>
                               {isSelected && (
-                                <Check className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                                <Check className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
                               )}
                             </button>
                           );
@@ -473,6 +475,7 @@ export function TopBar({
       <div className="flex shrink-0 items-center gap-1.5">
         <div className="relative" ref={memoryMenuRef}>
           <button
+            ref={memoryTriggerRef}
             type="button"
             onClick={() => {
               setMemoryOpen((prev) => !prev);
@@ -483,14 +486,14 @@ export function TopBar({
             aria-expanded={memoryOpen}
             aria-label={`Memory settings: ${memoryLabel}, ${activeMemoryCount} saved facts`}
             title={`Memory for this chat: ${memoryLabel}`}
-            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors ${
+            className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors aria-expanded:bg-accent ${
               memoryInspectorOpen
-                ? "border-amber-500/50 bg-amber-500/10 text-foreground"
+                ? "border-brand/50 bg-brand/10 text-foreground"
                 : memoryMode === "incognito"
                   ? "border-violet-400/40 bg-violet-400/10 text-violet-400 hover:bg-violet-400/15"
                   : memoryMode === "read_only"
                     ? "border-sky-400/40 bg-sky-400/10 text-sky-400 hover:bg-sky-400/15"
-                    : "border-border bg-card/70 text-foreground hover:bg-accent"
+                    : "border-transparent bg-brand/10 text-foreground hover:bg-brand/15"
             }`}
           >
             {memoryMode === "incognito" ? (
@@ -498,10 +501,10 @@ export function TopBar({
             ) : memoryMode === "read_only" ? (
               <Shield className="h-4 w-4" />
             ) : (
-              <Brain className="h-4 w-4 text-amber-500" />
+              <Brain className="h-4 w-4 text-brand" />
             )}
             <span className="hidden sm:inline">{memoryLabel}</span>
-            <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-foreground">
+            <span className="rounded-full bg-brand/10 px-1.5 py-0.5 font-mono text-[10px] text-foreground">
               {activeMemoryCount}
             </span>
             <ChevronDown className="h-3 w-3 opacity-70" />
@@ -511,7 +514,7 @@ export function TopBar({
             <div
               role="menu"
               aria-label="Memory settings"
-              className="absolute right-0 top-full mt-1.5 w-[min(92vw,19rem)] rounded-xl border border-border bg-popover p-1.5 shadow-[var(--shadow-popover)] max-sm:fixed max-sm:inset-x-2 max-sm:top-14 max-sm:mt-0 max-sm:w-auto"
+              className="anvil-glass anvil-glass-popover absolute right-0 top-full mt-2.5 max-h-[calc(100dvh-5rem)] w-[min(92vw,19rem)] overflow-y-auto rounded-2xl p-1.5 max-sm:fixed max-sm:inset-x-2 max-sm:top-16 max-sm:mt-0 max-sm:w-auto"
             >
               <div className="px-2.5 pb-1 pt-1.5">
                 <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -550,7 +553,7 @@ export function TopBar({
                         </span>
                       </span>
                       {selected && (
-                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand" />
                       )}
                     </button>
                   );
@@ -567,12 +570,13 @@ export function TopBar({
                 <button
                   type="button"
                   onClick={() => {
+                    memoryTriggerRef.current?.focus();
                     setMemoryOpen(false);
                     onToggleMemoryInspector();
                   }}
                   className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
                 >
-                  <Brain className="h-3.5 w-3.5 text-amber-500" />
+                  <Brain className="h-3.5 w-3.5 text-brand" />
                   Review and edit memory
                 </button>
               </div>
@@ -582,6 +586,7 @@ export function TopBar({
 
         <div className="relative" ref={settingsMenuRef}>
           <button
+            ref={settingsTriggerRef}
             type="button"
             onClick={() => {
               setSettingsOpen((prev) => !prev);
@@ -605,7 +610,7 @@ export function TopBar({
             <div
               role="menu"
               aria-label="Settings and status"
-              className="absolute right-0 top-full mt-1.5 w-[min(92vw,18rem)] rounded-xl border border-border bg-popover p-1.5 shadow-[var(--shadow-popover)]"
+              className="anvil-glass anvil-glass-popover absolute right-0 top-full mt-2.5 max-h-[calc(100dvh-5rem)] w-[min(92vw,18rem)] overflow-y-auto rounded-2xl p-1.5 max-sm:fixed max-sm:inset-x-2 max-sm:top-16 max-sm:mt-0 max-sm:w-auto"
             >
               <div className="px-2.5 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                 Connections
@@ -614,6 +619,7 @@ export function TopBar({
                 type="button"
                 role="menuitem"
                 onClick={() => {
+                  settingsTriggerRef.current?.focus();
                   setSettingsOpen(false);
                   setMcpOpen(true);
                 }}
@@ -633,6 +639,7 @@ export function TopBar({
                 type="button"
                 role="menuitem"
                 onClick={() => {
+                  settingsTriggerRef.current?.focus();
                   setSettingsOpen(false);
                   setCopilotOpen(true);
                 }}
@@ -684,6 +691,7 @@ export function TopBar({
                   type="button"
                   role="menuitem"
                   onClick={() => {
+                    settingsTriggerRef.current?.focus();
                     onToggleTheme();
                     setSettingsOpen(false);
                   }}

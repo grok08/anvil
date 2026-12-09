@@ -70,7 +70,7 @@ export function WorkTimeline({
         <span
           className={`h-2 w-2 rounded-full ${
             isStreaming
-              ? "animate-pulse bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.7)]"
+              ? "animate-pulse bg-brand shadow-[0_0_8px_var(--brand)]"
               : "bg-muted-foreground/45"
           }`}
         />

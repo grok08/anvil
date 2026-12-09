@@ -34,7 +34,7 @@ function AttachmentIcon({ kind }: { kind: AttachmentKind }) {
     case "pdf":
       return <FileText className="h-4 w-4 shrink-0 text-rose-400" />;
     case "text":
-      return <FileText className="h-4 w-4 shrink-0 text-amber-400" />;
+      return <FileText className="h-4 w-4 shrink-0 text-brand" />;
     default:
       return <FileIcon className="h-4 w-4 shrink-0 text-muted-foreground" />;
   }
@@ -59,7 +59,7 @@ export function AttachmentBar({
         return (
           <div
             key={item.localId}
-            className={`group relative flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs ${
+            className={`group relative flex max-w-full items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs ${
               item.status === "error"
                 ? "border-destructive/50 bg-destructive/10 text-destructive"
                 : "border-border bg-card text-foreground"
@@ -69,7 +69,7 @@ export function AttachmentBar({
               <img
                 src={`/api/attachments/${item.record!.id}`}
                 alt={item.filename}
-                className="h-9 w-9 rounded-lg border border-border/60 object-cover"
+                className="size-9 shrink-0 rounded-lg border border-border/60 object-cover"
               />
             ) : item.status === "uploading" ? (
               <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
@@ -128,7 +128,7 @@ export function AttachmentList({
               target="_blank"
               rel="noreferrer"
               title={`${img.filename} (${formatBytes(img.sizeBytes)})`}
-              className="overflow-hidden rounded-xl border border-border/70 bg-background/40 transition-opacity hover:opacity-90"
+              className="max-w-full overflow-hidden rounded-xl border border-border/70 bg-background/40 transition-opacity hover:opacity-90"
             >
               <img
                 src={`/api/attachments/${img.id}`}
@@ -148,13 +148,14 @@ export function AttachmentList({
               href={`/api/attachments/${file.id}`}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-background/50 px-2.5 py-1 text-xs text-foreground transition-colors hover:bg-accent"
+              title={file.filename}
+              className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border/70 bg-background/50 px-2.5 py-1 text-xs text-foreground transition-colors hover:bg-accent"
             >
               <AttachmentIcon kind={file.kind} />
-              <span className="max-w-[180px] truncate font-medium">
+              <span className="min-w-0 max-w-[180px] truncate font-medium">
                 {file.filename}
               </span>
-              <span className="text-[11px] text-muted-foreground">
+              <span className="shrink-0 whitespace-nowrap text-[11px] text-muted-foreground">
                 {formatBytes(file.sizeBytes)}
               </span>
             </a>

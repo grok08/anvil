@@ -64,7 +64,7 @@ export function CopilotConnection({ connected, onClose, onChange }: {
 
   return (
     <dialog ref={dialog} onCancel={onClose} aria-labelledby="copilot-title"
-      className="fixed inset-0 m-auto w-[min(90vw,26rem)] rounded-xl border border-border bg-card p-6 text-foreground shadow-xl backdrop:bg-black/50">
+      className="anvil-glass anvil-glass-popover fixed inset-0 m-auto max-h-[90dvh] w-[min(90vw,26rem)] overflow-auto rounded-[1.4rem] p-6 text-foreground backdrop:bg-slate-950/50">
       <h2 id="copilot-title" className="text-lg font-semibold">GitHub Copilot</h2>
       {flow ? (
         <div className="my-4 space-y-2 text-sm">

@@ -106,7 +106,7 @@ export function Drawer({
       <div
         role="complementary"
         aria-label={label}
-        className={`relative z-10 flex h-full shrink-0 ${widthClass}`}
+        className={`anvil-glass anvil-glass-chrome relative z-10 my-3 flex shrink-0 rounded-[1.35rem] ${side === "left" ? "ml-3" : "mr-3"} ${widthClass}`}
       >
         {children}
       </div>
@@ -116,7 +116,7 @@ export function Drawer({
   return (
     <>
       <div
-        className="anvil-overlay fixed inset-0 z-40 bg-black/45"
+        className="anvil-overlay fixed inset-0 z-40 bg-slate-950/45"
         aria-hidden="true"
         onClick={onClose}
       />
@@ -125,9 +125,9 @@ export function Drawer({
         role="dialog"
         aria-modal="true"
         aria-label={label}
-        className={`${
-          side === "left" ? "anvil-drawer-left left-0" : "anvil-drawer-right right-0"
-        } fixed inset-y-0 z-50 flex h-full max-w-[92vw] flex-col shadow-2xl ${widthClass}`}
+        className={`anvil-glass anvil-glass-popover ${
+          side === "left" ? "anvil-drawer-left left-2" : "anvil-drawer-right right-2"
+        } fixed inset-y-2 z-50 flex max-w-[calc(100vw-1rem)] flex-col rounded-[1.35rem] ${widthClass}`}
       >
         {!hideCompactClose && (
           <button

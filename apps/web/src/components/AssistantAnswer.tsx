@@ -167,7 +167,7 @@ export function AssistantAnswer({
                 setSourcesOpen(true);
                 setHighlightedSourceId(citeId);
               }}
-              className="mx-0.5 inline-flex -translate-y-0.5 items-center rounded bg-amber-500/15 px-1 py-0.25 align-baseline font-mono text-[11px] font-semibold leading-none text-amber-500 no-underline transition-colors hover:bg-amber-500/25"
+              className="mx-0.5 inline-flex -translate-y-0.5 items-center rounded bg-brand/15 px-1 py-0.25 align-baseline font-mono text-[11px] font-semibold leading-none text-brand no-underline transition-colors hover:bg-brand/25"
             >
               {citeId}
             </a>
@@ -227,16 +227,16 @@ export function AssistantAnswer({
                 key={approval.approvalId}
                 role="region"
                 aria-label={`Tool approval required for ${approval.server} ${approval.toolName}`}
-                className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-3.5 shadow-sm"
+                className="rounded-xl border border-warning/50 bg-warning/10 p-3.5 shadow-sm"
               >
                 <div className="flex items-start gap-2.5">
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="font-semibold text-foreground">
                         Approval required
                       </span>
-                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-medium text-amber-500">
+                      <span className="rounded bg-warning/20 px-1.5 py-0.5 font-mono text-[11px] font-medium text-warning">
                         {approval.server}
                       </span>
                       <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
@@ -333,7 +333,7 @@ export function AssistantAnswer({
       {memoryCitations.length > 0 && (
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-            <Brain className="h-3 w-3 text-amber-500" />
+            <Brain className="h-3 w-3 text-brand" />
             Memory applied:
           </span>
           {memoryCitations.map((citation) => (
@@ -343,9 +343,9 @@ export function AssistantAnswer({
               onClick={() => onInspectMemory?.(citation.memoryId, turnId)}
               title={`${citation.bucket}: ${citation.summary}`}
               aria-label={`Open memory inspector for ${citation.summary}`}
-              className="inline-flex max-w-[280px] items-center gap-1.5 rounded-full border border-border/80 bg-card/75 px-2 py-0.5 text-[11px] text-foreground/85 transition-colors hover:border-amber-500/50 hover:bg-accent"
+              className="inline-flex max-w-[280px] items-center gap-1.5 rounded-full border border-border/80 bg-card/75 px-2 py-0.5 text-[11px] text-foreground/85 transition-colors hover:border-brand/50 hover:bg-accent"
             >
-              <span className="shrink-0 rounded bg-amber-500/15 px-1 py-0.25 text-[10px] font-semibold uppercase tracking-wide text-amber-500">
+              <span className="shrink-0 rounded bg-brand/15 px-1 py-0.25 text-[10px] font-semibold uppercase tracking-wide text-brand">
                 {MEMORY_BUCKET_BADGE[citation.bucket]}
               </span>
               <span className="truncate">{citation.summary}</span>
@@ -355,13 +355,13 @@ export function AssistantAnswer({
       )}
 
       {status === "interrupted" && !isStreaming && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-500">
+        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-brand/30 bg-brand/10 px-2.5 py-1.5 text-xs text-brand">
           <span>Response stopped before it finished.</span>
           {onRetry && (
             <button
               type="button"
               onClick={onRetry}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-foreground transition-colors hover:bg-amber-500/15"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-foreground transition-colors hover:bg-brand/15"
             >
               <RotateCcw className="h-3 w-3" />
               Try again
@@ -466,7 +466,7 @@ export function AssistantAnswer({
                 <div
                   role="menu"
                   aria-label="Answer actions"
-                  className="absolute bottom-full left-0 z-20 mb-1.5 w-64 rounded-xl border border-border bg-popover p-1 shadow-[var(--shadow-popover)]"
+                  className="anvil-glass anvil-glass-popover absolute bottom-full left-0 z-20 mb-1.5 w-64 rounded-xl p-1"
                 >
                   {onBranchFromHere && (
                     <button

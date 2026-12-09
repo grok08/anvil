@@ -33,7 +33,7 @@ export function SourcesDrawer({
         aria-controls={panelId}
         className="inline-flex items-center gap-2 rounded-lg border border-border bg-card/70 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
-        <Globe className="h-3.5 w-3.5 text-amber-500" />
+        <Globe className="h-3.5 w-3.5 text-brand" />
         <span className="font-medium text-foreground">
           {sources.length} {sources.length === 1 ? "source" : "sources"}
         </span>
@@ -73,13 +73,13 @@ export function SourcesDrawer({
                 aria-label={`Open source ${source.id}: ${source.title} (${source.domain})`}
                 className={`group flex flex-col gap-1 rounded-xl border p-2.5 text-left transition-colors ${
                   highlighted
-                    ? "border-amber-500/70 bg-amber-500/10"
+                    ? "border-brand/70 bg-brand/10"
                     : "border-border bg-card/60 hover:border-muted-foreground/40 hover:bg-card"
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded bg-amber-500/15 px-1 font-mono text-[10px] font-semibold text-amber-500">
+                    <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded bg-brand/15 px-1 font-mono text-[10px] font-semibold text-brand">
                       {source.id}
                     </span>
                     <span className="truncate text-xs font-medium text-foreground group-hover:underline">

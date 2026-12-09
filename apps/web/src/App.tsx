@@ -1307,6 +1307,21 @@ export function App() {
 
   const isEmpty = displayTurns.length === 0;
 
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+
+    const observer = new ResizeObserver(() => {
+      if (shouldAutoScrollRef.current) {
+        scrollToBottom("auto");
+      } else {
+        handleViewportScroll();
+      }
+    });
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [isEmpty, handleViewportScroll, scrollToBottom]);
+
   const isUploadingAttachments = hasUploadingAttachments(pendingAttachments);
 
   const composerBlock = (variant: "hero" | "docked") => (
@@ -1314,7 +1329,7 @@ export function App() {
       {branchParentTurnId && (
         <div
           role="status"
-          className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-500"
+          className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-brand/30 bg-brand/10 px-3 py-1.5 text-xs text-brand"
         >
           <span className="flex items-center gap-1.5">
             <GitBranch className="h-3.5 w-3.5" />
@@ -1324,7 +1339,7 @@ export function App() {
             type="button"
             onClick={() => setBranchParentTurnId(null)}
             aria-label="Cancel branching"
-            className="rounded p-0.5 hover:bg-amber-500/20"
+            className="rounded p-0.5 hover:bg-brand/20"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -1444,7 +1459,7 @@ export function App() {
 
           <ThreadPrimitive.Root
             aria-label="Conversation"
-            className="relative flex min-h-0 flex-1 flex-col"
+            className={`relative flex min-h-0 flex-1 flex-col ${!isEmpty && !bannerError ? "-mt-7" : ""}`}
             onDragEnter={(e) => {
               if (!e.dataTransfer?.types.includes("Files")) return;
               e.preventDefault();
@@ -1472,7 +1487,7 @@ export function App() {
             }}
           >
             {isDragOver && (
-              <div className="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-amber-500/70 bg-background/80 backdrop-blur-sm">
+              <div className="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-brand/70 bg-background/80 backdrop-blur-sm">
                 <div className="rounded-xl border border-border bg-card px-4 py-2 text-sm font-medium text-foreground shadow-lg">
                   Drop files or images to attach
                 </div>
@@ -1491,7 +1506,7 @@ export function App() {
                 <div
                   ref={viewportRef}
                   onScroll={handleViewportScroll}
-                  className="flex-1 overflow-y-auto px-4 pb-44 pt-6 sm:px-6"
+                  className={`min-h-0 flex-1 overflow-y-auto px-4 pb-8 sm:px-6 ${bannerError ? "pt-8" : "pt-[3.75rem]"}`}
                 >
                   <div className="mx-auto max-w-[var(--content-width)] space-y-10">
                     {displayTurns.map((turn, index) => {
@@ -1508,7 +1523,7 @@ export function App() {
                       return (
                         <div key={turn.id} className="space-y-4">
                           <div className="flex justify-end">
-                            <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md border border-border/70 bg-secondary px-4 py-2.5 text-[15px] leading-relaxed text-secondary-foreground">
+                            <div className="max-w-[88%] whitespace-pre-wrap wrap-anywhere rounded-[1.25rem] rounded-br-md border border-border/80 bg-secondary px-4 py-2.5 text-[15px] leading-relaxed text-secondary-foreground sm:max-w-[85%]">
                               {turn.userText}
                               <AttachmentList attachments={turn.attachments} />
                             </div>
@@ -1516,8 +1531,8 @@ export function App() {
 
                           <div>
                             <div className="mb-2 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-border bg-card">
-                                <Hammer className="h-3 w-3 text-amber-500" />
+                              <span className="anvil-brand-mark flex h-6 w-6 shrink-0 items-center justify-center rounded-lg">
+                                <Hammer className="h-3 w-3" />
                               </span>
                               <span className="font-medium text-foreground">
                                 Anvil
@@ -1532,8 +1547,8 @@ export function App() {
                                 </span>
                               )}
                               {turn.isLive && isStreaming && (
-                                <span className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-amber-500">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500 motion-safe:animate-pulse" />
+                                <span className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-brand">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-brand motion-safe:animate-pulse" />
                                   Responding
                                 </span>
                               )}
@@ -1591,21 +1606,20 @@ export function App() {
                   </div>
                 </div>
 
-                {!isNearBottom && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      shouldAutoScrollRef.current = true;
-                      scrollToBottom("smooth");
-                    }}
-                    className="absolute bottom-28 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-border bg-card/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-lg backdrop-blur transition-colors hover:bg-accent"
-                  >
-                    <ArrowDown className="h-3.5 w-3.5" />
-                    Jump to latest
-                  </button>
-                )}
-
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-background via-background/95 to-transparent px-3 pb-3 pt-8 sm:px-4 sm:pb-4">
+                <div className="anvil-dock pointer-events-none relative z-10 -mt-5 shrink-0 px-3 pb-3 sm:px-4 sm:pb-4">
+                  {!isNearBottom && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        shouldAutoScrollRef.current = true;
+                        scrollToBottom("smooth");
+                      }}
+                      className="anvil-glass pointer-events-auto absolute bottom-full left-1/2 mb-2 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:text-brand"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" />
+                      Jump to latest
+                    </button>
+                  )}
                   <div className="pointer-events-auto mx-auto max-w-[var(--content-width)]">
                     {composerBlock("docked")}
                   </div>

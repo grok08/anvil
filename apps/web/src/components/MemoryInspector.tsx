@@ -73,7 +73,7 @@ const BUCKET_LABELS: Record<MemoryBucket, string> = {
 };
 
 const BUCKET_STYLES: Record<MemoryBucket, string> = {
-  SAVED_MEMORY: "bg-amber-500/15 text-amber-500 border-amber-500/30",
+  SAVED_MEMORY: "bg-brand/15 text-brand border-brand/30",
   GENERAL_MEMORY: "bg-sky-500/15 text-sky-400 border-sky-500/30",
   PAST_CONVERSATION: "bg-violet-500/15 text-violet-400 border-violet-500/30",
   CUSTOM_INSTRUCTIONS: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
@@ -241,15 +241,15 @@ export function MemoryInspector({
       open={open}
       onClose={onClose}
       side="right"
-      inlineQuery="(min-width: 1280px)"
+      inlineQuery="(min-width: 1440px)"
       widthClass="w-[min(92vw,23rem)] xl:w-92"
       label="Memory inspector"
       hideCompactClose
     >
-      <div className="flex h-full w-full flex-col overflow-hidden border-l border-border bg-sidebar text-sidebar-foreground">
+      <div className="flex h-full w-full flex-col text-sidebar-foreground">
         <div className="flex h-14 shrink-0 items-center justify-between border-b border-border/60 px-3.5">
           <div className="flex items-center gap-2 text-sm font-semibold">
-            <Brain className="h-4 w-4 text-amber-500" />
+            <Brain className="h-4 w-4 text-brand" />
             <span>Memory inspector</span>
           </div>
           <button
@@ -315,13 +315,13 @@ export function MemoryInspector({
                   value={filterText}
                   onChange={(e) => setFilterText(e.target.value)}
                   placeholder="Filter facts..."
-                  className="w-full rounded-lg border border-border bg-background py-1.5 pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-amber-500/50 focus:outline-none"
+                  className="w-full rounded-lg border border-border bg-background py-1.5 pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-brand/50 focus:outline-none"
                 />
               </div>
               <button
                 type="button"
                 onClick={() => setAddingFact((prev) => !prev)}
-                className="inline-flex h-7 items-center gap-1 rounded-lg bg-amber-500 px-2.5 text-xs font-medium text-white transition-colors hover:bg-amber-600 dark:text-zinc-950 dark:hover:bg-amber-400"
+                className="inline-flex h-7 items-center gap-1 rounded-lg bg-brand-fill px-2.5 text-xs font-medium text-brand-foreground transition-colors hover:bg-brand-fill-hover"
               >
                 <Plus className="h-3.5 w-3.5" />
                 Add
@@ -418,7 +418,7 @@ export function MemoryInspector({
                       key={fact.id}
                       className={`rounded-xl border p-2.5 text-xs transition-colors ${
                         isHighlighted
-                          ? "border-amber-500/60 bg-amber-500/10"
+                          ? "border-brand/60 bg-brand/10"
                           : "border-border bg-card/70"
                       }`}
                     >
@@ -432,7 +432,7 @@ export function MemoryInspector({
                           <span
                             className={`rounded border px-1.5 py-0.5 text-[10px] ${
                               fact.projectId
-                                ? "border-amber-500/30 bg-amber-500/10 text-amber-500"
+                                ? "border-brand/30 bg-brand/10 text-brand"
                                 : "border-border bg-muted/50 text-muted-foreground"
                             }`}
                           >
@@ -454,7 +454,7 @@ export function MemoryInspector({
                             }
                             className={`rounded p-1 transition-colors hover:bg-accent ${
                               fact.pinned
-                                ? "text-amber-500"
+                                ? "text-brand"
                                 : "text-muted-foreground"
                             }`}
                             title={fact.pinned ? "Unpin fact" : "Pin fact"}
@@ -580,7 +580,7 @@ export function MemoryInspector({
                             {formatShortDate(fact.validFrom)} →{" "}
                             {fact.validTo ? formatShortDate(fact.validTo) : "archived"}
                             {replacement && (
-                              <span className="block text-amber-500/90">
+                              <span className="block text-brand/90">
                                 Superseded by: {replacement.statement}
                               </span>
                             )}
@@ -609,7 +609,7 @@ export function MemoryInspector({
                 value={customInstructions}
                 onChange={(e) => setCustomInstructions(e.target.value)}
                 placeholder="Explicit rules applied unless Incognito (e.g. Always use metric units; lead with code)."
-                className="w-full resize-y rounded-xl border border-border bg-background p-2.5 text-xs leading-relaxed text-foreground focus:border-amber-500/50 focus:outline-none"
+                className="w-full resize-y rounded-xl border border-border bg-background p-2.5 text-xs leading-relaxed text-foreground focus:border-brand/50 focus:outline-none"
               />
             </div>
 
@@ -727,7 +727,7 @@ export function MemoryInspector({
 
             <button
               type="submit"
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-amber-500 py-2 text-xs font-semibold text-white transition-colors hover:bg-amber-600 dark:text-zinc-950 dark:hover:bg-amber-400"
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-brand-fill py-2 text-xs font-semibold text-brand-foreground transition-colors hover:bg-brand-fill-hover"
             >
               {profileSaved ? (
                 <>
@@ -745,7 +745,7 @@ export function MemoryInspector({
           <div className="space-y-4 text-xs">
             <div className="space-y-2">
               <div className="flex items-center gap-1.5 font-medium text-foreground">
-                <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+                <Sparkles className="h-3.5 w-3.5 text-brand" />
                 <span>
                   {isViewingLatestTurn
                     ? "Applied on latest turn"
@@ -809,8 +809,8 @@ export function MemoryInspector({
                             onClick={() => void submitVerdict("creepy")}
                             className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 transition-colors ${
                               recorded === "creepy"
-                                ? "border-amber-500/40 bg-amber-500/15 text-amber-400"
-                                : "border-border hover:bg-amber-500/15 hover:text-amber-400"
+                                ? "border-brand/40 bg-brand/15 text-brand"
+                                : "border-border hover:bg-brand/15 hover:text-brand"
                             }`}
                             title="Lower confidence and unpin this memory"
                           >
@@ -858,7 +858,7 @@ export function MemoryInspector({
                       key={ep.id}
                       className={`rounded-xl border p-2.5 ${
                         highlightedMemoryId === ep.id
-                          ? "border-amber-500/60 bg-amber-500/10"
+                          ? "border-brand/60 bg-brand/10"
                           : "border-border bg-card/70"
                       }`}
                     >

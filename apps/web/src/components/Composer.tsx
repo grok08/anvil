@@ -70,6 +70,20 @@ export function Composer({
   }, [value, resize]);
 
   useEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+
+    let width = textarea.offsetWidth;
+    const observer = new ResizeObserver(() => {
+      if (textarea.offsetWidth === width) return;
+      width = textarea.offsetWidth;
+      resize();
+    });
+    observer.observe(textarea);
+    return () => observer.disconnect();
+  }, [resize]);
+
+  useEffect(() => {
     if (focusSignal > 0) {
       const element = textareaRef.current;
       element?.focus();
@@ -147,11 +161,10 @@ export function Composer({
       <AttachmentBar items={attachments} onRemove={onRemoveAttachment} />
 
       <div
-        className={`group/composer relative rounded-2xl border border-border bg-card transition-[border-color,box-shadow] focus-within:border-muted-foreground/45 ${
-          hero
-            ? "p-3 shadow-[var(--shadow-card)] focus-within:shadow-[var(--shadow-popover)]"
-            : "p-2 shadow-[var(--shadow-card)] focus-within:shadow-[var(--shadow-popover)]"
-        } ${isStreaming ? "border-amber-500/40" : ""}`}
+        data-streaming={isStreaming}
+        className={`anvil-glass anvil-composer relative rounded-[1.5rem] transition-colors ${
+          hero ? "p-3.5 sm:p-4" : "p-2.5"
+        }`}
       >
         <label htmlFor="anvil-composer" className="sr-only">
           Message Anvil
@@ -159,7 +172,7 @@ export function Composer({
         <textarea
           id="anvil-composer"
           ref={textareaRef}
-          rows={hero ? 3 : 1}
+          rows={hero ? 2 : 1}
           value={value}
           onChange={(event) => {
             onChange(event.target.value);
@@ -182,13 +195,13 @@ export function Composer({
             isStreaming
               ? "Add a correction or steer the answer…"
               : hero
-                ? "Ask a question, paste a draft, or describe what you’re working on…"
+                ? "Message Anvil…"
                 : "Ask a follow-up…"
           }
           aria-describedby="anvil-composer-hint"
           className={`w-full resize-none bg-transparent px-1.5 text-foreground placeholder:text-muted-foreground/85 focus:outline-none ${
             hero
-              ? "min-h-[5.5rem] text-[16px] leading-relaxed"
+              ? "min-h-14 text-base leading-relaxed"
               : "min-h-[2.25rem] max-h-44 text-[15px] leading-relaxed"
           }`}
         />
@@ -199,7 +212,7 @@ export function Composer({
             onClick={() => fileInputRef.current?.click()}
             aria-label="Attach files or images"
             title="Attach files or images"
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="inline-flex size-9 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             <Paperclip className="h-4 w-4" />
           </button>
@@ -211,9 +224,9 @@ export function Composer({
             aria-label={verify ? "Turn verification off" : "Turn verification on"}
             aria-describedby="anvil-verify-hint"
             title="Verify: run a selective fact-check pass before finishing. Slower, but more careful."
-            className={`inline-flex h-9 items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium transition-colors ${
+            className={`inline-flex h-9 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors ${
               verify
-                ? "bg-amber-500/15 text-amber-500"
+                ? "bg-brand/15 text-brand"
                 : "text-muted-foreground hover:bg-muted hover:text-foreground"
             }`}
           >
@@ -233,7 +246,7 @@ export function Composer({
               <button
                 type="button"
                 onClick={onStop}
-                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-border bg-secondary px-3 text-xs font-semibold text-secondary-foreground transition-colors hover:bg-accent"
+                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-border bg-secondary px-3 text-xs font-semibold text-secondary-foreground transition-colors hover:bg-accent"
                 title="Stop generating"
               >
                 <Square className="h-3 w-3 fill-current" />
@@ -256,9 +269,9 @@ export function Composer({
                         ? "Send steering input (Enter)"
                         : "Send message (Enter)"
               }
-              className={`inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition-all ${
+              className={`inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition-colors ${
                 canSend
-                  ? "bg-amber-500 text-white hover:bg-amber-600 dark:text-zinc-950 dark:hover:bg-amber-400"
+                  ? "bg-brand-fill text-brand-foreground hover:bg-brand-fill-hover"
                   : "bg-muted text-muted-foreground"
               }`}
             >
@@ -281,7 +294,7 @@ export function Composer({
           ? "Uploading attachments…"
           : isStreaming
             ? "Anvil is responding. Type to steer it, or stop and edit your message."
-            : "Enter sends · Shift+Enter adds a line · attach files with the paperclip"}
+            : "Enter to send · Shift+Enter for a new line"}
       </p>
     </div>
   );

@@ -92,7 +92,7 @@ function ComparisonAnswer({ view }: { view: ComparisonTurnView }) {
           {view.modelId}
         </span>
         {view.escalated && (
-          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">
+          <span className="rounded bg-brand/15 px-1.5 py-0.5 text-[10px] font-medium text-brand">
             escalated
           </span>
         )}
@@ -397,7 +397,7 @@ export function ModelComparison({
         event.preventDefault();
         handleClose();
       }}
-      className="fixed inset-0 m-auto max-h-[90vh] w-[min(96vw,78rem)] overflow-auto rounded-xl border border-border bg-card p-5 text-foreground shadow-xl backdrop:bg-black/50"
+      className="anvil-glass anvil-glass-popover fixed inset-0 m-auto max-h-[90dvh] w-[min(96vw,78rem)] overflow-auto rounded-[1.4rem] p-5 text-foreground backdrop:bg-slate-950/50"
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h2 id="compare-title" className="text-lg font-semibold">

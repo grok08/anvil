@@ -187,7 +187,6 @@ export function Sidebar({
     setQuery("");
     setMenuThreadId(null);
     onCreateThread(activeProjectId);
-    onClose();
   };
 
   return (
@@ -200,10 +199,10 @@ export function Sidebar({
       label="Chat navigation"
       hideCompactClose
     >
-      <aside className="flex h-full w-full flex-col border-r border-border/80 bg-sidebar">
+      <div className="flex h-full w-full flex-col">
         <div className="flex h-14 shrink-0 items-center justify-between px-3">
           <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/15 text-amber-500">
+            <div className="anvil-brand-mark flex size-8 items-center justify-center rounded-xl">
               <Hammer className="h-4 w-4" />
             </div>
             <span className="text-[15px] font-semibold tracking-tight text-foreground">
@@ -224,9 +223,9 @@ export function Sidebar({
           <button
             type="button"
             onClick={startNewChat}
-            className="flex w-full items-center gap-2 rounded-xl border border-border bg-card px-3 py-2.5 text-left text-sm font-semibold text-foreground shadow-sm transition-colors hover:border-muted-foreground/35 hover:bg-accent"
+            className="flex w-full items-center gap-2 rounded-xl border border-brand/20 bg-brand/10 px-3 py-2.5 text-left text-sm font-semibold text-foreground transition-colors hover:border-brand/35 hover:bg-brand/20"
           >
-            <SquarePen className="h-4 w-4 text-amber-500" />
+            <SquarePen className="h-4 w-4 text-brand" />
             <span className="flex-1">New chat</span>
             {activeProject && (
               <span className="max-w-[8rem] truncate text-[11px] font-normal text-muted-foreground">
@@ -317,7 +316,7 @@ export function Sidebar({
                   <button
                     type="submit"
                     disabled={!newName.trim() || saving}
-                    className="rounded bg-amber-500 px-2 py-0.5 text-[11px] font-medium text-white disabled:opacity-50 dark:text-zinc-950"
+                    className="rounded bg-brand-fill px-2 py-0.5 text-[11px] font-medium text-brand-foreground disabled:opacity-50"
                   >
                     Create
                   </button>
@@ -328,7 +327,7 @@ export function Sidebar({
             {editingProject && (
               <form
                 onSubmit={(event) => void handleSaveEdit(event)}
-                className="mb-2 space-y-1.5 rounded-lg border border-amber-500/40 bg-card p-2 text-xs"
+                className="mb-2 space-y-1.5 rounded-lg border border-brand/40 bg-card p-2 text-xs"
               >
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-medium text-foreground">
@@ -395,10 +394,7 @@ export function Sidebar({
             <div className="space-y-0.5">
               <button
                 type="button"
-                onClick={() => {
-                  onSelectProject(null);
-                  onClose();
-                }}
+                onClick={() => onSelectProject(null)}
                 aria-current={activeProjectId === null ? "true" : undefined}
                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
                   activeProjectId === null
@@ -431,15 +427,12 @@ export function Sidebar({
                   >
                     <button
                       type="button"
-                      onClick={() => {
-                        onSelectProject(project.id);
-                        onClose();
-                      }}
+                      onClick={() => onSelectProject(project.id)}
                       title={project.description || project.name}
                       aria-current={isActive ? "true" : undefined}
                       className="flex min-w-0 flex-1 items-center gap-2 text-left"
                     >
-                      <FolderKanban className="h-3.5 w-3.5 shrink-0 text-amber-500/80" />
+                      <FolderKanban className="h-3.5 w-3.5 shrink-0 text-brand/80" />
                       <span className="truncate">{project.name}</span>
                     </button>
                     <div className="ml-1 flex shrink-0 items-center gap-0.5">
@@ -478,7 +471,7 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={startNewChat}
-                  className="rounded px-1.5 py-0.5 text-[11px] text-amber-500 hover:bg-amber-500/10"
+                  className="rounded px-1.5 py-0.5 text-[11px] text-brand hover:bg-brand/10"
                 >
                   + New here
                 </button>
@@ -522,18 +515,15 @@ export function Sidebar({
                         return (
                           <div
                             key={thread.id}
-                            className={`group/row relative flex items-center rounded-lg border-l-2 transition-colors ${
+                            className={`group/row relative flex items-center rounded-xl border-l-2 transition-colors ${
                               isActive
-                                ? "border-amber-500 bg-accent"
+                                ? "border-brand bg-accent"
                                 : "border-transparent hover:bg-accent/60"
                             }`}
                           >
                             <button
                               type="button"
-                              onClick={() => {
-                                onSelectThread(thread.id);
-                                onClose();
-                              }}
+                              onClick={() => onSelectThread(thread.id)}
                               title={thread.title}
                               aria-current={isActive ? "true" : undefined}
                               className={`flex min-w-0 flex-1 items-center gap-2 py-2 pl-2 pr-1 text-left text-[13px] ${
@@ -555,7 +545,7 @@ export function Sidebar({
                                 {(threadProject || thread.updatedAt) && (
                                   <span className="mt-0.5 flex items-center gap-1.5 text-[10px] font-normal text-muted-foreground/75">
                                     {threadProject && (
-                                      <span className="max-w-[7rem] truncate text-amber-500/90">
+                                      <span className="max-w-[7rem] truncate text-brand/90">
                                         {threadProject.name}
                                       </span>
                                     )}
@@ -573,7 +563,7 @@ export function Sidebar({
                                   role="status"
                                   aria-label="Response in progress"
                                   title="Response in progress"
-                                  className="h-2 w-2 shrink-0 rounded-full bg-amber-500 motion-safe:animate-pulse"
+                                  className="h-2 w-2 shrink-0 rounded-full bg-brand motion-safe:animate-pulse"
                                 />
                               )}
                             </button>
@@ -603,7 +593,7 @@ export function Sidebar({
                                 ref={menuRef}
                                 role="menu"
                                 aria-label={`Actions for ${thread.title}`}
-                                className="absolute right-1 top-full z-30 mt-1 w-44 rounded-xl border border-border bg-popover p-1 shadow-[var(--shadow-popover)]"
+                                className="anvil-glass anvil-glass-popover absolute right-1 top-full z-30 mt-1 w-44 rounded-xl p-1"
                               >
                                 <button
                                   type="button"
@@ -669,7 +659,7 @@ export function Sidebar({
             )}
           </div>
         )}
-      </aside>
+      </div>
     </Drawer>
   );
 }

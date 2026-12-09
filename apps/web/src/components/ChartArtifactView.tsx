@@ -10,7 +10,7 @@ import {
 import { ArrowDown, ArrowUp, ArrowUpDown, Download } from "lucide-react";
 
 const PALETTE = [
-  "#f59e0b", // amber
+  "var(--brand)", // interface blue
   "#38bdf8", // sky
   "#34d399", // emerald
   "#a78bfa", // violet
@@ -195,7 +195,7 @@ export function ChartArtifactView({
   if (!parsed.ok) {
     return (
       <div className="space-y-2 p-4 text-xs">
-        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-400">
+        <div className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-warning">
           Invalid chart JSON ({parsed.error}) — showing formatted source.
         </div>
         <pre className="max-h-[380px] overflow-auto rounded-lg border border-border bg-background/80 p-3 font-mono text-xs text-foreground">

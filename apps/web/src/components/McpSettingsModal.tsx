@@ -103,11 +103,11 @@ export function McpSettingsModal({
       ref={dialogRef}
       onCancel={onClose}
       aria-labelledby="mcp-settings-title"
-      className="fixed inset-0 m-auto w-[min(94vw,40rem)] rounded-2xl border border-border bg-card p-5 text-foreground shadow-2xl backdrop:bg-black/60"
+      className="anvil-glass anvil-glass-popover fixed inset-0 m-auto max-h-[90dvh] w-[min(94vw,40rem)] overflow-auto rounded-[1.4rem] p-5 text-foreground backdrop:bg-slate-950/50"
     >
       <div className="flex items-center justify-between border-b border-border/70 pb-3">
         <div className="flex items-center gap-2">
-          <Plug className="h-4 w-4 text-amber-500" />
+          <Plug className="h-4 w-4 text-brand" />
           <h2 id="mcp-settings-title" className="text-base font-semibold">
             MCP Servers
           </h2>
@@ -230,7 +230,7 @@ export function McpSettingsModal({
               type="button"
               onClick={() => void handleReload()}
               disabled={busy}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-600 disabled:opacity-50 dark:text-zinc-950 dark:hover:bg-amber-400"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-brand-fill px-3 py-1.5 text-xs font-semibold text-brand-foreground transition-colors hover:bg-brand-fill-hover disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
               Reload config
@@ -274,7 +274,7 @@ export function McpSettingsModal({
                       {server.trust === "auto" ? (
                         <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
                       ) : (
-                        <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
+                        <ShieldAlert className="h-3.5 w-3.5 text-warning" />
                       )}
                       <select
                         aria-label={`Trust policy for ${server.name}`}
@@ -303,7 +303,7 @@ export function McpSettingsModal({
                       className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
                         server.enabled
                           ? "border-border bg-secondary text-secondary-foreground hover:bg-accent"
-                          : "border-amber-500/40 bg-amber-500/15 text-amber-500 hover:bg-amber-500/25"
+                          : "border-brand/40 bg-brand/15 text-brand hover:bg-brand/25"
                       }`}
                     >
                       {server.enabled ? "Disable" : "Enable"}
