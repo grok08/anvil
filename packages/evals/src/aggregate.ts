@@ -1,6 +1,11 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { EvalArm, EvalCategory, EvalRunScorecard } from "./types.ts";
+import type {
+  EvalArm,
+  EvalCategory,
+  EvalRunScorecard,
+  PairwiseScorecard,
+} from "./types.ts";
 
 /**
  * Multi-run aggregation. A single eval run is noisy (see ENGINEERING_LESSONS),
@@ -24,6 +29,8 @@ export interface AggregateStats {
   p95TtftMs: MetricRange;
   medianLatencyMs: MetricRange;
   meanCostPerTurnUsd: MetricRange;
+  ttftBreaches: number | null;
+  latencyBreaches: number;
   totalCostUsd: number;
 }
 
@@ -84,6 +91,8 @@ interface SummaryLike {
   p95TtftMs: number;
   medianLatencyMs: number;
   meanCostPerTurnUsd: number;
+  ttftBreaches?: number;
+  latencyBreaches?: number;
 }
 
 function statsFromSummaries(
@@ -93,6 +102,9 @@ function statsFromSummaries(
   const citationValues = summaries
     .map((summary) => summary.citationAccuracy)
     .filter((value): value is number => value !== null);
+  const ttftBreachValues = summaries
+    .map((summary) => summary.ttftBreaches)
+    .filter((value): value is number => value !== undefined);
 
   return {
     runs: summaries.length,
@@ -120,6 +132,14 @@ function statsFromSummaries(
     meanCostPerTurnUsd: range(
       summaries.map((summary) => summary.meanCostPerTurnUsd),
       6,
+    ),
+    ttftBreaches:
+      ttftBreachValues.length > 0
+        ? ttftBreachValues.reduce((sum, value) => sum + value, 0)
+        : null,
+    latencyBreaches: summaries.reduce(
+      (sum, summary) => sum + (summary.latencyBreaches ?? 0),
+      0,
     ),
     totalCostUsd: round(totalCostUsd, 6),
   };
@@ -315,19 +335,21 @@ export function renderAggregateMarkdown(report: AggregateReport): string {
         : "| Citation accuracy | n/a | n/a | n/a |",
       `| Median TTFT (ms) | ${group.stats.medianTtftMs.mean} | ${group.stats.medianTtftMs.min} | ${group.stats.medianTtftMs.max} |`,
       `| p95 TTFT (ms) | ${group.stats.p95TtftMs.mean} | ${group.stats.p95TtftMs.min} | ${group.stats.p95TtftMs.max} |`,
+      `| TTFT SLA breaches (3 s instant, 15 s grounded/deep) | ${group.stats.ttftBreaches === null ? "n/a" : group.stats.ttftBreaches} | — | — |`,
+      `| Turn latency SLA breaches (>60 s) | ${group.stats.latencyBreaches} | — | — |`,
       `| Cost/turn | ${fmtUsd(group.stats.meanCostPerTurnUsd.mean)} | ${fmtUsd(group.stats.meanCostPerTurnUsd.min)} | ${fmtUsd(group.stats.meanCostPerTurnUsd.max)} |`,
       `| Total cost across runs | ${fmtUsd(group.stats.totalCostUsd)} | — | — |`,
       "",
       "### By category",
       "",
-      "| Category | Runs | Passed / Total | Case pass (mean) | Rubric mean (min–max) | Median TTFT mean | Cost/turn mean |",
-      "| --- | --- | --- | --- | --- | --- | --- |",
+      "| Category | Runs | Passed / Total | Case pass (mean) | Rubric mean (min–max) | Median TTFT mean | TTFT / latency breaches | Cost/turn mean |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- |",
     );
 
     for (const [category, stats] of Object.entries(group.byCategory)) {
       if (!stats) continue;
       lines.push(
-        `| \`${category}\` | ${stats.runs} | ${stats.passedCases}/${stats.totalCases} | ${pct(stats.casePassRate.mean)} | ${pct(stats.rubricPassRate.mean)} (${pct(stats.rubricPassRate.min)}–${pct(stats.rubricPassRate.max)}) | ${stats.medianTtftMs.mean} ms | ${fmtUsd(stats.meanCostPerTurnUsd.mean)} |`,
+        `| \`${category}\` | ${stats.runs} | ${stats.passedCases}/${stats.totalCases} | ${pct(stats.casePassRate.mean)} | ${pct(stats.rubricPassRate.mean)} (${pct(stats.rubricPassRate.min)}–${pct(stats.rubricPassRate.max)}) | ${stats.medianTtftMs.mean} ms | ${stats.ttftBreaches === null ? "n/a" : stats.ttftBreaches} / ${stats.latencyBreaches} | ${fmtUsd(stats.meanCostPerTurnUsd.mean)} |`,
       );
     }
 
@@ -369,4 +391,122 @@ export async function writeAggregateArtifacts(
   ]);
 
   return { jsonPath, markdownPath };
+}
+
+export interface PairwiseAggregateGroup {
+  key: string;
+  candidateArm: EvalArm;
+  referenceArm: EvalArm;
+  candidateModelId: string;
+  referenceModelId: string;
+  judgeModelId: string;
+  runs: number;
+  comparisonIds: string[];
+  candidateWinRate: MetricRange;
+  accuracyWinRate: MetricRange;
+  concisenessWinRate: MetricRange;
+  candidateWinOrTieRate: MetricRange;
+}
+
+export interface PairwiseAggregateReport {
+  createdAt: string;
+  groups: PairwiseAggregateGroup[];
+}
+
+export function aggregatePairwiseScorecards(
+  scorecards: readonly PairwiseScorecard[],
+): PairwiseAggregateReport {
+  if (scorecards.length === 0) {
+    throw new Error("No pairwise scorecards to aggregate");
+  }
+  const grouped = new Map<string, PairwiseScorecard[]>();
+  for (const sc of scorecards) {
+    const key = [
+      sc.candidateArm,
+      sc.candidateModelId,
+      sc.referenceArm,
+      sc.referenceModelId,
+      sc.judgeModelId,
+    ].join("|");
+    const list = grouped.get(key) ?? [];
+    list.push(sc);
+    grouped.set(key, list);
+  }
+
+  const groups: PairwiseAggregateGroup[] = [...grouped.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, items]) => {
+      const first = items[0]!;
+      const accRates = items.map((item) => {
+        if (item.summary.accuracyWinRate !== undefined) {
+          return item.summary.accuracyWinRate;
+        }
+        const total = item.results.length;
+        return total > 0
+          ? round(
+              item.results.filter((r) => r.dimensions.accuracy === "candidate").length / total,
+              4,
+            )
+          : 0;
+      });
+      const conciseRates = items.map((item) => {
+        if (item.summary.concisenessWinRate !== undefined) {
+          return item.summary.concisenessWinRate;
+        }
+        const total = item.results.length;
+        return total > 0
+          ? round(
+              item.results.filter((r) => r.dimensions.conciseness === "candidate").length / total,
+              4,
+            )
+          : 0;
+      });
+      return {
+        key,
+        candidateArm: first.candidateArm,
+        referenceArm: first.referenceArm,
+        candidateModelId: first.candidateModelId,
+        referenceModelId: first.referenceModelId,
+        judgeModelId: first.judgeModelId,
+        runs: items.length,
+        comparisonIds: items.map((i) => i.comparisonId),
+        candidateWinRate: range(items.map((i) => i.summary.candidateWinRate)),
+        accuracyWinRate: range(accRates),
+        concisenessWinRate: range(conciseRates),
+        candidateWinOrTieRate: range(items.map((i) => i.summary.candidateWinOrTieRate)),
+      };
+    });
+
+  return {
+    createdAt: new Date().toISOString(),
+    groups,
+  };
+}
+
+export function renderPairwiseAggregateMarkdown(
+  report: PairwiseAggregateReport,
+): string {
+  const lines: string[] = [
+    "# Anvil Pairwise Aggregate",
+    "",
+    `Generated: ${report.createdAt}`,
+    "",
+  ];
+  for (const group of report.groups) {
+    lines.push(
+      `## ${group.candidateArm} (${group.candidateModelId}) vs ${group.referenceArm} (${group.referenceModelId})`,
+      "",
+      `Runs: ${group.runs} (${group.comparisonIds.join(", ")})`,
+      `Judge: \`${group.judgeModelId}\``,
+      "",
+      "| Metric | Mean | Min | Max |",
+      "| --- | --- | --- | --- |",
+      `| Overall candidate win rate | ${pct(group.candidateWinRate.mean)} | ${pct(group.candidateWinRate.min)} | ${pct(group.candidateWinRate.max)} |`,
+      `| Accuracy win rate | ${pct(group.accuracyWinRate.mean)} | ${pct(group.accuracyWinRate.min)} | ${pct(group.accuracyWinRate.max)} |`,
+      `| Conciseness win rate | ${pct(group.concisenessWinRate.mean)} | ${pct(group.concisenessWinRate.min)} | ${pct(group.concisenessWinRate.max)} |`,
+      `| Candidate win-or-tie rate | ${pct(group.candidateWinOrTieRate.mean)} | ${pct(group.candidateWinOrTieRate.min)} | ${pct(group.candidateWinOrTieRate.max)} |`,
+      "",
+    );
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
 }

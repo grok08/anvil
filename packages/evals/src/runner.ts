@@ -26,7 +26,8 @@ import {
   type SkillRegistry,
 } from "@anvil/skills";
 import {
-  createDockerCodeSandboxFromEnv,
+  createDefaultCodeSandbox,
+  createReadabilityPageExtractor,
   createResearchPipelineFromEnv,
 } from "@anvil/tools";
 import { streamText, type LanguageModel, type ModelMessage } from "ai";
@@ -210,7 +211,7 @@ export function createAnvilEngineExecutor(options: {
   skills: SkillRegistry;
   router?: TurnRouter;
   researcher?: TurnResearcher;
-  /** Code sandbox for codeSandbox/selectiveVerify turns; null disables it. Defaults to Docker from env. */
+  /** Code sandbox for codeSandbox/selectiveVerify turns; null disables it. Defaults to LocalWasmSandbox (or Docker via ANVIL_SANDBOX). */
   sandbox?: TurnCodeSandbox | null;
 }): ArmExecutor {
   const router =
@@ -219,10 +220,11 @@ export function createAnvilEngineExecutor(options: {
     options.researcher !== undefined
       ? options.researcher
       : createResearchPipelineFromEnv();
+  const pageExtractor = createReadabilityPageExtractor();
   const sandbox =
     options.sandbox === null
       ? undefined
-      : (options.sandbox ?? createDockerCodeSandboxFromEnv());
+      : (options.sandbox ?? createDefaultCodeSandbox());
 
   return async ({ evalCase, modelId, flags, sessionId }) => {
     const userId = `eval_user_${evalCase.id}`;
@@ -230,7 +232,7 @@ export function createAnvilEngineExecutor(options: {
     const memory = createModelBackedMemoryCurator({
       store,
       gateway: options.gateway,
-      extractorModelId: modelId,
+      extractorModelId: modelId === "auto" ? DEFAULT_CHAT_MODEL : modelId,
     });
 
     const engine = new TurnEngine({
@@ -238,6 +240,7 @@ export function createAnvilEngineExecutor(options: {
       skills: options.skills,
       router,
       researcher,
+      pageExtractor,
       sandbox,
       memory,
     });
@@ -249,6 +252,8 @@ export function createAnvilEngineExecutor(options: {
       const handle = engine.runTurn({
         threadId: sessionId,
         userId,
+        projectId: evalCase.projectId ?? null,
+        projectCustomInstructions: evalCase.projectCustomInstructions,
         memoryMode: "full",
         awaitMemoryExtraction: true,
         input: prompt,
@@ -278,7 +283,7 @@ export function createAnvilEngineExecutor(options: {
       const reasoningTokens = result.usage?.reasoningTokens ?? 0;
       const textTokens = Math.max(0, outputTokens - reasoningTokens);
       const costUsd = estimateTurnCostUsd({
-        modelId,
+        modelId: result.modelId,
         inputTokens,
         cachedInputTokens,
         outputTokens,
@@ -289,6 +294,8 @@ export function createAnvilEngineExecutor(options: {
 
       responses.push({
         prompt,
+        effort: result.route.effort,
+        resolvedModelId: result.modelId,
         response: result.assistantText,
         ttftMs: result.ttftMs ?? result.latencyMs,
         latencyMs: result.latencyMs,
@@ -377,12 +384,17 @@ export async function runEvalSuite(
   }
 
   const gateway = options.gateway ?? createModelGateway();
+  const ownedSandbox =
+    !options.executor && arm === "anvil-flash"
+      ? createDefaultCodeSandbox()
+      : undefined;
   const executor: ArmExecutor =
     options.executor ??
     (arm === "anvil-flash"
       ? createAnvilEngineExecutor({
           gateway,
           skills: await createBuiltinSkillRegistry(),
+          sandbox: ownedSandbox ?? null,
         })
       : createRawModelExecutor(
           (id, sessionId) => gateway.resolveChatModel(id, { sessionId }).model,
@@ -453,7 +465,8 @@ export async function runEvalSuite(
           Math.round(
             turnResponses.reduce((sum, t) => sum + t.costUsd, 0) * 1_000_000,
           ) / 1_000_000;
-        const citationAccuracy = computeCaseCitationAccuracy(
+        const citationAccuracy = turnResponses.some((turn) => turn.citationValidationUnavailable)
+          ? null : computeCaseCitationAccuracy(
           turnResponses.map((t) => t.citationStats),
           requiresCitations,
         );
@@ -521,7 +534,17 @@ export async function runEvalSuite(
     }
   }
 
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  try {
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  } finally {
+    if (
+      ownedSandbox &&
+      "dispose" in ownedSandbox &&
+      typeof ownedSandbox.dispose === "function"
+    ) {
+      ownedSandbox.dispose();
+    }
+  }
 
   return buildScorecard({
     runId,

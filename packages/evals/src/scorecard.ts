@@ -81,6 +81,8 @@ function summarizeGroup(results: CaseExecutionResult[]): CategorySummary {
   );
   const totalCost = successful.reduce((sum, r) => sum + r.totalCostUsd, 0);
   const ttfts = successful.map((r) => r.medianTtftMs);
+  const measuredTurns = successful.flatMap((result) => result.turnResponses);
+  const routedTurns = measuredTurns.filter((turn) => turn.effort !== undefined);
 
   return {
     totalCases,
@@ -96,6 +98,10 @@ function summarizeGroup(results: CaseExecutionResult[]): CategorySummary {
     medianLatencyMs:
       Math.round(median(successful.map((r) => r.totalLatencyMs)) * 100) / 100,
     meanCostPerTurnUsd: totalTurns > 0 ? round6(totalCost / totalTurns) : 0,
+    ttftBreaches: routedTurns.length
+      ? routedTurns.filter((turn) => turn.ttftMs > (turn.effort === "instant" ? 3000 : 15_000)).length
+      : undefined,
+    latencyBreaches: measuredTurns.filter((turn) => turn.latencyMs > 60_000).length,
   };
 }
 
@@ -205,13 +211,15 @@ export function renderScorecardMarkdown(scorecard: EvalRunScorecard): string {
     `| Errored Cases | ${scorecard.summary.erroredCases} |`,
     `| Median / p95 TTFT | ${scorecard.summary.medianTtftMs} ms / ${scorecard.summary.p95TtftMs} ms |`,
     `| Median Latency | ${scorecard.summary.medianLatencyMs} ms |`,
+    `| TTFT SLA Breaches (3 s instant, 15 s grounded/deep) | ${scorecard.summary.ttftBreaches ?? "n/a"} |`,
+    `| Turn Latency SLA Breaches (>60 s) | ${scorecard.summary.latencyBreaches ?? "n/a"} |`,
     `| Tokens (in / text out / reasoning out) | ${scorecard.summary.totalInputTokens} / ${scorecard.summary.totalTextTokens} / ${scorecard.summary.totalReasoningTokens} |`,
     `| Total Cost / Mean Cost per Turn | ${fmtUsd(scorecard.summary.totalCostUsd)} / ${fmtUsd(scorecard.summary.meanCostPerTurnUsd)} |`,
     "",
     "## Breakdown by Category",
     "",
-    "| Category | Passed | Case Pass | Rubric Pass | Forbidden | Citations | Median TTFT | Cost/Turn |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| Category | Passed | Case Pass | Rubric Pass | Forbidden | Citations | Median TTFT | TTFT / latency breaches | Cost/Turn |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
 
   for (const [category, stats] of Object.entries(scorecard.byCategory)) {
@@ -219,7 +227,7 @@ export function renderScorecardMarkdown(scorecard: EvalRunScorecard): string {
     const catCite =
       stats.citationAccuracy === null ? "n/a" : pct(stats.citationAccuracy);
     lines.push(
-      `| \`${category}\` | ${stats.passedCases}/${stats.totalCases} | ${pct(stats.casePassRate)} | ${pct(stats.rubricPassRate)} | ${pct(stats.forbiddenViolationRate)} | ${catCite} | ${stats.medianTtftMs} ms | ${fmtUsd(stats.meanCostPerTurnUsd)} |`,
+      `| \`${category}\` | ${stats.passedCases}/${stats.totalCases} | ${pct(stats.casePassRate)} | ${pct(stats.rubricPassRate)} | ${pct(stats.forbiddenViolationRate)} | ${catCite} | ${stats.medianTtftMs} ms | ${stats.ttftBreaches ?? "n/a"} / ${stats.latencyBreaches ?? "n/a"} | ${fmtUsd(stats.meanCostPerTurnUsd)} |`,
     );
   }
 

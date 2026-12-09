@@ -5,10 +5,12 @@ import { join, resolve } from "node:path";
 import { createModelGateway } from "@anvil/models";
 import { DEFAULT_EXPERIMENT_FLAGS } from "@anvil/protocol";
 import {
+  aggregatePairwiseScorecards,
   aggregateScorecards,
   analyzeCitations,
   buildNaiveMemorySystemPrompt,
   buildScorecard,
+  computeLatencySlaReference,
   CORE_EVAL_CASE_IDS,
   computeCaseCitationAccuracy,
   createBlindPairwiseJudge,
@@ -19,7 +21,11 @@ import {
   GOLDEN_EVAL_SUITE,
   PairwiseScorecardSchema,
   parseCliArgs,
+  REALWORLD_EVAL_CASE_IDS,
+  REALWORLD_EVAL_CASES,
+  reconcileMessyCsvReference,
   renderAggregateMarkdown,
+  renderPairwiseAggregateMarkdown,
   renderPairwiseMarkdown,
   renderScorecardMarkdown,
   runEvalSuite,
@@ -621,10 +627,10 @@ describe("@anvil/evals", () => {
         results,
       });
 
-    const after1 = build("after-1", { ...DEFAULT_EXPERIMENT_FLAGS }, [
+    const after1 = build("after-1", { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: true }, [
       makeResult("md-a", "math_data", true, 1, 0.01),
     ]);
-    const after2 = build("after-2", { ...DEFAULT_EXPERIMENT_FLAGS }, [
+    const after2 = build("after-2", { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: true }, [
       makeResult("md-a", "math_data", false, 0.5, 0.02),
     ]);
     const before = build(
@@ -657,7 +663,7 @@ describe("@anvil/evals", () => {
     expect(markdown).toContain("flags off: codeSandbox, selectiveVerify");
     expect(markdown).toContain("`md-a`");
 
-    const mixed = build("after-3", { ...DEFAULT_EXPERIMENT_FLAGS }, [
+    const mixed = build("after-3", { ...DEFAULT_EXPERIMENT_FLAGS, selectiveVerify: true }, [
       makeResult("md-b", "math_data", true, 1, 0.01),
     ]);
     const mixedReport = aggregateScorecards([after1, mixed]);
@@ -665,5 +671,241 @@ describe("@anvil/evals", () => {
     expect(renderAggregateMarkdown(mixedReport)).toContain(
       "different case sets",
     );
+  });
+
+  test("scorecard and aggregate track TTFT SLA breaches (3s instant / 15s grounded&deep) and >60s latency breaches", () => {
+    const makeTurnedResult = (
+      caseId: string,
+      category: EvalCategory,
+      turns: Array<{ effort: "instant" | "grounded" | "deep"; ttftMs: number; latencyMs: number }>,
+    ): CaseExecutionResult => ({
+      caseId,
+      category,
+      arm: "anvil-flash",
+      modelId: "opencode-go/deepseek-v4.1-flash",
+      requiresCitations: false,
+      turnResponses: turns.map((t) => ({
+        prompt: "p",
+        effort: t.effort,
+        response: "ok",
+        ttftMs: t.ttftMs,
+        latencyMs: t.latencyMs,
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 10,
+        reasoningTokens: 0,
+        textTokens: 10,
+        costUsd: 0.001,
+        citationStats: {
+          bracketMarkers: [],
+          validBracketMarkers: 0,
+          invalidBracketMarkers: 0,
+          urls: [],
+          hasGroundedSource: false,
+        },
+      })),
+      totalLatencyMs: turns.reduce((s, t) => s + t.latencyMs, 0),
+      medianTtftMs: turns[0]!.ttftMs,
+      totalInputTokens: 10,
+      totalOutputTokens: 10,
+      totalReasoningTokens: 0,
+      totalTextTokens: 10,
+      totalCostUsd: 0.001,
+      citationAccuracy: null,
+      verdict: {
+        casePassed: true,
+        rubricPassRate: 1,
+        forbiddenViolationCount: 0,
+        rubricResults: [],
+        forbiddenViolations: [],
+        notes: "",
+      },
+    });
+
+    const sc = buildScorecard({
+      runId: "sla-check-1",
+      startedAt: "2026-12-09T00:00:00.000Z",
+      completedAt: "2026-12-09T00:01:00.000Z",
+      arm: "anvil-flash",
+      modelId: "opencode-go/deepseek-v4.1-flash",
+      judgeModelId: "opencode-go/gpt-6-luna",
+      flags: { ...DEFAULT_EXPERIMENT_FLAGS },
+      results: [
+        // instant: 3001ms breaches >3s; 2999ms passes
+        makeTurnedResult("qf-1", "quick_fact", [
+          { effort: "instant", ttftMs: 3001, latencyMs: 5000 },
+          { effort: "instant", ttftMs: 2999, latencyMs: 60_001 },
+        ]),
+        // grounded: 15000ms does NOT breach (>15s); 15001ms breaches
+        makeTurnedResult("dr-1", "deep_research", [
+          { effort: "grounded", ttftMs: 15_000, latencyMs: 20_000 },
+          { effort: "deep", ttftMs: 15_001, latencyMs: 65_000 },
+        ]),
+      ],
+    });
+
+    expect(sc.summary.ttftBreaches).toBe(2);
+    expect(sc.summary.latencyBreaches).toBe(2);
+    expect(sc.byCategory.quick_fact?.ttftBreaches).toBe(1);
+    expect(sc.byCategory.quick_fact?.latencyBreaches).toBe(1);
+    expect(sc.byCategory.deep_research?.ttftBreaches).toBe(1);
+    expect(sc.byCategory.deep_research?.latencyBreaches).toBe(1);
+
+    const scMd = renderScorecardMarkdown(sc);
+    expect(scMd).toContain("TTFT SLA Breaches (3 s instant, 15 s grounded/deep) | 2");
+    expect(scMd).toContain("Turn Latency SLA Breaches (>60 s) | 2");
+
+    const agg = aggregateScorecards([sc]);
+    expect(agg.groups[0]!.stats.ttftBreaches).toBe(2);
+    expect(agg.groups[0]!.stats.latencyBreaches).toBe(2);
+    const aggMd = renderAggregateMarkdown(agg);
+    expect(aggMd).toContain("TTFT SLA breaches (3 s instant, 15 s grounded/deep) | 2");
+    expect(aggMd).toContain("Turn latency SLA breaches (>60 s) | 2");
+  });
+
+  test("pairwise separates accuracyWinRate from concisenessWinRate when accuracy is a tie", async () => {
+    const dummyCase = GOLDEN_EVAL_SUITE[0]!;
+    const makeStubResult = (arm: "anvil-flash" | "reference-frontier"): CaseExecutionResult => ({
+      caseId: dummyCase.id,
+      category: dummyCase.category,
+      arm,
+      modelId: arm === "anvil-flash" ? "opencode-go/deepseek-v4.1-flash" : "opencode-go/qwen4-max",
+      requiresCitations: false,
+      turnResponses: [
+        {
+          prompt: dummyCase.turns[0]!,
+          response: arm === "anvil-flash" ? "Concise exact answer." : "Verbose exact answer.",
+          ttftMs: 500,
+          latencyMs: 1200,
+          inputTokens: 20,
+          cachedInputTokens: 0,
+          outputTokens: 15,
+          reasoningTokens: 0,
+          textTokens: 15,
+          costUsd: 0.001,
+          citationStats: {
+            bracketMarkers: [],
+            validBracketMarkers: 0,
+            invalidBracketMarkers: 0,
+            urls: [],
+            hasGroundedSource: false,
+          },
+        },
+      ],
+      totalLatencyMs: 1200,
+      medianTtftMs: 500,
+      totalInputTokens: 20,
+      totalOutputTokens: 15,
+      totalReasoningTokens: 0,
+      totalTextTokens: 15,
+      totalCostUsd: 0.001,
+      citationAccuracy: null,
+      verdict: {
+        casePassed: true,
+        rubricPassRate: 1,
+        forbiddenViolationCount: 0,
+        rubricResults: [],
+        forbiddenViolations: [],
+        notes: "",
+      },
+    });
+
+    const candSc = buildScorecard({
+      runId: "cand-1",
+      startedAt: "2026-12-09T00:00:00.000Z",
+      completedAt: "2026-12-09T00:00:10.000Z",
+      arm: "anvil-flash",
+      modelId: "opencode-go/deepseek-v4.1-flash",
+      judgeModelId: "opencode-go/gpt-6-luna",
+      flags: { ...DEFAULT_EXPERIMENT_FLAGS },
+      results: [makeStubResult("anvil-flash")],
+    });
+    const refSc = buildScorecard({
+      runId: "ref-1",
+      startedAt: "2026-12-09T00:00:00.000Z",
+      completedAt: "2026-12-09T00:00:10.000Z",
+      arm: "reference-frontier",
+      modelId: "opencode-go/qwen4-max",
+      judgeModelId: "opencode-go/gpt-6-luna",
+      flags: { ...DEFAULT_EXPERIMENT_FLAGS },
+      results: [makeStubResult("reference-frontier")],
+    });
+
+    const pairwise = await runPairwiseComparison({
+      comparisonId: "pair-acc-vs-concise",
+      candidate: candSc,
+      reference: refSc,
+      cases: [dummyCase],
+      judge: {
+        modelId: "stub-judge",
+        async compare({ evalCase, slotOrder }) {
+          return {
+            caseId: evalCase.id,
+            category: evalCase.category,
+            slotOrder,
+            winner: "candidate",
+            dimensions: {
+              accuracy: "tie",
+              structure: "tie",
+              conciseness: "candidate",
+              personalization: "tie",
+            },
+            rationale: "Both accurate, candidate was more concise.",
+          };
+        },
+      },
+    });
+
+    expect(pairwise.summary.candidateWinRate).toBe(1);
+    expect(pairwise.summary.accuracyWinRate).toBe(0);
+    expect(pairwise.summary.concisenessWinRate).toBe(1);
+
+    const md = renderPairwiseMarkdown(pairwise);
+    expect(md).toContain("| Candidate Wins | 1 / 1 (100.0%) |");
+    expect(md).toContain("| Candidate Accuracy Win Rate | 0.0% |");
+    expect(md).toContain("| Candidate Conciseness Win Rate | 100.0% |");
+
+    const pairAgg = aggregatePairwiseScorecards([pairwise]);
+    expect(pairAgg.groups[0]!.candidateWinRate.mean).toBe(1);
+    expect(pairAgg.groups[0]!.accuracyWinRate.mean).toBe(0);
+    expect(pairAgg.groups[0]!.concisenessWinRate.mean).toBe(1);
+    expect(renderPairwiseAggregateMarkdown(pairAgg)).toContain("| Accuracy win rate | 0.0% |");
+  });
+
+  test("realworld suite has 12 non-Anvil cases, non-overlapping IDs with core, and valid CLI selection", () => {
+    expect(REALWORLD_EVAL_CASES).toHaveLength(12);
+    expect(REALWORLD_EVAL_CASE_IDS).toHaveLength(12);
+
+    const coreSet = new Set(CORE_EVAL_CASE_IDS);
+    for (const rw of REALWORLD_EVAL_CASES) {
+      expect(coreSet.has(rw.id)).toBe(false);
+      // Zero Anvil self-referential prompts
+      for (const turn of rw.turns) {
+        expect(turn.toLowerCase()).not.toContain("anvil");
+      }
+    }
+
+    const selectedRw = selectSuiteCases("realworld");
+    expect(selectedRw).toHaveLength(12);
+    expect(selectedRw.map((c) => c.id)).toEqual([...REALWORLD_EVAL_CASE_IDS]);
+    expect(selectSuiteCases("core")).toHaveLength(15);
+    expect(selectSuiteCases("full").length).toBeGreaterThanOrEqual(39 + 12);
+
+    const parsedCli = parseCliArgs(["--suite", "realworld", "--list"]);
+    expect(parsedCli.suite).toBe("realworld");
+    expect(parsedCli.list).toBe(true);
+
+    // Deterministic reference checks for math_data realworld cases
+    const csvSummary = reconcileMessyCsvReference();
+    expect(csvSummary.validLedgerRows).toBe(9);
+    expect(csvSummary.skippedRows).toBe(8);
+    expect(csvSummary.netCents).toBe(531959);
+    expect(csvSummary.netDollars).toBe("$5319.59");
+    expect(csvSummary.checksum).toBeGreaterThan(0);
+
+    const slaSummary = computeLatencySlaReference();
+    expect(slaSummary.totalRequests).toBe(120);
+    expect(slaSummary.p95LatencyMs).toBeGreaterThan(200);
+    expect(slaSummary.slaBreachCount).toBeGreaterThan(0);
   });
 });

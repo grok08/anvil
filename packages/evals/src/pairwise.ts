@@ -195,11 +195,18 @@ function summarizePairwiseGroup(
   const referenceWins = results.filter((r) => r.winner === "reference").length;
   const ties = results.filter((r) => r.winner === "tie").length;
 
+  const accuracyWins = results.filter((r) => r.dimensions.accuracy === "candidate").length;
+  const concisenessWins = results.filter((r) => r.dimensions.conciseness === "candidate").length;
+
   return {
     totalCases,
     candidateWins,
     referenceWins,
     ties,
+    accuracyWinRate:
+      totalCases > 0 ? Math.round((accuracyWins / totalCases) * 10_000) / 10_000 : 0,
+    concisenessWinRate:
+      totalCases > 0 ? Math.round((concisenessWins / totalCases) * 10_000) / 10_000 : 0,
     candidateWinRate:
       totalCases > 0 ? Math.round((candidateWins / totalCases) * 10_000) / 10_000 : 0,
     candidateWinOrTieRate:
@@ -331,17 +338,19 @@ export function renderPairwiseMarkdown(report: PairwiseScorecard): string {
     `| Reference Wins | ${report.summary.referenceWins} / ${report.summary.totalCases} |`,
     `| Ties | ${report.summary.ties} / ${report.summary.totalCases} |`,
     `| Candidate Win-or-Tie Rate | ${pct(report.summary.candidateWinOrTieRate)} |`,
+    `| Candidate Accuracy Win Rate | ${report.summary.accuracyWinRate === undefined ? "n/a" : pct(report.summary.accuracyWinRate)} |`,
+    `| Candidate Conciseness Win Rate | ${report.summary.concisenessWinRate === undefined ? "n/a" : pct(report.summary.concisenessWinRate)} |`,
     "",
     "## Breakdown by Category",
     "",
-    "| Category | Candidate Wins | Reference Wins | Ties | Candidate Win Rate |",
-    "| --- | --- | --- | --- | --- |",
+    "| Category | Candidate Wins | Reference Wins | Ties | Candidate Win Rate | Accuracy Win Rate | Conciseness Win Rate |",
+    "| --- | --- | --- | --- | --- | --- | --- |",
   ];
 
   for (const [category, stats] of Object.entries(report.byCategory)) {
     if (!stats) continue;
     lines.push(
-      `| \`${category}\` | ${stats.candidateWins} | ${stats.referenceWins} | ${stats.ties} | ${pct(stats.candidateWinRate)} |`,
+      `| \`${category}\` | ${stats.candidateWins} | ${stats.referenceWins} | ${stats.ties} | ${pct(stats.candidateWinRate)} | ${stats.accuracyWinRate === undefined ? "n/a" : pct(stats.accuracyWinRate)} | ${stats.concisenessWinRate === undefined ? "n/a" : pct(stats.concisenessWinRate)} |`,
     );
   }
 

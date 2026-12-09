@@ -1,5 +1,6 @@
 import { EvalCaseSchema, type EvalCase, type SeedFact } from "../types.ts";
 import { GENERATED_EVAL_CASES } from "./generated.ts";
+import { REALWORLD_EVAL_CASES } from "./realworld.ts";
 
 // Shared pool of 16 noisy distractor facts injected across personalization cases
 // to test relevance gating and restraint against realistic memory clutter.
@@ -930,4 +931,5 @@ const RAW_GOLDEN_CASES: EvalCase[] = [
 export const GOLDEN_EVAL_SUITE: readonly EvalCase[] = [
   ...RAW_GOLDEN_CASES,
   ...GENERATED_EVAL_CASES,
+  ...REALWORLD_EVAL_CASES,
 ].map((evalCase) => EvalCaseSchema.parse(evalCase));

@@ -2,6 +2,7 @@ export * from "./types.ts";
 export * from "./pricing.ts";
 export * from "./citations.ts";
 export * from "./suite/golden.ts";
+export * from "./suite/realworld.ts";
 export * from "./judge.ts";
 export * from "./pairwise.ts";
 export * from "./runner.ts";

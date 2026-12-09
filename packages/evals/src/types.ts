@@ -1,5 +1,6 @@
 import {
   AttemptRecordSchema,
+  EffortTierSchema,
   ExperimentFlagsSchema,
   MemoryCitationSchema,
   SourceRecordSchema,
@@ -30,7 +31,7 @@ export const EVAL_CATEGORIES: readonly EvalCategory[] =
  * Named case selections. `core` is the fast loop for iterative work; `full` is
  * the milestone gate. Keep the core set stable so before/after runs compare.
  */
-export const EvalSuiteNameSchema = z.enum(["core", "full"]);
+export const EvalSuiteNameSchema = z.enum(["core", "full", "realworld"]);
 export type EvalSuiteName = z.infer<typeof EvalSuiteNameSchema>;
 
 export const EvalArmSchema = z.enum([
@@ -53,6 +54,8 @@ export type SeedProfile = z.infer<typeof SeedProfileSchema>;
 export const EvalCaseSchema = z.object({
   id: z.string().min(1),
   category: EvalCategorySchema,
+  projectId: z.string().min(1).nullable().optional(),
+  projectCustomInstructions: z.string().optional(),
   seedProfile: SeedProfileSchema.optional(),
   seedFacts: z.array(SeedFactSchema).optional(),
   turns: z.array(z.string().min(1)).min(1),
@@ -73,6 +76,8 @@ export type CitationStats = z.infer<typeof CitationStatsSchema>;
 
 export const TurnResponseRecordSchema = z.object({
   prompt: z.string(),
+  effort: EffortTierSchema.optional(),
+  resolvedModelId: z.string().optional(),
   response: z.string(),
   ttftMs: z.number().nonnegative(),
   latencyMs: z.number().nonnegative(),
@@ -83,6 +88,7 @@ export const TurnResponseRecordSchema = z.object({
   textTokens: z.number().int().nonnegative(),
   costUsd: z.number().nonnegative(),
   citationStats: CitationStatsSchema,
+  citationValidationUnavailable: z.boolean().optional(),
   sources: z.array(SourceRecordSchema).optional(),
   memoryCitations: z.array(MemoryCitationSchema).optional(),
   attempts: z.array(AttemptRecordSchema).optional(),
@@ -148,6 +154,8 @@ export const CategorySummarySchema = z.object({
   p95TtftMs: z.number().nonnegative(),
   medianLatencyMs: z.number().nonnegative(),
   meanCostPerTurnUsd: z.number().nonnegative(),
+  ttftBreaches: z.number().int().nonnegative().optional(),
+  latencyBreaches: z.number().int().nonnegative().optional(),
 });
 export type CategorySummary = z.infer<typeof CategorySummarySchema>;
 
@@ -199,6 +207,8 @@ export const PairwiseCategorySummarySchema = z.object({
   ties: z.number().int().nonnegative(),
   candidateWinRate: z.number().min(0).max(1),
   candidateWinOrTieRate: z.number().min(0).max(1),
+  accuracyWinRate: z.number().min(0).max(1).optional(),
+  concisenessWinRate: z.number().min(0).max(1).optional(),
 });
 export type PairwiseCategorySummary = z.infer<
   typeof PairwiseCategorySummarySchema

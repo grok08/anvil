@@ -1,4 +1,5 @@
 import { GOLDEN_EVAL_SUITE } from "./suite/golden.ts";
+import { REALWORLD_EVAL_CASES } from "./suite/realworld.ts";
 import type { EvalCase, EvalSuiteName } from "./types.ts";
 
 /**
@@ -23,12 +24,20 @@ export const CORE_EVAL_CASE_IDS: readonly string[] = [
   "cd-sku-normalizer-many-examples",
 ];
 
+export const REALWORLD_EVAL_CASE_IDS: readonly string[] = REALWORLD_EVAL_CASES.map(
+  (evalCase) => evalCase.id,
+);
+
 export function selectSuiteCases(
   suite: EvalSuiteName,
   cases: readonly EvalCase[] = GOLDEN_EVAL_SUITE,
 ): EvalCase[] {
   if (suite === "full") {
     return [...cases];
+  }
+  if (suite === "realworld") {
+    const rw = new Set(REALWORLD_EVAL_CASE_IDS);
+    return cases.filter((evalCase) => rw.has(evalCase.id));
   }
   const core = new Set(CORE_EVAL_CASE_IDS);
   return cases.filter((evalCase) => core.has(evalCase.id));

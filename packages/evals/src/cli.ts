@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { DEFAULT_CHAT_MODEL, createModelGateway } from "@anvil/models";
 import { ExperimentFlagsSchema, type ExperimentFlags } from "@anvil/protocol";
-import { createDockerCodeSandboxFromEnv } from "@anvil/tools";
+import { createDefaultCodeSandbox, DockerCodeSandbox } from "@anvil/tools";
 import {
   createBlindPairwiseJudge,
   runPairwiseComparison,
@@ -52,6 +52,7 @@ export interface ParsedCliArgs {
   aggregatePaths: string[];
   outDir: string;
   disabledFlags: (keyof ExperimentFlags)[];
+  verify: boolean;
   label?: string;
   list: boolean;
   help: boolean;
@@ -71,13 +72,14 @@ Options:
   --compare-reference <file>   Existing reference JSON scorecard path for offline blind pairwise judging
   --category <name>            Filter by category (repeatable or comma-separated)
   --case <id>                  Filter by specific eval case ID (repeatable or comma-separated)
-  --suite <name>               Named case set: core | full (default: full)
+  --suite <name>               Named case set: core | realworld | full (default: full)
   --limit <n>                  Max number of cases to run
   --concurrency <n>            Parallel case workers (default: 3)
   --repeat <n>                 Run the whole selected suite n times and aggregate (default: 1)
   --aggregate <file>           Aggregate existing scorecard JSON files instead of running models
   --out-dir <path>             Output directory for scorecards (default: evals/runs)
   --disable-flags <names>      Comma-separated ExperimentFlags to turn off for ablations (e.g. codeSandbox,selectiveVerify)
+  --verify                    Opt into the selective verifier for Anvil turns
   --label <name>               Suffix appended to the run ID (e.g. m4-before)
   --list                       Print all matching golden eval cases without invoking models
   --help                       Show this help message
@@ -116,6 +118,7 @@ export function parseCliArgs(
       aggregate: { type: "string", multiple: true },
       "out-dir": { type: "string" },
       "disable-flags": { type: "string", multiple: true },
+      verify: { type: "boolean", default: false },
       label: { type: "string" },
       list: { type: "boolean", default: false },
       help: { type: "boolean", default: false },
@@ -207,6 +210,7 @@ export function parseCliArgs(
     aggregatePaths,
     outDir,
     disabledFlags,
+    verify: values.verify ?? false,
     label,
     list: values.list ?? false,
     help: values.help ?? false,
@@ -306,18 +310,29 @@ export async function runCli(argv: string[]): Promise<number> {
   );
 
   const flags = defaultFlagsForArm(parsed.arm);
+  if (parsed.verify && parsed.arm === "anvil-flash") flags.selectiveVerify = true;
   for (const flag of parsed.disabledFlags) {
     flags[flag] = false;
   }
   if (parsed.arm === "anvil-flash" && flags.codeSandbox) {
-    const sandbox = createDockerCodeSandboxFromEnv();
-    if (sandbox && (await sandbox.isAvailable())) {
-      const images = await sandbox.prepare();
-      process.stdout.write(
-        `Code sandbox images: ${Object.entries(images).map(([image, state]) => `${image}=${state}`).join(", ")}\n`,
-      );
-    } else {
-      process.stdout.write("Code sandbox: Docker unavailable; sandbox steps will degrade gracefully.\n");
+    const sandbox = createDefaultCodeSandbox();
+    try {
+      if (sandbox instanceof DockerCodeSandbox) {
+        if (await sandbox.isAvailable()) {
+          const images = await sandbox.prepare();
+          process.stdout.write(
+            `Code sandbox images: ${Object.entries(images).map(([image, state]) => `${image}=${state}`).join(", ")}\n`,
+          );
+        } else {
+          process.stdout.write("Code sandbox: Docker unavailable; sandbox steps will degrade gracefully.\n");
+        }
+      } else if (sandbox) {
+        process.stdout.write(`Code sandbox: ${sandbox.name}\n`);
+      }
+    } finally {
+      if (sandbox && "dispose" in sandbox && typeof sandbox.dispose === "function") {
+        sandbox.dispose();
+      }
     }
   }
 
