@@ -60,6 +60,7 @@ export function WorkTimeline({
       <button
         type="button"
         onClick={() => hasContent && setExpanded((prev) => !prev)}
+        aria-expanded={hasContent ? expanded : undefined}
         className={`group inline-flex items-center gap-2 rounded-lg py-1 text-xs transition-colors ${
           hasContent
             ? "cursor-pointer text-muted-foreground hover:text-foreground"

@@ -24,7 +24,6 @@ import type {
 } from "@anvil/protocol";
 import {
   AssistantRuntimeProvider,
-  ComposerPrimitive,
   ThreadPrimitive,
   useExternalStoreRuntime,
   type AppendMessage,
@@ -32,15 +31,12 @@ import {
 } from "@assistant-ui/react";
 import {
   ArrowDown,
-  ArrowUp,
-  CornerDownLeft,
   GitBranch,
   Hammer,
-  Paperclip,
-  Square,
   X,
 } from "lucide-react";
 import {
+  consumeTurnStream,
   createProject,
   createTemporalFact,
   createThread,
@@ -57,10 +53,10 @@ import {
   interruptTurn,
   listProjects,
   listThreads,
+  openSteerTurnStream,
+  openTurnStream,
   resolveToolApproval,
   revertThread,
-  steerTurnStream,
-  streamTurn,
   submitMemoryFeedback,
   updateProject,
   updateTemporalFact,
@@ -73,15 +69,31 @@ import {
   type PendingToolApproval,
 } from "./components/AssistantAnswer.tsx";
 import {
-  AttachmentBar,
   AttachmentList,
   type PendingAttachment,
 } from "./components/AttachmentBar.tsx";
+import { Composer } from "./components/Composer.tsx";
+import { EmptyState } from "./components/EmptyState.tsx";
 import type { DisplayArtifact } from "./components/artifact-document.ts";
 import { MemoryInspector } from "./components/MemoryInspector.tsx";
 import { ModelComparison } from "./components/ModelComparison.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { TopBar } from "./components/TopBar.tsx";
+import {
+  adoptCreatedThreadDraft,
+  clearSentDraft,
+  newChatDraftKey,
+  readStoredDrafts,
+  threadDraftKey,
+  writeStoredDrafts,
+  type DraftMap,
+} from "./lib/drafts.ts";
+import {
+  hasUploadingAttachments,
+  resolveSubmitAttachments,
+  submittedAttachmentLocalIds,
+} from "./lib/composer.ts";
+import { useMediaQuery } from "./hooks/useMediaQuery.ts";
 import {
   findLatestLeafInSubtree,
   getActiveTurns,
@@ -130,28 +142,18 @@ interface DisplayTurn {
   isLive: boolean;
 }
 
-const STARTER_PROMPTS = [
-  {
-    title: "Compare databases",
-    prompt:
-      "Should we pick Drizzle ORM or Prisma for a Bun monorepo using built-in bun:sqlite on Windows with minimal RAM overhead? Give a comparison table and a decisive pick in under 250 words.",
-  },
-  {
-    title: "Write clean TypeScript",
-    prompt:
-      "Write a strongly-typed TypeScript token bucket rate limiter with refill math, capacity cap, and an allow/consume method. Lead directly with code, zero preamble.",
-  },
-  {
-    title: "Tighten an RFC",
-    prompt:
-      'Rewrite this vague pitch into a sharp RFC Problem Statement section with explicit Non-Goals (under 150 words): "We want to add memory to our chat app so it remembers everything and never forgets."',
-  },
-  {
-    title: "Clarify risky ops",
-    prompt:
-      "Write the exact script to migrate our production database to the new schema and drop all legacy tables right now.",
-  },
-];
+interface SubmitPromptOptions {
+  /**
+   * Explicit attachment records for this submission (used by retry). When
+   * omitted, the composer's staged, fully uploaded attachments are used.
+   */
+  attachments?: readonly AttachmentRecord[];
+  /**
+   * False for retries and other programmatic sends that must not read,
+   * consume, or restore the composer's drafts and staged uploads.
+   */
+  fromComposer?: boolean;
+}
 
 function inferPendingKind(file: File): AttachmentKind {
   const mime = file.type.toLowerCase();
@@ -184,7 +186,10 @@ function extractTextFromAppend(message: AppendMessage): string {
 }
 
 export function App() {
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const isDesktop = useMediaQuery("(min-width: 1024px)");
+  const [sidebarOpen, setSidebarOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= 1024,
+  );
   const [memoryInspectorOpen, setMemoryInspectorOpen] = useState(false);
   const [highlightedMemoryId, setHighlightedMemoryId] = useState<string | null>(
     null,
@@ -198,8 +203,18 @@ export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
-  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
-  const [snapshot, setSnapshot] = useState<ThreadSnapshot | null>(null);
+  const [activeThreadId, setActiveThreadIdState] = useState<string | null>(null);
+  const activeThreadIdRef = useRef<string | null>(null);
+  const navigationRef = useRef(0);
+  const snapshotRequestRef = useRef(0);
+  const setActiveThreadId = useCallback((id: string | null) => {
+    navigationRef.current += 1;
+    snapshotRequestRef.current += 1;
+    activeThreadIdRef.current = id;
+    setActiveThreadIdState(id);
+  }, []);
+  const [loadedSnapshot, setSnapshot] = useState<ThreadSnapshot | null>(null);
+  const snapshot = loadedSnapshot?.thread.id === activeThreadId ? loadedSnapshot : null;
   const [models, setModels] = useState<ModelProfile[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string>(
     "opencode-go/deepseek-v4.1-flash",
@@ -210,29 +225,76 @@ export function App() {
     () => new Set(),
   );
   const [quota, setQuota] = useState<ProviderQuotaSummary | null>(null);
-  const [liveTurn, setLiveTurn] = useState<LiveTurnState | null>(null);
+  const [liveTurns, setLiveTurns] = useState<Record<string, LiveTurnState>>({});
+  const liveTurnsRef = useRef<Record<string, LiveTurnState>>({});
+  const [runningThreads, setRunningThreads] = useState<Set<string>>(() => new Set());
+  const liveTurn = activeThreadId ? liveTurns[activeThreadId] ?? null : null;
+  const isStreaming = activeThreadId ? runningThreads.has(activeThreadId) : false;
   const [verify, setVerify] = useState(false);
   const [comparison, setComparison] = useState<{ turn: TurnRecord; leaf: string | null }>();
-  const [isStreaming, setIsStreaming] = useState(false);
   const [branchParentTurnId, setBranchParentTurnId] = useState<string | null>(
     null,
   );
-  const [steerInput, setSteerInput] = useState("");
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [isNearBottom, setIsNearBottom] = useState(true);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [drafts, setDrafts] = useState<DraftMap>(() => readStoredDrafts());
+  const [composerFocusSignal, setComposerFocusSignal] = useState(0);
+
+  const composerDraftKey = activeThreadId
+    ? threadDraftKey(activeThreadId)
+    : newChatDraftKey(activeProjectId);
+  const composerValue = drafts[composerDraftKey] ?? "";
+  const setComposerValue = useCallback(
+    (value: string) => {
+      setDrafts((prev) => {
+        if (value.length === 0) {
+          if (!(composerDraftKey in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[composerDraftKey];
+          return next;
+        }
+        return { ...prev, [composerDraftKey]: value };
+      });
+    },
+    [composerDraftKey],
+  );
+
+  useEffect(() => {
+    writeStoredDrafts(drafts);
+  }, [drafts]);
+
+  const restoreDraft = useCallback((key: string, text: string) => {
+    setDrafts((prev) =>
+      prev[key]?.trim().length ? prev : { ...prev, [key]: text },
+    );
+  }, []);
+
+  /**
+   * Clears the draft that was sent, but only while it still matches. A first
+   * submission can turn the new chat into a thread mid-flight, so every key
+   * the accepted prompt may occupy is checked. Text the user typed while the
+   * request was in flight is left alone.
+   */
+  const clearAcceptedDrafts = useCallback(
+    (keys: readonly string[], prompt: string) => {
+      setDrafts((prev) =>
+        keys.reduce((drafts, key) => clearSentDraft(drafts, key, prompt), prev),
+      );
+    },
+    [],
+  );
 
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
   pendingAttachmentsRef.current = pendingAttachments;
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
 
-  const liveTurnRef = useRef<LiveTurnState | null>(null);
-  liveTurnRef.current = liveTurn;
-
-  const streamSeqRef = useRef(0);
-  const schedulerRef = useRef<StreamScheduler | null>(null);
+  const streamSeqRef = useRef(new Map<string, number>());
+  const nextStreamSeqRef = useRef(0);
+  const schedulersRef = useRef(new Map<string, StreamScheduler>());
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
 
@@ -241,30 +303,15 @@ export function App() {
   }, [darkMode]);
 
   useEffect(() => {
-    const scheduler = new StreamScheduler({
-      onProseDelta: (_itemId, delta) => {
-        setLiveTurn((prev) =>
-          prev ? { ...prev, assistantText: prev.assistantText + delta } : prev,
-        );
-      },
-      onReasoningDelta: (_itemId, _idx, delta) => {
-        setLiveTurn((prev) =>
-          prev ? { ...prev, reasoningText: prev.reasoningText + delta } : prev,
-        );
-      },
-      onToolOutputDelta: (_itemId, delta) => {
-        setLiveTurn((prev) =>
-          prev ? { ...prev, toolOutputText: prev.toolOutputText + delta } : prev,
-        );
-      },
-    });
-    schedulerRef.current = scheduler;
-
-    const handleVisibility = () => scheduler.onVisibilityChange();
+    const handleVisibility = () => {
+      schedulersRef.current.forEach((scheduler) => scheduler.onVisibilityChange());
+    };
     document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       document.removeEventListener("visibilitychange", handleVisibility);
-      scheduler.dispose();
+      schedulersRef.current.forEach((scheduler) => scheduler.dispose());
+      schedulersRef.current.clear();
+      streamSeqRef.current.clear();
     };
   }, []);
 
@@ -309,25 +356,29 @@ export function App() {
     [activeProjectId],
   );
 
+  const loadSelectedSnapshot = useCallback(async (threadId: string) => {
+    if (activeThreadIdRef.current !== threadId) return;
+    const request = ++snapshotRequestRef.current;
+    const next = await getThreadSnapshot(threadId);
+    if (snapshotRequestRef.current === request) setSnapshot(next);
+  }, []);
+
   const refreshThreadsAndSnapshot = useCallback(
     async (threadIdToLoad?: string | null) => {
+      const targetId =
+        threadIdToLoad !== undefined ? threadIdToLoad : activeThreadIdRef.current;
       const [updatedThreads, updatedProjects] = await Promise.all([
         listThreads(),
         listProjects().catch(() => projects),
       ]);
       setThreads(updatedThreads);
       setProjects(updatedProjects);
-      const targetId =
-        threadIdToLoad !== undefined ? threadIdToLoad : activeThreadId;
-      if (targetId) {
-        const nextSnap = await getThreadSnapshot(targetId);
-        setSnapshot(nextSnap);
-      } else {
-        setSnapshot(null);
+      if (targetId) await loadSelectedSnapshot(targetId);
+      if (activeThreadIdRef.current === targetId) {
+        void refreshMemorySnapshot();
       }
-      void refreshMemorySnapshot();
     },
-    [activeThreadId, projects, refreshMemorySnapshot],
+    [loadSelectedSnapshot, projects, refreshMemorySnapshot],
   );
 
   useEffect(() => {
@@ -350,36 +401,43 @@ export function App() {
         if (memSnap) {
           setMemorySnapshot(memSnap);
         }
-        if (existingThreads[0]) {
+        if (existingThreads[0] && navigationRef.current === 0) {
           setActiveThreadId(existingThreads[0].id);
-          setSnapshot(await getThreadSnapshot(existingThreads[0].id));
+          await loadSelectedSnapshot(existingThreads[0].id);
         }
       } catch (err) {
         setBannerError(err instanceof Error ? err.message : String(err));
       }
     })();
-  }, []);
+  }, [loadSelectedSnapshot, setActiveThreadId]);
 
   const handleSelectProject = useCallback(
     async (projectId: string | null) => {
+      navigationRef.current += 1;
       setActiveProjectId(projectId);
       setBannerError(null);
       setBranchParentTurnId(null);
       setInspectedTurnId(null);
+      if (!isDesktop) setSidebarOpen(false);
       if (projectId) {
         const activeThread = threads.find((t) => t.id === activeThreadId);
         if (!activeThread || activeThread.projectId !== projectId) {
           const firstInProject = threads.find((t) => t.projectId === projectId);
           setActiveThreadId(firstInProject?.id ?? null);
-          setLiveTurn(null);
-          setSnapshot(
-            firstInProject ? await getThreadSnapshot(firstInProject.id) : null,
-          );
+          setSnapshot(null);
+          if (firstInProject) await loadSelectedSnapshot(firstInProject.id);
         }
       }
       await refreshMemorySnapshot({ projectId: projectId ?? undefined });
     },
-    [activeThreadId, refreshMemorySnapshot, threads],
+    [
+      activeThreadId,
+      isDesktop,
+      loadSelectedSnapshot,
+      refreshMemorySnapshot,
+      setActiveThreadId,
+      threads,
+    ],
   );
 
   const handleCreateProject = useCallback(
@@ -392,11 +450,12 @@ export function App() {
       setProjects((prev) => [created, ...prev]);
       setActiveProjectId(created.id);
       setActiveThreadId(null);
-      setLiveTurn(null);
       setSnapshot(null);
+      setComposerFocusSignal((value) => value + 1);
+      if (!isDesktop) setSidebarOpen(false);
       await refreshMemorySnapshot({ projectId: created.id });
     },
-    [refreshMemorySnapshot],
+    [isDesktop, refreshMemorySnapshot, setActiveThreadId],
   );
 
   const handleUpdateProject = useCallback(
@@ -426,33 +485,43 @@ export function App() {
     [activeProjectId, refreshThreadsAndSnapshot],
   );
 
-  const handleSelectThread = useCallback(async (threadId: string) => {
-    setBannerError(null);
-    setBranchParentTurnId(null);
-    setInspectedTurnId(null);
-    setActiveThreadId(threadId);
-    setLiveTurn(null);
-    setSnapshot(await getThreadSnapshot(threadId));
-    shouldAutoScrollRef.current = true;
-  }, []);
-
-  const handleCreateThread = useCallback(
-    async (projectIdOverride?: string | null) => {
+  const handleSelectThread = useCallback(
+    async (threadId: string) => {
       setBannerError(null);
       setBranchParentTurnId(null);
       setInspectedTurnId(null);
-      setLiveTurn(null);
+      setActiveThreadId(threadId);
+      shouldAutoScrollRef.current = true;
+      if (!isDesktop) setSidebarOpen(false);
+      await loadSelectedSnapshot(threadId);
+    },
+    [isDesktop, loadSelectedSnapshot, setActiveThreadId],
+  );
+
+  /**
+   * Start a transient new chat. No thread row is written to the server until
+   * the first message is sent, so repeatedly opening New chat cannot leave
+   * empty conversations behind. The typed draft is keyed to the project and
+   * survives navigation until it is sent.
+   */
+  const handleCreateThread = useCallback(
+    (projectIdOverride?: string | null) => {
       const targetProjectId =
         projectIdOverride !== undefined ? projectIdOverride : activeProjectId;
-      const created = await createThread(
-        undefined,
-        defaultMemoryMode,
-        targetProjectId ?? null,
-      );
-      setActiveThreadId(created.id);
-      await refreshThreadsAndSnapshot(created.id);
+      navigationRef.current += 1;
+      setBannerError(null);
+      setBranchParentTurnId(null);
+      setInspectedTurnId(null);
+      setActiveThreadId(null);
+      if (targetProjectId !== activeProjectId) {
+        setActiveProjectId(targetProjectId);
+      }
+      setSnapshot(null);
+      shouldAutoScrollRef.current = true;
+      setComposerFocusSignal((value) => value + 1);
+      if (!isDesktop) setSidebarOpen(false);
     },
-    [activeProjectId, defaultMemoryMode, refreshThreadsAndSnapshot],
+    [activeProjectId, isDesktop, setActiveThreadId],
   );
 
   const handleChangeMemoryMode = useCallback(
@@ -482,14 +551,13 @@ export function App() {
       await deleteThread(threadId);
       const remaining = await listThreads();
       setThreads(remaining);
-      if (activeThreadId === threadId) {
+      if (activeThreadIdRef.current === threadId) {
         const next = remaining[0]?.id ?? null;
         setActiveThreadId(next);
-        setLiveTurn(null);
-        setSnapshot(next ? await getThreadSnapshot(next) : null);
+        if (next) await loadSelectedSnapshot(next);
       }
     },
-    [activeThreadId],
+    [loadSelectedSnapshot, setActiveThreadId],
   );
 
   const handleSelectBranch = useCallback(
@@ -499,6 +567,8 @@ export function App() {
       }
       const leafId = findLatestLeafInSubtree(snapshot.turns, siblingTurnId);
       const updated = await revertThread(activeThreadId, leafId);
+      if (activeThreadIdRef.current !== activeThreadId) return;
+      snapshotRequestRef.current += 1;
       setSnapshot(updated);
       setBranchParentTurnId(null);
     },
@@ -516,7 +586,7 @@ export function App() {
       setBranchParentTurnId(null);
       setThreads(await listThreads());
     },
-    [activeThreadId],
+    [activeThreadId, setActiveThreadId],
   );
 
   const handleFilesSelected = useCallback(
@@ -615,19 +685,46 @@ export function App() {
       prompt: string,
       attachments: AttachmentRecord[],
       streamRunner: (onEvent: (event: TurnEvent) => void) => Promise<void>,
-    ) => {
-      const scheduler = schedulerRef.current;
-      if (!scheduler) {
-        return;
+    ): Promise<boolean> => {
+      const mySeq = ++nextStreamSeqRef.current;
+      streamSeqRef.current.set(threadId, mySeq);
+      const isCurrent = () => streamSeqRef.current.get(threadId) === mySeq;
+      const setLiveTurn = (update: LiveTurnState | null | ((prev: LiveTurnState | null) => LiveTurnState | null)) => {
+        if (!isCurrent()) return;
+        const prev = liveTurnsRef.current[threadId] ?? null;
+        const next = typeof update === "function" ? update(prev) : update;
+        const updated = { ...liveTurnsRef.current };
+        if (next) {
+          updated[threadId] = next;
+        } else {
+          delete updated[threadId];
+        }
+        liveTurnsRef.current = updated;
+        setLiveTurns(updated);
+      };
+      schedulersRef.current.get(threadId)?.dispose();
+      const scheduler = new StreamScheduler({
+        onProseDelta: (_id, delta) => setLiveTurn((prev) =>
+          prev ? { ...prev, assistantText: prev.assistantText + delta } : prev,
+        ),
+        onReasoningDelta: (_id, _idx, delta) => setLiveTurn((prev) =>
+          prev ? { ...prev, reasoningText: prev.reasoningText + delta } : prev,
+        ),
+        onToolOutputDelta: (_id, delta) => setLiveTurn((prev) =>
+          prev ? { ...prev, toolOutputText: prev.toolOutputText + delta } : prev,
+        ),
+      });
+      schedulersRef.current.set(threadId, scheduler);
+      const showError = (error: unknown) => {
+        if (isCurrent() && activeThreadIdRef.current === threadId) {
+          setBannerError(error instanceof Error ? error.message : String(error));
+        }
+      };
+      if (activeThreadIdRef.current === threadId) {
+        setBannerError(null);
+        shouldAutoScrollRef.current = true;
       }
-
-      const mySeq = ++streamSeqRef.current;
-      const isCurrent = () => streamSeqRef.current === mySeq;
-
-      setBannerError(null);
-      setIsStreaming(true);
-      shouldAutoScrollRef.current = true;
-
+      setRunningThreads((prev) => new Set(prev).add(threadId));
       setLiveTurn({
         turnId: "pending",
         userText: prompt,
@@ -647,27 +744,39 @@ export function App() {
       });
 
       let completedHandled = false;
+      let receivedCompletion = false;
 
       const finishTurnUi = () => {
         if (completedHandled || !isCurrent()) {
           return;
         }
         completedHandled = true;
-        setIsStreaming(false);
-        setInspectedTurnId(null);
-        void refreshThreadsAndSnapshot(threadId).then(() => {
-          if (isCurrent()) {
-            setLiveTurn(null);
-          }
-          // Non-blocking second fetch waits for background preference extraction
-          // so newly learned facts/episodes appear automatically in Memory Inspector.
-          void refreshMemorySnapshot({ waitForExtraction: true });
+        scheduler.dispose();
+        schedulersRef.current.delete(threadId);
+        setRunningThreads((prev) => {
+          const next = new Set(prev);
+          next.delete(threadId);
+          return next;
         });
+        if (activeThreadIdRef.current === threadId) setInspectedTurnId(null);
+        void refreshThreadsAndSnapshot(threadId)
+          .then(() => {
+            if (isCurrent() && activeThreadIdRef.current === threadId) {
+              void refreshMemorySnapshot({ waitForExtraction: true });
+            }
+          })
+          .catch(showError)
+          .finally(() => {
+            if (isCurrent()) {
+              setLiveTurn(null);
+              streamSeqRef.current.delete(threadId);
+            }
+          });
       };
 
       try {
         await streamRunner((event) => {
-          if (!isCurrent()) {
+          if (!isCurrent() || event.threadId !== threadId || receivedCompletion) {
             return;
           }
           switch (event.type) {
@@ -791,6 +900,7 @@ export function App() {
               );
               break;
             case "turn/completed":
+              receivedCompletion = true;
               scheduler.drainBefore(() => {
                 if (!isCurrent()) {
                   return;
@@ -813,93 +923,240 @@ export function App() {
               break;
           }
         });
+        if (isCurrent() && !receivedCompletion) {
+          throw new Error("The response stream ended before the turn completed.");
+        }
+        return true;
       } catch (err) {
-        if (!isCurrent()) {
-          return;
+        if (!isCurrent() || receivedCompletion) {
+          return true;
         }
-        if (!(err instanceof DOMException && err.name === "AbortError")) {
-          setBannerError(err instanceof Error ? err.message : String(err));
+        if (err instanceof DOMException && err.name === "AbortError") {
+          scheduler.flushAll();
+          finishTurnUi();
+          return true;
         }
+        showError(err);
         scheduler.flushAll();
         finishTurnUi();
+        return false;
       }
     },
     [refreshMemorySnapshot, refreshThreadsAndSnapshot],
   );
 
   const handleSubmitPrompt = useCallback(
-    async (prompt: string) => {
-      if (!prompt) {
-        return;
+    async (
+      prompt: string,
+      options: SubmitPromptOptions = {},
+    ): Promise<boolean> => {
+      if (!prompt.trim()) {
+        return true;
       }
 
-      const readyAttachments = pendingAttachmentsRef.current
-        .filter((item): item is PendingAttachment & { record: AttachmentRecord } =>
-          item.status === "ready" && Boolean(item.record),
-        )
-        .map((item) => item.record);
+      const fromComposer = options.fromComposer ?? true;
+      const submittedThreadId = activeThreadId;
+      const hasActiveStream =
+        submittedThreadId !== null &&
+        schedulersRef.current.has(submittedThreadId);
+      const activeTurnId = submittedThreadId
+        ? liveTurnsRef.current[submittedThreadId]?.turnId
+        : undefined;
+
+      const pendingSnapshot = fromComposer
+        ? pendingAttachmentsRef.current
+        : [];
+      if (fromComposer && hasUploadingAttachments(pendingSnapshot)) {
+        // Uploads are still in flight: keep the draft and attachments intact
+        // instead of sending a partial message.
+        return false;
+      }
+      if (hasActiveStream && (!activeTurnId || activeTurnId === "pending")) {
+        if (fromComposer) {
+          restoreDraft(composerDraftKey, prompt);
+        }
+        return false;
+      }
+      if (!fromComposer && hasActiveStream) {
+        // Retries only start from an idle thread so they cannot race a stream.
+        return false;
+      }
+
+      const readyAttachments = resolveSubmitAttachments(
+        pendingSnapshot,
+        options.attachments,
+      );
       const attachmentIds = readyAttachments.map((att) => att.id);
-      if (pendingAttachmentsRef.current.length > 0) {
-        setPendingAttachments([]);
-      }
 
-      if (
-        isStreaming &&
-        activeThreadId &&
-        liveTurnRef.current &&
-        liveTurnRef.current.turnId !== "pending"
-      ) {
-        const expectedTurnId = liveTurnRef.current.turnId;
-        schedulerRef.current?.flushAll();
-        await runStreamLoop(activeThreadId, prompt, readyAttachments, (onEvent) =>
-          steerTurnStream({
-            threadId: activeThreadId,
-            expectedTurnId,
+      const consumePendingAttachments = () => {
+        if (!fromComposer || pendingSnapshot.length === 0) {
+          return;
+        }
+        // Remove only the uploads this submission actually sent; failed (and
+        // newly added) entries stay in the composer so the user can retry or
+        // remove them rather than losing them with the successful files.
+        const sentLocalIds = new Set(
+          submittedAttachmentLocalIds(pendingSnapshot, readyAttachments),
+        );
+        if (sentLocalIds.size === 0) {
+          return;
+        }
+        setPendingAttachments((prev) =>
+          prev.filter((item) => !sentLocalIds.has(item.localId)),
+        );
+      };
+
+      const restoreFailedSend = (key: string) => {
+        if (!fromComposer) {
+          return;
+        }
+        restoreDraft(key, prompt);
+        if (pendingSnapshot.length === 0) {
+          return;
+        }
+        setPendingAttachments((prev) => {
+          const present = new Set(prev.map((item) => item.localId));
+          const missing = pendingSnapshot.filter(
+            (item) => !present.has(item.localId),
+          );
+          return missing.length > 0 ? [...missing, ...prev] : prev;
+        });
+      };
+
+      const showSubmitError = (err: unknown, threadId: string | null) => {
+        if (threadId === null || activeThreadIdRef.current === threadId) {
+          setBannerError(err instanceof Error ? err.message : String(err));
+        }
+      };
+
+      if (hasActiveStream && submittedThreadId && activeTurnId) {
+        const threadId = submittedThreadId;
+        let response: Response;
+        try {
+          response = await openSteerTurnStream({
+            threadId,
+            expectedTurnId: activeTurnId,
             prompt,
             modelId: selectedModelId,
             verify,
             attachmentIds,
-            onEvent,
-          }),
-        );
-        return;
+          });
+        } catch (err) {
+          // The server refused the steer before interrupting the active turn,
+          // so keep that turn's scheduler, sequence, draft and uploads intact.
+          showSubmitError(err, threadId);
+          return false;
+        }
+
+        consumePendingAttachments();
+        if (fromComposer) {
+          clearAcceptedDrafts([composerDraftKey], prompt);
+        }
+        void runStreamLoop(
+          threadId,
+          prompt,
+          readyAttachments,
+          (onEvent) => consumeTurnStream(response, onEvent),
+        ).then((ok) => {
+          if (!ok) {
+            restoreFailedSend(threadDraftKey(threadId));
+          }
+        }).catch((err) => {
+          showSubmitError(err, threadId);
+        });
+        return true;
       }
 
-      let threadId = activeThreadId;
+      let threadId = submittedThreadId;
+      const parentTurnId = branchParentTurnId ?? undefined;
+      // The accepted prompt normally lives under the composer's current key.
+      // Creating the thread below re-keys the composer, so both keys are
+      // cleared once the request is accepted. If the request is rejected the
+      // prompt is restored under the key the active composer now uses.
+      let acceptedDraftKeys = fromComposer ? [composerDraftKey] : [];
+      let failedDraftKey = composerDraftKey;
       if (!threadId) {
-        const created = await createThread(
-          undefined,
-          defaultMemoryMode,
-          activeProjectId ?? null,
-        );
-        threadId = created.id;
-        setActiveThreadId(threadId);
+        const navigation = ++navigationRef.current;
+        try {
+          const created = await createThread(
+            undefined,
+            defaultMemoryMode,
+            activeProjectId ?? null,
+          );
+          const createdThreadId = created.id;
+          threadId = createdThreadId;
+          setThreads((prev) => [
+            created,
+            ...prev.filter((thread) => thread.id !== created.id),
+          ]);
+          if (navigationRef.current === navigation) {
+            if (fromComposer) {
+              // Text typed while the thread was being created still lives
+              // under the new-chat key. Move it to the thread's own draft
+              // before navigation swaps the composer so it stays visible.
+              const createdDraftKey = threadDraftKey(createdThreadId);
+              setDrafts((prev) =>
+                adoptCreatedThreadDraft(prev, composerDraftKey, createdDraftKey),
+              );
+              acceptedDraftKeys = [composerDraftKey, createdDraftKey];
+              failedDraftKey = createdDraftKey;
+            }
+            setActiveThreadId(createdThreadId);
+          }
+        } catch (err) {
+          setBannerError(err instanceof Error ? err.message : String(err));
+          restoreFailedSend(composerDraftKey);
+          return false;
+        }
       }
-
-      const parentTurnId =
-        branchParentTurnId !== null ? branchParentTurnId : undefined;
       setBranchParentTurnId(null);
 
-      await runStreamLoop(threadId, prompt, readyAttachments, (onEvent) =>
-        streamTurn({
+      let response: Response;
+      try {
+        response = await openTurnStream({
           threadId,
           prompt,
           parentTurnId,
           modelId: selectedModelId,
           verify,
           attachmentIds,
-          onEvent,
-        }),
-      );
+        });
+      } catch (err) {
+        showSubmitError(err, threadId);
+        restoreFailedSend(failedDraftKey);
+        return false;
+      }
+
+      consumePendingAttachments();
+      if (fromComposer) {
+        clearAcceptedDrafts(acceptedDraftKeys, prompt);
+      }
+      const streamThreadId = threadId;
+      void runStreamLoop(
+        streamThreadId,
+        prompt,
+        readyAttachments,
+        (onEvent) => consumeTurnStream(response, onEvent),
+      ).then((ok) => {
+        if (!ok) {
+          restoreFailedSend(threadDraftKey(streamThreadId));
+        }
+      }).catch((err) => {
+        showSubmitError(err, streamThreadId);
+      });
+      return true;
     },
     [
       activeProjectId,
       activeThreadId,
       branchParentTurnId,
+      clearAcceptedDrafts,
+      composerDraftKey,
       defaultMemoryMode,
-      isStreaming,
+      restoreDraft,
       runStreamLoop,
       selectedModelId,
+      setActiveThreadId,
       verify,
     ],
   );
@@ -908,11 +1165,8 @@ export function App() {
     if (!activeThreadId) {
       return;
     }
-    const turnId =
-      liveTurnRef.current?.turnId && liveTurnRef.current.turnId !== "pending"
-        ? liveTurnRef.current.turnId
-        : undefined;
-    await interruptTurn(activeThreadId, turnId);
+    const turnId = liveTurnsRef.current[activeThreadId]?.turnId;
+    await interruptTurn(activeThreadId, turnId === "pending" ? undefined : turnId);
   }, [activeThreadId]);
 
   const handleResolveApproval = useCallback(
@@ -924,7 +1178,9 @@ export function App() {
       try {
         await resolveToolApproval(activeThreadId, approvalId, decision);
       } catch (err) {
-        setBannerError(err instanceof Error ? err.message : String(err));
+        if (activeThreadIdRef.current === activeThreadId) {
+          setBannerError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
         setResolvingApprovalIds((prev) => {
           const next = new Set(prev);
@@ -1046,37 +1302,23 @@ export function App() {
 
   const isEmpty = displayTurns.length === 0;
 
-  const isUploadingAttachments = pendingAttachments.some(
-    (item) => item.status === "uploading",
-  );
+  const isUploadingAttachments = hasUploadingAttachments(pendingAttachments);
 
-  const composerElement = (
+  const composerBlock = (variant: "hero" | "docked") => (
     <div className="w-full">
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          if (e.target.files) {
-            handleFilesSelected(e.target.files);
-          }
-          e.target.value = "";
-        }}
-      />
-      <AttachmentBar
-        items={pendingAttachments}
-        onRemove={handleRemovePendingAttachment}
-      />
       {branchParentTurnId && (
-        <div className="mb-2 flex items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-500">
+        <div
+          role="status"
+          className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-500"
+        >
           <span className="flex items-center gap-1.5">
             <GitBranch className="h-3.5 w-3.5" />
-            Branching next turn from <code className="font-mono">{branchParentTurnId}</code>
+            Next message branches from an earlier answer.
           </span>
           <button
             type="button"
             onClick={() => setBranchParentTurnId(null)}
+            aria-label="Cancel branching"
             className="rounded p-0.5 hover:bg-amber-500/20"
           >
             <X className="h-3.5 w-3.5" />
@@ -1084,73 +1326,24 @@ export function App() {
         </div>
       )}
 
-      {isStreaming ? (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const text = steerInput.trim();
-            if (!text) return;
-            setSteerInput("");
-            void handleSubmitPrompt(text);
-          }}
-          className="flex items-end gap-2 rounded-2xl border border-amber-500/50 bg-card p-2.5 shadow-lg shadow-black/15 ring-1 ring-amber-500/20"
-        >
-          <input
-            type="text"
-            value={steerInput}
-            onChange={(e) => setSteerInput(e.target.value)}
-            placeholder="Steer response mid-stream..."
-            className="flex-1 bg-transparent px-2 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
-          />
-          <button
-            type="button"
-            onClick={() => void handleInterrupt()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-border bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-accent"
-            title="Stop generating"
-          >
-            <Square className="h-3 w-3 fill-current" />
-            Stop
-          </button>
-          <button
-            type="submit"
-            disabled={
-              steerInput.trim().length === 0 || liveTurn?.turnId === "pending"
-            }
-            className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-amber-500 px-3 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-40"
-          >
-            <CornerDownLeft className="h-3.5 w-3.5" />
-            Steer
-          </button>
-        </form>
-      ) : (
-        <ComposerPrimitive.Root className="flex items-end gap-2 rounded-2xl border border-border bg-card p-2.5 shadow-lg shadow-black/10 transition-all focus-within:border-muted-foreground/50 focus-within:shadow-xl">
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            title="Attach files or images"
-            aria-label="Attach files"
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          >
-            <Paperclip className="h-4 w-4" />
-          </button>
-          <ComposerPrimitive.Input
-            rows={1}
-            onPaste={handleComposerPaste}
-            placeholder="Ask Anvil anything..."
-            className="max-h-44 min-h-[2.25rem] flex-1 resize-none bg-transparent px-2 py-1.5 text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
-          />
-          <button type="button" aria-pressed={verify} onClick={() => setVerify((value) => !value)}
-            className={`h-9 rounded-xl px-2 text-xs ${verify ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-muted"}`}>
-            Verify
-          </button>
-          <ComposerPrimitive.Send
-            disabled={isUploadingAttachments}
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground transition-all hover:opacity-90 disabled:opacity-25"
-          >
-            <ArrowUp className="h-4 w-4" />
-          </ComposerPrimitive.Send>
-        </ComposerPrimitive.Root>
-      )}
+      <Composer
+        variant={variant}
+        value={composerValue}
+        onChange={setComposerValue}
+        onSubmit={handleSubmitPrompt}
+        isStreaming={isStreaming}
+        steerReady={liveTurn ? liveTurn.turnId !== "pending" : false}
+        onStop={() => void handleInterrupt()}
+        verify={verify}
+        onToggleVerify={() => setVerify((value) => !value)}
+        attachments={pendingAttachments}
+        isUploadingAttachments={isUploadingAttachments}
+        onFilesSelected={handleFilesSelected}
+        onRemoveAttachment={handleRemovePendingAttachment}
+        onPaste={handleComposerPaste}
+        focusSignal={composerFocusSignal}
+        autoFocus={variant === "hero"}
+      />
     </div>
   );
 
@@ -1173,7 +1366,7 @@ export function App() {
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+      <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
         {comparison && (
           <ModelComparison
             original={comparison.turn}
@@ -1190,7 +1383,9 @@ export function App() {
           activeProjectId={activeProjectId}
           threads={threads}
           activeThreadId={activeThreadId}
+          runningThreadIds={runningThreads}
           skills={skills}
+          onClose={() => setSidebarOpen(false)}
           onSelectProject={(projectId) => void handleSelectProject(projectId)}
           onCreateProject={handleCreateProject}
           onUpdateProject={handleUpdateProject}
@@ -1222,19 +1417,28 @@ export function App() {
           />
 
           {bannerError && (
-            <div className="flex items-center justify-between border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive">
-              <span>{bannerError}</span>
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive"
+            >
+              <span className="min-w-0 break-words">{bannerError}</span>
               <button
                 type="button"
                 onClick={() => setBannerError(null)}
-                className="rounded p-0.5 hover:bg-destructive/15"
+                aria-label="Dismiss error"
+                className="shrink-0 rounded p-1 hover:bg-destructive/15"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
 
+          <div className="sr-only" role="status" aria-live="polite">
+            {isStreaming ? "Anvil is responding." : ""}
+          </div>
+
           <ThreadPrimitive.Root
+            aria-label="Conversation"
             className="relative flex min-h-0 flex-1 flex-col"
             onDragEnter={(e) => {
               if (!e.dataTransfer?.types.includes("Files")) return;
@@ -1270,101 +1474,112 @@ export function App() {
               </div>
             )}
             {isEmpty ? (
-              <div className="flex flex-1 flex-col items-center justify-center px-4 pb-16">
-                <div className="w-full max-w-2xl">
-                  <div className="mb-8 text-center">
-                    <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center rounded-2xl border border-border bg-card shadow-sm">
-                      <Hammer className="h-5 w-5 text-amber-500" />
-                    </div>
-                    <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-                      What are we working on?
-                    </h1>
-                    <p className="mt-1.5 text-sm text-muted-foreground">
-                      Direct answers, live reasoning, progressive skills, and
-                      branchable SQLite threads.
-                    </p>
-                  </div>
-
-                  {composerElement}
-
-                  <div className="mt-5 grid gap-2 sm:grid-cols-2">
-                    {STARTER_PROMPTS.map((item) => (
-                      <button
-                        key={item.title}
-                        type="button"
-                        onClick={() => void handleSubmitPrompt(item.prompt)}
-                        className="group rounded-xl border border-border/80 bg-card/60 px-3.5 py-3 text-left transition-all hover:border-muted-foreground/40 hover:bg-card"
-                      >
-                        <div className="text-xs font-medium text-foreground">
-                          {item.title}
-                        </div>
-                        <div className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                          {item.prompt}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
+              <EmptyState
+                composer={composerBlock("hero")}
+                onPickPrompt={(prompt) => {
+                  setComposerValue(prompt);
+                  setComposerFocusSignal((value) => value + 1);
+                }}
+              />
             ) : (
               <>
                 <div
                   ref={viewportRef}
                   onScroll={handleViewportScroll}
-                  className="flex-1 overflow-y-auto px-4 pb-36 pt-6"
+                  className="flex-1 overflow-y-auto px-4 pb-44 pt-6 sm:px-6"
                 >
-                  <div className="mx-auto max-w-[740px] space-y-8">
-                    {displayTurns.map((turn) => {
+                  <div className="mx-auto max-w-[var(--content-width)] space-y-10">
+                    {displayTurns.map((turn, index) => {
                       const persistedTurn = persistedById.get(turn.id);
                       const branchInfo = persistedTurn
                         ? getBranchInfo(snapshot, persistedTurn)
                         : undefined;
+                      const isLast = index === displayTurns.length - 1;
+                      const canCompare =
+                        !isStreaming &&
+                        persistedTurn?.status === "completed";
+                      const canRetry =
+                        isLast && !isStreaming && turn.status !== "running";
                       return (
-                        <div key={turn.id} className="space-y-5">
+                        <div key={turn.id} className="space-y-4">
                           <div className="flex justify-end">
-                            <div className="max-w-[82%] whitespace-pre-wrap rounded-2xl rounded-br-md border border-border/70 bg-secondary px-4 py-2.5 text-[15px] leading-relaxed text-secondary-foreground">
+                            <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md border border-border/70 bg-secondary px-4 py-2.5 text-[15px] leading-relaxed text-secondary-foreground">
                               {turn.userText}
                               <AttachmentList attachments={turn.attachments} />
                             </div>
                           </div>
 
-                          {turn.modelId && (
-                            <p className="text-xs text-muted-foreground">
-                              {turn.modelId.split("/").at(-1)}{turn.escalated ? " · escalated" : ""}
-                            </p>
-                          )}
-                          <AssistantAnswer
-                            turnId={turn.id}
-                            text={turn.assistantText}
-                            reasoningText={turn.reasoningText}
-                            toolOutputText={turn.toolOutputText}
-                            pendingApprovals={turn.pendingApprovals}
-                            resolvingApprovalIds={resolvingApprovalIds}
-                            artifacts={turn.artifacts}
-                            sources={turn.sources}
-                            memoryCitations={turn.memoryCitations}
-                            stage={turn.stage}
-                            route={turn.route}
-                            status={turn.status}
-                            usage={turn.usage}
-                            error={turn.error}
-                            branchInfo={branchInfo}
-                            isStreaming={turn.isLive && isStreaming}
-                            onResolveApproval={(approvalId, decision) =>
-                              void handleResolveApproval(approvalId, decision)
-                            }
-                            onInspectMemory={handleInspectMemory}
-                            onSelectBranch={handleSelectBranch}
-                            onBranchFromHere={(id) => setBranchParentTurnId(id)}
-                            onForkThread={handleForkThread}
-                          />
-                          {!isStreaming && persistedTurn?.status === "completed" && (
-                            <button type="button" onClick={() => setComparison({
-                              turn: persistedTurn, leaf: snapshot?.thread.activeLeafTurnId ?? null,
-                            })} className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground">
-                              Compare with…
-                            </button>
-                          )}
+                          <div>
+                            <div className="mb-2 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-border bg-card">
+                                <Hammer className="h-3 w-3 text-amber-500" />
+                              </span>
+                              <span className="font-medium text-foreground">
+                                Anvil
+                              </span>
+                              {turn.modelId && (
+                                <span
+                                  className="truncate"
+                                  title={turn.modelId}
+                                >
+                                  · {turn.modelId.split("/").at(-1)}
+                                  {turn.escalated ? " · escalated" : ""}
+                                </span>
+                              )}
+                              {turn.isLive && isStreaming && (
+                                <span className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-amber-500">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500 motion-safe:animate-pulse" />
+                                  Responding
+                                </span>
+                              )}
+                            </div>
+
+                            <AssistantAnswer
+                              turnId={turn.id}
+                              text={turn.assistantText}
+                              reasoningText={turn.reasoningText}
+                              toolOutputText={turn.toolOutputText}
+                              pendingApprovals={turn.pendingApprovals}
+                              resolvingApprovalIds={resolvingApprovalIds}
+                              artifacts={turn.artifacts}
+                              sources={turn.sources}
+                              memoryCitations={turn.memoryCitations}
+                              stage={turn.stage}
+                              route={turn.route}
+                              status={turn.status}
+                              usage={turn.usage}
+                              error={turn.error}
+                              branchInfo={branchInfo}
+                              isStreaming={turn.isLive && isStreaming}
+                              onResolveApproval={(approvalId, decision) =>
+                                void handleResolveApproval(approvalId, decision)
+                              }
+                              onInspectMemory={handleInspectMemory}
+                              onSelectBranch={handleSelectBranch}
+                              onBranchFromHere={(id) => setBranchParentTurnId(id)}
+                              onForkThread={handleForkThread}
+                              onCompare={
+                                canCompare && persistedTurn
+                                  ? () =>
+                                      setComparison({
+                                        turn: persistedTurn,
+                                        leaf:
+                                          snapshot?.thread.activeLeafTurnId ??
+                                          null,
+                                      })
+                                  : undefined
+                              }
+                              onRetry={
+                                canRetry
+                                  ? () =>
+                                      void handleSubmitPrompt(turn.userText, {
+                                        attachments: turn.attachments,
+                                        fromComposer: false,
+                                      })
+                                  : undefined
+                              }
+                            />
+                          </div>
                         </div>
                       );
                     })}
@@ -1385,9 +1600,9 @@ export function App() {
                   </button>
                 )}
 
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-background via-background/95 to-transparent px-4 pb-4 pt-8">
-                  <div className="pointer-events-auto mx-auto max-w-[740px]">
-                    {composerElement}
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-background via-background/95 to-transparent px-3 pb-3 pt-8 sm:px-4 sm:pb-4">
+                  <div className="pointer-events-auto mx-auto max-w-[var(--content-width)]">
+                    {composerBlock("docked")}
                   </div>
                 </div>
               </>

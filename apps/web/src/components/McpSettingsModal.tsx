@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import type { McpServerStatus } from "@anvil/protocol";
-import { Plug, RefreshCw, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import {
+  Check,
+  Copy,
+  Plug,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 import {
   fetchMcpServers,
   reloadMcpServers,
@@ -40,6 +48,17 @@ export function McpSettingsModal({
   const [busy, setBusy] = useState(false);
   const [updatingServer, setUpdatingServer] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState<"path" | "example" | null>(null);
+
+  const copyText = async (text: string, target: "path" | "example") => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(target);
+      setTimeout(() => setCopied(null), 1800);
+    } catch {
+      // Clipboard access can be denied; the text remains selectable.
+    }
+  };
 
   useEffect(() => {
     dialogRef.current?.showModal();
@@ -129,23 +148,93 @@ export function McpSettingsModal({
       <div className="mt-4 max-h-[60vh] space-y-3 overflow-y-auto pr-1">
         {servers.length === 0 ? (
           <div className="space-y-3 rounded-xl border border-border/70 bg-muted/30 p-4 text-xs">
-            <p className="font-medium text-foreground">
-              No MCP servers configured yet.
-            </p>
-            <p className="leading-relaxed text-muted-foreground">
-              Add servers to{" "}
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
+            <div>
+              <p className="font-medium text-foreground">
+                Connect a tool server
+              </p>
+              <p className="mt-1 leading-relaxed text-muted-foreground">
+                MCP servers let Anvil use external tools such as files, issue
+                trackers, or documentation. Add one entry to the config file,
+                then reload to connect.
+              </p>
+            </div>
+
+            <div className="rounded-lg border border-border bg-background/70 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Config file
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void copyText("~/.anvil/mcp.json", "path")}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  {copied === "path" ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-500" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      Copy path
+                    </>
+                  )}
+                </button>
+              </div>
+              <code className="mt-1 block break-all rounded bg-muted px-1.5 py-1 font-mono text-foreground">
                 ~/.anvil/mcp.json
-              </code>{" "}
-              (or set{" "}
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
-                ANVIL_MCP_CONFIG
               </code>
-              ) and click <strong>Reload</strong>:
-            </p>
-            <pre className="overflow-x-auto rounded-lg border border-border bg-background p-3 font-mono text-[11px] leading-relaxed text-foreground/90">
-              {SAMPLE_MCP_CONFIG}
-            </pre>
+              <p className="mt-1.5 text-[11px] leading-snug text-muted-foreground">
+                Or point <code className="font-mono">ANVIL_MCP_CONFIG</code> at
+                another file.
+              </p>
+            </div>
+
+            <div>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Example entry
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(SAMPLE_MCP_CONFIG, "example")
+                  }
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  {copied === "example" ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-500" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      Copy example
+                    </>
+                  )}
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded-lg border border-border bg-background p-3 font-mono text-[11px] leading-relaxed text-foreground/90">
+                {SAMPLE_MCP_CONFIG}
+              </pre>
+              <p className="mt-1.5 text-[11px] leading-snug text-muted-foreground">
+                Keep <code className="font-mono">trust: "ask"</code> unless you
+                want a server to act without approval. Connected, Error, and
+                Disabled badges show the real state after reload.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleReload()}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-600 disabled:opacity-50 dark:text-zinc-950 dark:hover:bg-amber-400"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+              Reload config
+            </button>
           </div>
         ) : (
           servers.map((server) => {

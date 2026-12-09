@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchProviderAuth } from "../api/client.ts";
 import { CopilotConnection } from "./CopilotConnection.tsx";
 import { McpSettingsModal } from "./McpSettingsModal.tsx";
@@ -19,9 +19,12 @@ import {
   PanelLeft,
   PanelLeftClose,
   Plug,
+  Search,
+  Settings2,
   Shield,
   Sparkles,
   Sun,
+  UserRound,
 } from "lucide-react";
 
 export interface TopBarProps {
@@ -62,6 +65,13 @@ function formatModelLabel(id: string): { title: string; provider: string } {
   return { title, provider };
 }
 
+function formatContext(window: number): string {
+  if (window >= 1000) {
+    return `${Math.round(window / 1000)}k context`;
+  }
+  return `${window} context`;
+}
+
 const providerLabels: Record<string, string> = {
   "github-copilot": "GitHub Copilot",
   "opencode-go": "OpenCode Go",
@@ -84,13 +94,20 @@ function QuotaMeterRow({
 
   return (
     <div className="space-y-1.5">
-      <div className="flex items-center justify-between text-xs">
+      <div className="flex items-center justify-between gap-2 text-xs">
         <span className="text-muted-foreground">{label}</span>
         <span className="font-mono text-foreground">
-          {clamped}%{resetLabel ? ` · resets ${resetLabel}` : ""}
+          {clamped}% used{resetLabel ? ` · resets ${resetLabel}` : ""}
         </span>
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+      <div
+        role="meter"
+        aria-label={`${label} quota used`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={clamped}
+        className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
+      >
         <div
           className={`h-full rounded-full transition-all ${
             clamped > 85 ? "bg-destructive" : "bg-amber-500"
@@ -109,18 +126,18 @@ const MEMORY_MODE_OPTIONS: ReadonlyArray<{
 }> = [
   {
     mode: "full",
-    label: "Memory On",
-    description: "Curates relevant memories and learns updates from this thread.",
+    label: "Memory on",
+    description: "Uses relevant memories here and learns updates from this chat.",
   },
   {
     mode: "read_only",
-    label: "Read-Only",
-    description: "Applies existing memory without saving anything new.",
+    label: "Read-only",
+    description: "Uses existing memory, but never saves anything new.",
   },
   {
     mode: "incognito",
     label: "Incognito",
-    description: "No personal memory read or saved on this thread.",
+    description: "No personal memory is read or saved for this chat.",
   },
 ];
 
@@ -142,58 +159,118 @@ export function TopBar({
   onToggleTheme,
 }: TopBarProps) {
   const [modelOpen, setModelOpen] = useState(false);
-  const [quotaOpen, setQuotaOpen] = useState(false);
-  const [memoryModeOpen, setMemoryModeOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
   const [copilotConnected, setCopilotConnected] = useState(false);
+  const [modelQuery, setModelQuery] = useState("");
+
   useEffect(() => {
     let mounted = true;
-    void fetchProviderAuth().then((providers) => {
-      if (mounted) setCopilotConnected(providers.some((entry) =>
-        entry.provider === "github-copilot" && entry.connected,
-      ));
-    }).catch(() => {});
-    return () => { mounted = false; };
+    void fetchProviderAuth()
+      .then((providers) => {
+        if (mounted) {
+          setCopilotConnected(
+            providers.some(
+              (entry) =>
+                entry.provider === "github-copilot" && entry.connected,
+            ),
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
   }, []);
+
   const modelMenuRef = useRef<HTMLDivElement>(null);
-  const quotaMenuRef = useRef<HTMLDivElement>(null);
   const memoryMenuRef = useRef<HTMLDivElement>(null);
+  const settingsMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!modelOpen) {
+      setModelQuery("");
+    }
+  }, [modelOpen]);
 
   useEffect(() => {
     const onPointerDown = (event: MouseEvent) => {
-      if (
-        modelMenuRef.current &&
-        !modelMenuRef.current.contains(event.target as Node)
-      ) {
+      const target = event.target as Node;
+      if (modelMenuRef.current && !modelMenuRef.current.contains(target)) {
         setModelOpen(false);
       }
-      if (
-        quotaMenuRef.current &&
-        !quotaMenuRef.current.contains(event.target as Node)
-      ) {
-        setQuotaOpen(false);
+      if (memoryMenuRef.current && !memoryMenuRef.current.contains(target)) {
+        setMemoryOpen(false);
       }
       if (
-        memoryMenuRef.current &&
-        !memoryMenuRef.current.contains(event.target as Node)
+        settingsMenuRef.current &&
+        !settingsMenuRef.current.contains(target)
       ) {
-        setMemoryModeOpen(false);
+        setSettingsOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setModelOpen(false);
+        setMemoryOpen(false);
+        setSettingsOpen(false);
       }
     };
     document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 
   const activeLabel = formatModelLabel(selectedModelId);
-  const modelGroups = Map.groupBy(models, (profile) => profile.provider);
-  const connectedMcpCount = mcpServers.filter((s) => s.connected).length;
+  const modelGroups = useMemo(
+    () => Map.groupBy(models, (profile) => profile.provider),
+    [models],
+  );
+  const connectedMcpCount = mcpServers.filter((server) => server.connected).length;
+  const memoryLabel =
+    MEMORY_MODE_OPTIONS.find((option) => option.mode === memoryMode)?.label ??
+    "Memory";
+
+  const filteredModels = useMemo(() => {
+    const needle = modelQuery.trim().toLowerCase();
+    if (!needle) {
+      return models;
+    }
+    return models.filter((profile) => {
+      const formatted = formatModelLabel(profile.id);
+      return (
+        profile.id.toLowerCase().includes(needle) ||
+        formatted.title.toLowerCase().includes(needle) ||
+        (providerLabels[profile.provider] ?? profile.provider)
+          .toLowerCase()
+          .includes(needle)
+      );
+    });
+  }, [modelQuery, models]);
+  const filteredGroups = useMemo(
+    () => Map.groupBy(filteredModels, (profile) => profile.provider),
+    [filteredModels],
+  );
+
+  const closeMenus = () => {
+    setModelOpen(false);
+    setMemoryOpen(false);
+    setSettingsOpen(false);
+  };
 
   return (
-    <header className="sticky top-0 z-20 flex h-13 shrink-0 items-center justify-between border-b border-border/60 bg-background/85 px-3 backdrop-blur-md">
+    <header className="relative z-30 flex h-14 shrink-0 items-center gap-1.5 border-b border-border/70 bg-background/85 px-2 backdrop-blur-md sm:px-3">
       {copilotOpen && (
-        <CopilotConnection connected={copilotConnected} onClose={() => setCopilotOpen(false)}
-          onChange={setCopilotConnected} />
+        <CopilotConnection
+          connected={copilotConnected}
+          onClose={() => setCopilotOpen(false)}
+          onChange={setCopilotConnected}
+        />
       )}
       {mcpOpen && (
         <McpSettingsModal
@@ -202,11 +279,14 @@ export function TopBar({
           onClose={() => setMcpOpen(false)}
         />
       )}
-      <div className="flex items-center gap-2">
+
+      <div className="flex min-w-0 flex-1 items-center gap-1">
         <button
           type="button"
           onClick={onToggleSidebar}
-          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          aria-label={sidebarOpen ? "Collapse sidebar" : "Open sidebar"}
+          aria-expanded={sidebarOpen}
+          className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           title={sidebarOpen ? "Collapse sidebar" : "Open sidebar"}
         >
           {sidebarOpen ? (
@@ -216,273 +296,416 @@ export function TopBar({
           )}
         </button>
 
-        <div className="relative" ref={modelMenuRef}>
+        {!sidebarOpen && (
+          <span className="hidden shrink-0 text-sm font-semibold tracking-tight text-foreground sm:inline">
+            Anvil
+          </span>
+        )}
+
+        <div className="relative min-w-0" ref={modelMenuRef}>
           <button
             type="button"
             onClick={() => {
               setModelOpen((prev) => !prev);
-              setQuotaOpen(false);
+              setMemoryOpen(false);
+              setSettingsOpen(false);
             }}
-            className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm font-medium text-foreground transition-colors hover:bg-accent"
+            aria-haspopup="menu"
+            aria-expanded={modelOpen}
+            title={selectedModelId === "auto" ? "Auto model" : selectedModelId}
+            className="inline-flex h-9 min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 text-sm font-medium text-foreground transition-colors hover:bg-accent"
           >
-            <span>{activeLabel.title}</span>
-            <span className="hidden rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground sm:inline">
+            <span className="truncate">{activeLabel.title}</span>
+            <span className="hidden rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground md:inline">
               {activeLabel.provider}
             </span>
-            <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           </button>
 
           {modelOpen && (
-            <div className="absolute left-0 top-full mt-1.5 max-h-[70vh] w-76 overflow-y-auto rounded-xl border border-border bg-popover p-1.5 shadow-xl shadow-black/25">
-              <div className="px-2.5 py-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                Select model
+            <div
+              role="menu"
+              aria-label="Choose model"
+              className="absolute left-0 top-full mt-1.5 flex max-h-[min(72vh,34rem)] w-[min(92vw,23rem)] flex-col overflow-hidden rounded-xl border border-border bg-popover shadow-[var(--shadow-popover)] max-sm:fixed max-sm:inset-x-2 max-sm:top-14 max-sm:mt-0 max-sm:w-auto"
+            >
+              <div className="border-b border-border/70 px-3 py-2.5">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Model
+                </div>
+                {models.length > 5 && (
+                  <div className="relative mt-1.5">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <input
+                      type="search"
+                      value={modelQuery}
+                      onChange={(event) => setModelQuery(event.target.value)}
+                      placeholder="Search models"
+                      aria-label="Search models"
+                      className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+                    />
+                  </div>
+                )}
               </div>
-              <div className="space-y-0.5">
+
+              <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
                 <button
                   type="button"
-                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                  role="menuitemradio"
+                  aria-checked={selectedModelId === "auto"}
+                  className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
                     selectedModelId === "auto"
                       ? "bg-accent text-foreground"
                       : "text-foreground/85 hover:bg-accent/60"
                   }`}
-                  aria-pressed={selectedModelId === "auto"}
-                  onClick={() => { onSelectModel("auto"); setModelOpen(false); }}>
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-medium">Auto</span>
-                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                      hybrid
+                  onClick={() => {
+                    onSelectModel("auto");
+                    setModelOpen(false);
+                  }}
+                >
+                  <span>
+                    <span className="flex items-center gap-1.5 text-xs font-semibold">
+                      Auto
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
+                        recommended
+                      </span>
                     </span>
-                  </div>
+                    <span className="mt-0.5 block text-[11px] leading-snug text-muted-foreground">
+                      Picks a suitable available model for each request.
+                    </span>
+                  </span>
                   {selectedModelId === "auto" && (
-                    <Check className="h-4 w-4 shrink-0 text-amber-500" />
+                    <Check className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
                   )}
                 </button>
-                <button type="button" className="w-full rounded-lg px-2.5 py-2 text-left text-xs hover:bg-accent"
-                  onClick={() => { setModelOpen(false); setCopilotOpen(true); }}>
-                  {copilotConnected ? "GitHub Copilot · Connected" : "Connect GitHub Copilot"}
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="mt-0.5 flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+                  onClick={() => {
+                    setModelOpen(false);
+                    setCopilotOpen(true);
+                  }}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <UserRound className="h-3.5 w-3.5" />
+                    {copilotConnected
+                      ? "GitHub Copilot connected"
+                      : "Connect GitHub Copilot"}
+                  </span>
+                  {copilotConnected && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  )}
                 </button>
-                {Array.from(modelGroups, ([provider, profiles]) => (
-                  <section key={provider}>
-                    <h3 className="px-2.5 pt-2 text-xs font-medium text-muted-foreground">
-                      {providerLabels[provider] ?? provider}
-                    </h3>
-                    {profiles.map((profile) => {
-                  const formatted = formatModelLabel(profile.id);
-                  const isSelected = profile.id === selectedModelId;
-                  return (
-                    <button
-                      key={profile.id}
-                      type="button"
-                      disabled={provider === "github-copilot" && !copilotConnected}
-                      onClick={() => {
-                        onSelectModel(profile.id);
-                        setModelOpen(false);
-                      }}
-                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors disabled:opacity-50 ${
-                        isSelected
-                          ? "bg-accent text-foreground"
-                          : "text-foreground/85 hover:bg-accent/60"
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-xs font-medium">
-                          <span className="truncate">{formatted.title}</span>
-                          {profile.capabilities.nativeReasoning && (
-                            <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-normal text-amber-500">
-                              <Sparkles className="h-2.5 w-2.5" />
-                              reasoning
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
-                          <span>{formatted.provider}</span>
-                          <span>·</span>
-                          <span className="inline-flex items-center gap-1 font-mono">
-                            <Cpu className="h-2.5 w-2.5" />
-                            {Math.round(profile.contextWindow / 1000)}k ctx
-                          </span>
-                        </div>
+
+                {filteredModels.length === 0 ? (
+                  <p className="px-2.5 py-4 text-xs text-muted-foreground">
+                    No models match “{modelQuery}”.
+                  </p>
+                ) : (
+                  Array.from(filteredGroups, ([provider, profiles]) => (
+                    <section key={provider} className="mt-1">
+                      <h3 className="px-2.5 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                        {providerLabels[provider] ?? provider}
+                      </h3>
+                      <div className="space-y-0.5">
+                        {profiles.map((profile) => {
+                          const formatted = formatModelLabel(profile.id);
+                          const isSelected = profile.id === selectedModelId;
+                          const unavailable =
+                            provider === "github-copilot" && !copilotConnected;
+                          return (
+                            <button
+                              key={profile.id}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={isSelected}
+                              disabled={unavailable}
+                              onClick={() => {
+                                onSelectModel(profile.id);
+                                setModelOpen(false);
+                              }}
+                              className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
+                                isSelected
+                                  ? "bg-accent text-foreground"
+                                  : "text-foreground/85 hover:bg-accent/60"
+                              }`}
+                            >
+                              <span className="min-w-0">
+                                <span className="flex items-center gap-1.5 text-xs font-medium">
+                                  <span className="truncate">
+                                    {formatted.title}
+                                  </span>
+                                  {profile.capabilities.nativeReasoning && (
+                                    <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-normal text-amber-500">
+                                      <Sparkles className="h-2.5 w-2.5" />
+                                      reasoning
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                                  <Cpu className="h-2.5 w-2.5" />
+                                  {formatContext(profile.contextWindow)}
+                                  {unavailable && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>Connect Copilot to use</span>
+                                    </>
+                                  )}
+                                </span>
+                              </span>
+                              {isSelected && (
+                                <Check className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                              )}
+                            </button>
+                          );
+                        })}
                       </div>
-                      {isSelected && (
-                        <Check className="h-4 w-4 shrink-0 text-amber-500" />
-                      )}
-                    </button>
-                  );
-                    })}
-                  </section>
-                ))}
+                    </section>
+                  ))
+                )}
               </div>
             </div>
           )}
         </div>
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-1.5">
         <div className="relative" ref={memoryMenuRef}>
           <button
             type="button"
             onClick={() => {
-              setMemoryModeOpen((prev) => !prev);
-              setQuotaOpen(false);
+              setMemoryOpen((prev) => !prev);
               setModelOpen(false);
+              setSettingsOpen(false);
             }}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors hover:bg-accent hover:text-foreground ${
-              memoryMode === "incognito"
-                ? "border-violet-500/40 bg-violet-500/10 text-violet-400"
-                : memoryMode === "read_only"
-                  ? "border-sky-500/40 bg-sky-500/10 text-sky-400"
-                  : "border-border/70 bg-card/60 text-muted-foreground"
+            aria-haspopup="menu"
+            aria-expanded={memoryOpen}
+            aria-label={`Memory settings: ${memoryLabel}, ${activeMemoryCount} saved facts`}
+            title={`Memory for this chat: ${memoryLabel}`}
+            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors ${
+              memoryInspectorOpen
+                ? "border-amber-500/50 bg-amber-500/10 text-foreground"
+                : memoryMode === "incognito"
+                  ? "border-violet-400/40 bg-violet-400/10 text-violet-400 hover:bg-violet-400/15"
+                  : memoryMode === "read_only"
+                    ? "border-sky-400/40 bg-sky-400/10 text-sky-400 hover:bg-sky-400/15"
+                    : "border-border bg-card/70 text-foreground hover:bg-accent"
             }`}
-            title="Thread memory mode"
           >
             {memoryMode === "incognito" ? (
-              <EyeOff className="h-3.5 w-3.5" />
+              <EyeOff className="h-4 w-4" />
             ) : memoryMode === "read_only" ? (
-              <Shield className="h-3.5 w-3.5" />
+              <Shield className="h-4 w-4" />
             ) : (
-              <Brain className="h-3.5 w-3.5 text-amber-500" />
+              <Brain className="h-4 w-4 text-amber-500" />
             )}
-            <span className="hidden sm:inline">
-              {
-                MEMORY_MODE_OPTIONS.find((opt) => opt.mode === memoryMode)
-                  ?.label
-              }
+            <span className="hidden sm:inline">{memoryLabel}</span>
+            <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-foreground">
+              {activeMemoryCount}
             </span>
             <ChevronDown className="h-3 w-3 opacity-70" />
           </button>
 
-          {memoryModeOpen && (
-            <div className="absolute right-0 top-full mt-1.5 w-64 space-y-1 rounded-xl border border-border bg-popover p-1.5 shadow-xl shadow-black/25">
-              <div className="px-2.5 py-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                Thread memory mode
+          {memoryOpen && (
+            <div
+              role="menu"
+              aria-label="Memory settings"
+              className="absolute right-0 top-full mt-1.5 w-[min(92vw,19rem)] rounded-xl border border-border bg-popover p-1.5 shadow-[var(--shadow-popover)] max-sm:fixed max-sm:inset-x-2 max-sm:top-14 max-sm:mt-0 max-sm:w-auto"
+            >
+              <div className="px-2.5 pb-1 pt-1.5">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Memory for this chat
+                </div>
+                <p className="mt-1 text-[11px] leading-snug text-muted-foreground">
+                  Memory is personal to you. This setting applies to this
+                  conversation only.
+                </p>
               </div>
-              {MEMORY_MODE_OPTIONS.map((opt) => {
-                const selected = opt.mode === memoryMode;
-                return (
-                  <button
-                    key={opt.mode}
-                    type="button"
-                    onClick={() => {
-                      onChangeMemoryMode(opt.mode);
-                      setMemoryModeOpen(false);
-                    }}
-                    className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                      selected
-                        ? "bg-accent text-foreground"
-                        : "text-foreground/85 hover:bg-accent/60"
-                    }`}
-                  >
-                    <div>
-                      <div className="text-xs font-medium">{opt.label}</div>
-                      <div className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
-                        {opt.description}
-                      </div>
-                    </div>
-                    {selected && (
-                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
-                    )}
-                  </button>
-                );
-              })}
+              <div className="space-y-0.5">
+                {MEMORY_MODE_OPTIONS.map((option) => {
+                  const selected = option.mode === memoryMode;
+                  return (
+                    <button
+                      key={option.mode}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      onClick={() => {
+                        onChangeMemoryMode(option.mode);
+                        setMemoryOpen(false);
+                      }}
+                      className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                        selected
+                          ? "bg-accent text-foreground"
+                          : "text-foreground/85 hover:bg-accent/60"
+                      }`}
+                    >
+                      <span>
+                        <span className="text-xs font-medium">
+                          {option.label}
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-snug text-muted-foreground">
+                          {option.description}
+                        </span>
+                      </span>
+                      {selected && (
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="mt-1 border-t border-border/70 px-2.5 pb-1.5 pt-2">
+                <p className="text-[11px] leading-snug text-muted-foreground">
+                  {activeMemoryCount} saved{" "}
+                  {activeMemoryCount === 1 ? "fact" : "facts"} in your profile.
+                  The count is everything Anvil could draw on, not everything
+                  used in this answer.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMemoryOpen(false);
+                    onToggleMemoryInspector();
+                  }}
+                  className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                >
+                  <Brain className="h-3.5 w-3.5 text-amber-500" />
+                  Review and edit memory
+                </button>
+              </div>
             </div>
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setMcpOpen(true);
-            setModelOpen(false);
-            setQuotaOpen(false);
-            setMemoryModeOpen(false);
-          }}
-          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors ${
-            connectedMcpCount > 0
-              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20"
-              : "border-border/70 bg-card/60 text-muted-foreground hover:bg-accent hover:text-foreground"
-          }`}
-          title="Configure MCP servers"
-        >
-          <Plug className="h-3.5 w-3.5" />
-          <span className="hidden md:inline">MCP</span>
-          {connectedMcpCount > 0 && (
-            <span className="rounded bg-emerald-500/20 px-1 py-0.25 font-mono text-[10px] font-semibold">
-              {connectedMcpCount}
-            </span>
-          )}
-        </button>
+        <div className="relative" ref={settingsMenuRef}>
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsOpen((prev) => !prev);
+              setModelOpen(false);
+              setMemoryOpen(false);
+            }}
+            aria-haspopup="menu"
+            aria-expanded={settingsOpen}
+            aria-label="Settings and status"
+            title="Settings and status"
+            className={`inline-flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
+              settingsOpen
+                ? "bg-accent text-foreground"
+                : "text-muted-foreground hover:bg-accent hover:text-foreground"
+            }`}
+          >
+            <Settings2 className="h-4 w-4" />
+          </button>
 
-        <button
-          type="button"
-          onClick={onToggleMemoryInspector}
-          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors ${
-            memoryInspectorOpen
-              ? "border-amber-500/50 bg-amber-500/15 text-amber-500"
-              : "border-border/70 bg-card/60 text-muted-foreground hover:bg-accent hover:text-foreground"
-          }`}
-          title="Open Memory Inspector"
-        >
-          <Brain className="h-3.5 w-3.5" />
-          <span className="hidden md:inline">Memory</span>
-          <span className="rounded bg-muted px-1 py-0.25 font-mono text-[10px] text-foreground">
-            {activeMemoryCount}
-          </span>
-        </button>
-
-        {quota && (
-          <div className="relative" ref={quotaMenuRef}>
-            <button
-              type="button"
-              onClick={() => {
-                setQuotaOpen((prev) => !prev);
-                setModelOpen(false);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-card/60 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-              title="OpenCode Go usage quota"
+          {settingsOpen && (
+            <div
+              role="menu"
+              aria-label="Settings and status"
+              className="absolute right-0 top-full mt-1.5 w-[min(92vw,18rem)] rounded-xl border border-border bg-popover p-1.5 shadow-[var(--shadow-popover)]"
             >
-              <Gauge className="h-3.5 w-3.5 text-amber-500" />
-              <span className="font-mono">
-                5h {Math.round(quota.rolling.percent)}%
-              </span>
-            </button>
-
-            {quotaOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-64 space-y-3 rounded-xl border border-border bg-popover p-3.5 shadow-xl shadow-black/25">
-                <div className="text-xs font-semibold text-foreground">
-                  OpenCode Go quota
-                </div>
-                <QuotaMeterRow
-                  label="5h rolling"
-                  percent={quota.rolling.percent}
-                  resetsAt={quota.rolling.resetsAt}
-                />
-                <QuotaMeterRow
-                  label="Weekly"
-                  percent={quota.weekly.percent}
-                  resetsAt={quota.weekly.resetsAt}
-                />
-                <QuotaMeterRow
-                  label="Monthly"
-                  percent={quota.monthly.percent}
-                  resetsAt={quota.monthly.resetsAt}
-                />
+              <div className="px-2.5 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                Connections
               </div>
-            )}
-          </div>
-        )}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setMcpOpen(true);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Plug className="h-3.5 w-3.5 text-muted-foreground" />
+                  MCP servers
+                </span>
+                <span className="text-[11px] text-muted-foreground">
+                  {connectedMcpCount > 0
+                    ? `${connectedMcpCount} connected`
+                    : "Not configured"}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setCopilotOpen(true);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <UserRound className="h-3.5 w-3.5 text-muted-foreground" />
+                  Provider connections
+                </span>
+                <span className="text-[11px] text-muted-foreground">
+                  {copilotConnected ? "Connected" : "Connect"}
+                </span>
+              </button>
 
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-          title={darkMode ? "Switch to light theme" : "Switch to dark theme"}
-        >
-          {darkMode ? (
-            <Sun className="h-4 w-4" />
-          ) : (
-            <Moon className="h-4 w-4" />
+              {quota && (
+                <>
+                  <div className="mt-1 border-t border-border/70 px-2.5 pb-1 pt-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                      <Gauge className="h-3.5 w-3.5" />
+                      OpenCode Go usage
+                    </div>
+                  </div>
+                  <div className="space-y-2.5 px-2.5 pb-2 pt-1">
+                    <QuotaMeterRow
+                      label="5h rolling"
+                      percent={quota.rolling.percent}
+                      resetsAt={quota.rolling.resetsAt}
+                    />
+                    <QuotaMeterRow
+                      label="Weekly"
+                      percent={quota.weekly.percent}
+                      resetsAt={quota.weekly.resetsAt}
+                    />
+                    <QuotaMeterRow
+                      label="Monthly"
+                      percent={quota.monthly.percent}
+                      resetsAt={quota.monthly.resetsAt}
+                    />
+                    <p className="text-[10px] leading-snug text-muted-foreground">
+                      Share of your allowance used. Details refresh when the
+                      app loads.
+                    </p>
+                  </div>
+                </>
+              )}
+
+              <div className="mt-1 border-t border-border/70 p-1">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onToggleTheme();
+                    setSettingsOpen(false);
+                  }}
+                  title={darkMode ? "Switch to light theme" : "Switch to dark theme"}
+                  className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    {darkMode ? (
+                      <Sun className="h-3.5 w-3.5 text-muted-foreground" />
+                    ) : (
+                      <Moon className="h-3.5 w-3.5 text-muted-foreground" />
+                    )}
+                    Appearance
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {darkMode ? "Dark" : "Light"}
+                  </span>
+                </button>
+              </div>
+            </div>
           )}
-        </button>
+        </div>
       </div>
     </header>
   );

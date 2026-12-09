@@ -449,7 +449,7 @@ export async function deleteAttachment(id: string): Promise<void> {
   await readJson(await fetch(`/api/attachments/${id}`, { method: "DELETE" }));
 }
 
-export async function streamTurn(input: {
+export interface TurnStreamRequest {
   threadId: string;
   prompt: string;
   parentTurnId?: string | null;
@@ -458,8 +458,26 @@ export async function streamTurn(input: {
   readOnlyMemory?: boolean;
   attachmentIds?: string[];
   signal?: AbortSignal;
-  onEvent: (event: TurnEvent) => void;
-}): Promise<void> {
+}
+
+export interface SteerStreamRequest {
+  threadId: string;
+  expectedTurnId: string;
+  prompt: string;
+  modelId?: string;
+  verify?: boolean;
+  attachmentIds?: string[];
+  signal?: AbortSignal;
+}
+
+/**
+ * Opens a turn's SSE response and resolves only once the server has accepted
+ * it. Rejections surface here, before any stream lifecycle is adopted, so a
+ * refused steer cannot supersede the turn that is still running.
+ */
+export async function openTurnStream(
+  input: TurnStreamRequest,
+): Promise<Response> {
   const response = await fetch(`/api/threads/${input.threadId}/turns`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -476,19 +494,15 @@ export async function streamTurn(input: {
     }),
     signal: input.signal,
   });
-  await consumeSseStream(response, input.onEvent);
+  if (!response.ok) {
+    await readJson(response);
+  }
+  return response;
 }
 
-export async function steerTurnStream(input: {
-  threadId: string;
-  expectedTurnId: string;
-  prompt: string;
-  modelId?: string;
-  verify?: boolean;
-  attachmentIds?: string[];
-  signal?: AbortSignal;
-  onEvent: (event: TurnEvent) => void;
-}): Promise<void> {
+export async function openSteerTurnStream(
+  input: SteerStreamRequest,
+): Promise<Response> {
   const response = await fetch(`/api/threads/${input.threadId}/steer`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -504,5 +518,22 @@ export async function steerTurnStream(input: {
     }),
     signal: input.signal,
   });
-  await consumeSseStream(response, input.onEvent);
+  if (!response.ok) {
+    await readJson(response);
+  }
+  return response;
+}
+
+export async function consumeTurnStream(
+  response: Response,
+  onEvent: (event: TurnEvent) => void,
+): Promise<void> {
+  await consumeSseStream(response, onEvent);
+}
+
+export async function streamTurn(
+  input: TurnStreamRequest & { onEvent: (event: TurnEvent) => void },
+): Promise<void> {
+  const response = await openTurnStream(input);
+  await consumeTurnStream(response, input.onEvent);
 }

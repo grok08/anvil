@@ -18,21 +18,24 @@ export function SourcesDrawer({
     return null;
   }
 
-  const uniqueDomains = Array.from(new Set(sources.map((s) => s.domain))).slice(
+  const uniqueDomains = Array.from(new Set(sources.map((source) => source.domain))).slice(
     0,
     3,
   );
+  const panelId = "anvil-sources-panel";
 
   return (
     <div className="mt-3">
       <button
         type="button"
         onClick={onToggle}
-        className="inline-flex items-center gap-2 rounded-lg border border-border bg-card/70 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        aria-expanded={open}
+        aria-controls={panelId}
+        className="inline-flex items-center gap-2 rounded-lg border border-border bg-card/70 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
         <Globe className="h-3.5 w-3.5 text-amber-500" />
         <span className="font-medium text-foreground">
-          Sources ({sources.length})
+          {sources.length} {sources.length === 1 ? "source" : "sources"}
         </span>
         <span className="hidden items-center gap-1 sm:inline-flex">
           {uniqueDomains.map((domain) => (
@@ -52,15 +55,22 @@ export function SourcesDrawer({
       </button>
 
       {open && (
-        <div className="mt-2 grid gap-2 sm:grid-cols-2">
+        <div
+          id={panelId}
+          role="list"
+          aria-label="Sources used in this answer"
+          className="mt-2 grid gap-2 sm:grid-cols-2"
+        >
           {sources.map((source) => {
             const highlighted = highlightedSourceId === source.id;
             return (
               <a
                 key={source.id}
+                role="listitem"
                 href={source.url}
                 target="_blank"
                 rel="noopener noreferrer"
+                aria-label={`Open source ${source.id}: ${source.title} (${source.domain})`}
                 className={`group flex flex-col gap-1 rounded-xl border p-2.5 text-left transition-colors ${
                   highlighted
                     ? "border-amber-500/70 bg-amber-500/10"
@@ -68,7 +78,7 @@ export function SourcesDrawer({
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
+                  <div className="flex min-w-0 items-center gap-1.5">
                     <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded bg-amber-500/15 px-1 font-mono text-[10px] font-semibold text-amber-500">
                       {source.id}
                     </span>
@@ -81,7 +91,9 @@ export function SourcesDrawer({
                 <div className="flex items-center gap-2 font-mono text-[10px] text-muted-foreground">
                   <span className="truncate">{source.domain}</span>
                   {source.publishedAt && (
-                    <span className="shrink-0">· {source.publishedAt.slice(0, 10)}</span>
+                    <span className="shrink-0">
+                      · {source.publishedAt.slice(0, 10)}
+                    </span>
                   )}
                 </div>
                 {source.snippet && (

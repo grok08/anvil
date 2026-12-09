@@ -8,52 +8,121 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/*
+ * Anvil design tokens
+ *
+ * One warm neutral scale, one amber accent for selection and meaningful
+ * status, and a small set of semantic surfaces. Components should reach for
+ * these tokens instead of inventing new one-off colors.
+ */
 :root {
-  --background: #fafafa;
-  --foreground: #14151a;
-  --card: #ffffff;
-  --card-foreground: #14151a;
-  --popover: #ffffff;
-  --popover-foreground: #14151a;
-  --primary: #18181b;
-  --primary-foreground: #fafafa;
-  --secondary: #f1f2f5;
-  --secondary-foreground: #18181b;
-  --muted: #f2f3f6;
-  --muted-foreground: #646875;
-  --accent: #eceef2;
-  --accent-foreground: #14151a;
-  --destructive: #dc2626;
-  --destructive-foreground: #fafafa;
-  --border: #e4e6ec;
-  --input: #dfe2ea;
-  --ring: #d97706;
+  --background: #faf8f4;
+  --foreground: #1a1814;
+  --card: #fffdf9;
+  --card-foreground: #1a1814;
+  --popover: #fffdf9;
+  --popover-foreground: #1a1814;
+  --primary: #1c1a16;
+  --primary-foreground: #fbf9f4;
+  --secondary: #f1ece3;
+  --secondary-foreground: #26231d;
+  --muted: #f1ede5;
+  --muted-foreground: #675f53;
+  --accent: #efe7da;
+  --accent-foreground: #1a1814;
+  --destructive: #b91c1c;
+  --destructive-foreground: #fffdf9;
+  --border: #e5ddd0;
+  --input: #ddd4c5;
+  --ring: #a74e08;
   --radius: 0.75rem;
-  --sidebar: #f4f5f7;
+  --sidebar: #f5f1e9;
+
+  /* Semantic surfaces and text */
+  --surface-raised: #ffffff;
+  --surface-sunken: #f4efe6;
+  --surface-hover: #efe8dc;
+  --text-secondary: #575043;
+  --text-tertiary: #6f6759;
+
+  /* Warm accent (selection, running state, citations) */
+  --accent-warm: #a74e08;
+  --accent-warm-soft: #f3e2cf;
+  --accent-warm-contrast: #fffdf9;
+
+  /* Layout rhythm */
+  --content-width: 46rem;
+  --rail-width: 17rem;
+
+  /* Elevation */
+  --shadow-card: 0 1px 2px rgb(28 24 16 / 0.05), 0 8px 24px rgb(28 24 16 / 0.05);
+  --shadow-popover: 0 12px 40px rgb(28 24 16 / 0.16);
 }
 
 .dark {
-  --background: #0f1014;
-  --foreground: #eceef2;
-  --card: #16181f;
-  --card-foreground: #eceef2;
-  --popover: #181b23;
-  --popover-foreground: #eceef2;
-  --primary: #f4f4f6;
-  --primary-foreground: #0f1014;
-  --secondary: #1e212b;
-  --secondary-foreground: #e5e7ee;
-  --muted: #1b1e27;
-  --muted-foreground: #8f96a8;
-  --accent: #222633;
-  --accent-foreground: #f4f4f6;
-  --destructive: #ef4444;
-  --destructive-foreground: #fafafa;
-  --border: #252936;
-  --input: #272c3a;
-  --ring: #f59e0b;
+  --background: #100f0d;
+  --foreground: #f2efe8;
+  --card: #191713;
+  --card-foreground: #f2efe8;
+  --popover: #1d1a16;
+  --popover-foreground: #f2efe8;
+  --primary: #f4f0e7;
+  --primary-foreground: #14120e;
+  --secondary: #24211b;
+  --secondary-foreground: #ece7dd;
+  --muted: #201d18;
+  --muted-foreground: #aaa294;
+  --accent: #2a261f;
+  --accent-foreground: #f4f0e7;
+  --destructive: #f87171;
+  --destructive-foreground: #1a120f;
+  --border: #2d2922;
+  --input: #332e26;
+  --ring: #f5b544;
   --radius: 0.75rem;
-  --sidebar: #13151b;
+  --sidebar: #14120f;
+
+  --surface-raised: #1b1814;
+  --surface-sunken: #15130f;
+  --surface-hover: #26221c;
+  --text-secondary: #c9c1b3;
+  --text-tertiary: #a1998b;
+
+  --accent-warm: #f5b544;
+  --accent-warm-soft: #3a2a12;
+  --accent-warm-contrast: #17130b;
+
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 10px 30px rgb(0 0 0 / 0.25);
+  --shadow-popover: 0 18px 50px rgb(0 0 0 / 0.5);
+}
+
+/*
+ * Keep the warm accent as Tailwind's amber ramp so existing utility classes
+ * stay legible in both themes. Light mode uses the darker amber shades that
+ * meet contrast on paper; dark mode keeps the bright shades.
+ */
+:root {
+  --amber-400: #a74e08;
+  --amber-500: #a74e08;
+  --amber-600: #8a3f06;
+  --emerald-400: #047857;
+  --emerald-500: #047857;
+  --emerald-600: #065f46;
+  --sky-400: #0369a1;
+  --violet-400: #6d28d9;
+  --rose-400: #be123c;
+}
+
+.dark {
+  --amber-400: #fbbf24;
+  --amber-500: #f5b544;
+  --amber-600: #f59e0b;
+  --emerald-400: #34d399;
+  --emerald-500: #34d399;
+  --emerald-600: #10b981;
+  --sky-400: #38bdf8;
+  --violet-400: #a78bfa;
+  --rose-400: #fb7185;
 }
 
 @theme inline {
@@ -77,11 +146,22 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--foreground);
+  --color-amber-400: var(--amber-400);
+  --color-amber-500: var(--amber-500);
+  --color-amber-600: var(--amber-600);
+  --color-emerald-400: var(--emerald-400);
+  --color-emerald-500: var(--emerald-500);
+  --color-emerald-600: var(--emerald-600);
+  --color-sky-400: var(--sky-400);
+  --color-violet-400: var(--violet-400);
+  --color-rose-400: var(--rose-400);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
@@ -98,18 +178,50 @@
     font-family: var(--font-sans);
     background-color: var(--background);
     color: var(--foreground);
+    font-synthesis-weight: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    font-size: 15px;
+    line-height: 1.55;
+  }
+
+  /* One visible focus treatment for every interactive control. */
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+    border-radius: 0.375rem;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--accent-warm) 28%, transparent);
+    color: var(--foreground);
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
   }
 }
 
-/* Suppress partial KaTeX errors while equations are streaming */
+/*
+ * Suppress partial KaTeX errors while equations are streaming.
+ */
 [data-streaming="true"] .katex-error {
   display: none !important;
 }
 
 /* Refined thin scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
@@ -117,18 +229,21 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: color-mix(in oklab, var(--muted-foreground) 30%, transparent);
+  background: color-mix(in oklab, var(--muted-foreground) 28%, transparent);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in oklab, var(--muted-foreground) 50%, transparent);
+  background: color-mix(in oklab, var(--muted-foreground) 48%, transparent);
 }
 
-/* Editorial prose polish for Streamdown output */
+/*
+ * Editorial prose: a calm reading measure with generous line height and a
+ * serif display voice for headings. Code stays monospace.
+ */
 .anvil-prose {
-  font-size: 0.95rem;
-  line-height: 1.72;
+  font-size: 1rem;
+  line-height: 1.78;
   color: var(--foreground);
 }
 
@@ -138,6 +253,54 @@
 
 .anvil-prose > :last-child {
   margin-bottom: 0;
+}
+
+.anvil-prose p,
+.anvil-prose ul,
+.anvil-prose ol,
+.anvil-prose blockquote,
+.anvil-prose table,
+.anvil-prose pre {
+  margin-block: 0.85em;
+}
+
+.anvil-prose h1,
+.anvil-prose h2,
+.anvil-prose h3,
+.anvil-prose h4 {
+  font-family: var(--font-serif);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+  margin-block: 1.4em 0.55em;
+}
+
+.anvil-prose h1 {
+  font-size: 1.6em;
+}
+
+.anvil-prose h2 {
+  font-size: 1.32em;
+}
+
+.anvil-prose h3 {
+  font-size: 1.14em;
+}
+
+.anvil-prose strong {
+  font-weight: 650;
+}
+
+.anvil-prose a {
+  color: var(--accent-warm);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
+.anvil-prose blockquote {
+  border-left: 2px solid var(--accent-warm);
+  padding-left: 1rem;
+  color: var(--text-secondary);
 }
 
 .anvil-prose code:not(pre code) {
@@ -153,10 +316,81 @@
 .anvil-prose pre code {
   font-family: var(--font-mono);
   font-size: 0.84rem;
-  line-height: 1.6;
+  line-height: 1.65;
+  border-radius: 0.75rem;
 }
 
 .anvil-prose table {
-  font-size: 0.875rem;
-  line-height: 1.5;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.anvil-prose th {
+  text-align: left;
+  font-weight: 600;
+  background: var(--surface-sunken);
+}
+
+.anvil-prose th,
+.anvil-prose td {
+  border: 1px solid var(--border);
+  padding: 0.45rem 0.65rem;
+  vertical-align: top;
+}
+
+/* Subtle drawer / popover entrance, disabled when motion is reduced. */
+@keyframes anvil-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes anvil-slide-in-left {
+  from {
+    transform: translateX(-12px);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+@keyframes anvil-slide-in-right {
+  from {
+    transform: translateX(12px);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.anvil-overlay {
+  animation: anvil-fade-in 140ms ease-out;
+}
+
+.anvil-drawer-left {
+  animation: anvil-slide-in-left 160ms ease-out;
+}
+
+.anvil-drawer-right {
+  animation: anvil-slide-in-right 160ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
