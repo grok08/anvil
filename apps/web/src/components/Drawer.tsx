@@ -65,6 +65,8 @@ export function Drawer({
     first?.focus({ preventScroll: true });
 
     const onKeyDown = (event: KeyboardEvent) => {
+      // An open native dialog sits above the drawer, including after a resize.
+      if (document.querySelector("dialog:modal")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();

@@ -34,6 +34,8 @@
 /* Vercel-inspired neutral surfaces with blue for interactive states. */
 :root {
   color-scheme: light;
+  --anvil-default-sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --anvil-default-mono: "OpenMono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --background: #ffffff;
   --foreground: #171717;
   --card: #fafafa;
@@ -159,8 +161,8 @@
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
-  --font-sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "OpenMono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: var(--anvil-font-sans, var(--anvil-default-sans));
+  --font-mono: var(--anvil-font-mono, var(--anvil-default-mono));
 }
 
 @layer base {
@@ -176,7 +178,6 @@
     font-family: var(--font-sans);
     background-color: var(--background);
     color: var(--foreground);
-    font-synthesis-weight: none;
     /* The Windows variable family's default optical size is the Text instance. */
     font-optical-sizing: none;
     text-rendering: optimizeLegibility;

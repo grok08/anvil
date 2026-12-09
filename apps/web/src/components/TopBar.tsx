@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchProviderAuth } from "../api/client.ts";
+import { useFontPreferences } from "../hooks/useFontPreferences.ts";
+import { AppearanceSettings } from "./AppearanceSettings.tsx";
 import { CopilotConnection } from "./CopilotConnection.tsx";
 import { McpSettingsModal } from "./McpSettingsModal.tsx";
 import type {
@@ -12,6 +14,7 @@ import {
   Brain,
   Check,
   ChevronDown,
+  ChevronRight,
   Cpu,
   EyeOff,
   Gauge,
@@ -161,10 +164,12 @@ export function TopBar({
   const [modelOpen, setModelOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
   const [copilotConnected, setCopilotConnected] = useState(false);
   const [modelQuery, setModelQuery] = useState("");
+  const fontPreferences = useFontPreferences();
 
   useEffect(() => {
     let mounted = true;
@@ -267,6 +272,17 @@ export function TopBar({
 
   return (
     <header className="anvil-toolbar relative z-30 mx-2 mt-2 flex h-12 shrink-0 items-center gap-1.5 rounded-[1.25rem] px-1.5 sm:mx-3 sm:mt-3 sm:px-2">
+      {appearanceOpen && (
+        <AppearanceSettings
+          {...fontPreferences}
+          darkMode={darkMode}
+          onToggleTheme={onToggleTheme}
+          onClose={() => {
+            setAppearanceOpen(false);
+            settingsTriggerRef.current?.focus();
+          }}
+        />
+      )}
       {copilotOpen && (
         <CopilotConnection
           connected={copilotConnected}
@@ -690,12 +706,12 @@ export function TopBar({
                 <button
                   type="button"
                   role="menuitem"
+                  aria-haspopup="dialog"
                   onClick={() => {
                     settingsTriggerRef.current?.focus();
-                    onToggleTheme();
                     setSettingsOpen(false);
+                    setAppearanceOpen(true);
                   }}
-                  title={darkMode ? "Switch to light theme" : "Switch to dark theme"}
                   className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent"
                 >
                   <span className="inline-flex items-center gap-2">
@@ -706,9 +722,7 @@ export function TopBar({
                     )}
                     Appearance
                   </span>
-                  <span className="text-[11px] text-muted-foreground">
-                    {darkMode ? "Dark" : "Light"}
-                  </span>
+                  <ChevronRight aria-hidden="true" className="size-3.5 text-muted-foreground" />
                 </button>
               </div>
             </div>
