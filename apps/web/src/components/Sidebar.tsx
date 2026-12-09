@@ -1,12 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Project, SkillSummary, ThreadSummary } from "@anvil/protocol";
+import type { Project, ThreadSummary } from "@anvil/protocol";
 import {
   Check,
-  ChevronDown,
-  ChevronRight,
   FolderKanban,
   Hammer,
-  Layers,
   MessageSquare,
   MoreHorizontal,
   Pencil,
@@ -26,7 +23,6 @@ export interface SidebarProps {
   threads: readonly ThreadSummary[];
   activeThreadId: string | null;
   runningThreadIds: ReadonlySet<string>;
-  skills: readonly SkillSummary[];
   onClose: () => void;
   onSelectProject: (projectId: string | null) => void;
   onCreateProject: (input: {
@@ -71,7 +67,6 @@ export function Sidebar({
   threads,
   activeThreadId,
   runningThreadIds,
-  skills,
   onClose,
   onSelectProject,
   onCreateProject,
@@ -81,7 +76,6 @@ export function Sidebar({
   onCreateThread,
   onDeleteThread,
 }: SidebarProps) {
-  const [skillsOpen, setSkillsOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
@@ -620,45 +614,6 @@ export function Sidebar({
           </section>
         </div>
 
-        {skills.length > 0 && (
-          <div className="shrink-0 border-t border-border/80 px-2 py-2">
-            <button
-              type="button"
-              onClick={() => setSkillsOpen((prev) => !prev)}
-              aria-expanded={skillsOpen}
-              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            >
-              <span className="flex items-center gap-2">
-                <Layers className="h-3.5 w-3.5" />
-                <span>Loaded skills</span>
-                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-                  {skills.length}
-                </span>
-              </span>
-              {skillsOpen ? (
-                <ChevronDown className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5" />
-              )}
-            </button>
-
-            {skillsOpen && (
-              <div className="mt-1.5 max-h-40 space-y-1 overflow-y-auto px-2 pb-1">
-                {skills.map((skill) => (
-                  <div
-                    key={skill.name}
-                    title={skill.description}
-                    className="rounded-md bg-muted/60 px-2 py-1 text-[11px] text-muted-foreground"
-                  >
-                    <div className="font-mono font-medium text-foreground/90">
-                      {skill.name}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
       </div>
     </Drawer>
   );

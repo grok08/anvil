@@ -9,7 +9,6 @@ import type {
   Project,
   ProviderQuotaSummary,
   RouteDecision,
-  SkillSummary,
   SourceRecord,
   ThreadMemoryMode,
   ThreadSnapshot,
@@ -224,7 +223,6 @@ export function App() {
   const [selectedModelId, setSelectedModelId] = useState<string>(
     "opencode-go/deepseek-v4.1-flash",
   );
-  const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
   const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Set<string>>(
     () => new Set(),
@@ -398,7 +396,6 @@ export function App() {
         ]);
         setModels(meta.models);
         setSelectedModelId(meta.defaultModelId);
-        setSkills(meta.skills);
         setQuota(meta.quota);
         setProjects(existingProjects);
         setThreads(existingThreads);
@@ -1404,7 +1401,6 @@ export function App() {
           threads={threads}
           activeThreadId={activeThreadId}
           runningThreadIds={runningThreads}
-          skills={skills}
           onClose={() => setSidebarOpen(false)}
           onSelectProject={(projectId) => void handleSelectProject(projectId)}
           onCreateProject={handleCreateProject}
