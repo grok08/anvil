@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Moon, Sun, X } from "lucide-react";
 import { FONT_PRESETS, type FontChoice, type FontChoices, type FontRole } from "../lib/fonts.ts";
 
@@ -14,6 +14,14 @@ interface AppearanceSettingsProps {
 
 const fieldClass =
   "min-w-0 rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground";
+
+function isBackdropClick(event: MouseEvent<HTMLDialogElement>): boolean {
+  if (event.target !== event.currentTarget) return false;
+  // Native dialogs retarget backdrop events to the dialog itself.
+  const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
+  return event.clientX < left || event.clientX >= right ||
+    event.clientY < top || event.clientY >= bottom;
+}
 
 function FontPicker({ role, choice, busy, changeFont }: {
   role: FontRole;
@@ -118,12 +126,18 @@ export function AppearanceSettings({
   onClose,
 }: AppearanceSettingsProps) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const pressedBackdrop = useRef(false);
   useEffect(() => { dialog.current?.showModal(); }, []);
 
   return (
     <dialog
       ref={dialog}
       onClose={onClose}
+      onPointerDown={(event) => { pressedBackdrop.current = isBackdropClick(event); }}
+      onClick={(event) => {
+        if (pressedBackdrop.current && isBackdropClick(event)) event.currentTarget.close();
+        pressedBackdrop.current = false;
+      }}
       aria-labelledby="appearance-title"
       className="anvil-glass anvil-glass-popover fixed inset-0 m-auto max-h-[90dvh] w-[min(94vw,27rem)] overflow-auto rounded-[1.4rem] p-4 text-foreground backdrop:bg-slate-950/50 sm:p-5"
     >
