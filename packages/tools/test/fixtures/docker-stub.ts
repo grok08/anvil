@@ -18,6 +18,10 @@ if (command === "run") {
   const name = args[args.indexOf("--name") + 1] ?? "unnamed";
   log(`run ${name}`);
   const code = await Bun.stdin.text();
+  if (code.includes("__DAEMON_DOWN__")) {
+    process.stderr.write("Cannot connect to the Docker daemon\n");
+    process.exit(1);
+  }
   if (code.includes("__SLEEP__")) {
     await hang();
   }

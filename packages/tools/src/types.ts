@@ -77,6 +77,11 @@ export interface ResearchResult {
 export interface ResearchPipeline {
   readonly providerName: string;
   research(request: ResearchRequest): Promise<ResearchResult>;
+  fetchPage?(
+    url: string,
+    focusQuery?: string,
+    signal?: AbortSignal,
+  ): Promise<GroundedSource>;
 }
 
 export type SandboxLanguage = "python" | "javascript" | "typescript";
@@ -90,6 +95,8 @@ export interface SandboxFile {
 export interface CodeSandboxRequest {
   language: SandboxLanguage;
   code: string;
+  /** Optional relative filenames mounted under `/work/<filename>` inside the sandbox. */
+  files?: Record<string, string | Uint8Array>;
   timeoutMs: number;
   maxOutputBytes: number;
   networkEnabled: false;

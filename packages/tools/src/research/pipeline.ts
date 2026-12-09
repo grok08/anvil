@@ -333,6 +333,43 @@ export function createResearchPipeline(
         evidencePromptBlock,
       };
     },
+
+    async fetchPage(
+      url: string,
+      focusQuery?: string,
+      signal?: AbortSignal,
+    ): Promise<GroundedSource> {
+      const page = await pageExtractor.extract(url, {
+        timeoutMs: defaultPageTimeoutMs,
+        maxChars: Math.max(defaultMaxCharsPerPage, DEFAULT_RAW_EXTRACT_CEILING),
+        signal,
+      });
+      const focusTerms = focusQuery?.trim()
+        ? extractFocusTerms([focusQuery])
+        : [];
+      const excerpt =
+        focusTerms.length > 0
+          ? selectRelevantExcerpt(
+              page.markdown,
+              focusTerms,
+              defaultMaxCharsPerPage,
+            )
+          : page.markdown.slice(0, defaultMaxCharsPerPage);
+      const source: SourceRecord = SourceRecordSchema.parse({
+        id: 1,
+        url: page.url,
+        title: page.title || page.domain,
+        domain: page.domain,
+        publishedAt: page.publishedAt,
+        snippet: page.snippet,
+        extractedChars: excerpt.length,
+        kind: "web",
+      });
+      return {
+        source,
+        markdown: excerpt,
+      };
+    },
   };
 }
 

@@ -1,5 +1,7 @@
 export * from "./types.ts";
 export * from "./sandbox/docker.ts";
+export * from "./sandbox/local-wasm.ts";
+export * from "./sandbox/factory.ts";
 export * from "./url.ts";
 export * from "./search/searxng.ts";
 export * from "./search/tavily.ts";
@@ -7,5 +9,8 @@ export * from "./search/exa.ts";
 export * from "./search/brave.ts";
 export * from "./search/factory.ts";
 export * from "./extract/page-extractor.ts";
+export * from "./extract/pdf-extractor.ts";
 export * from "./research/ranker.ts";
 export * from "./research/pipeline.ts";
+export * from "./mcp/types.ts";
+export * from "./mcp/manager.ts";

@@ -366,6 +366,7 @@ export class DockerCodeSandbox implements CodeSandbox {
     let spawnError: unknown;
     let exited = false;
     let removal: Promise<void> | undefined;
+    let daemonUnavailable = false;
 
     let child: ReturnType<typeof spawn>;
     try {
@@ -399,7 +400,7 @@ export class DockerCodeSandbox implements CodeSandbox {
     });
 
     const removeContainer = (): Promise<void> => {
-      if (isSpawnNotFound(spawnError)) {
+      if (daemonUnavailable || isSpawnNotFound(spawnError)) {
         return Promise.resolve();
       }
       removal ??= this.forceRemove(containerName);
@@ -479,6 +480,11 @@ export class DockerCodeSandbox implements CodeSandbox {
         throw primaryError;
       }
       const stderrText = Buffer.concat(stderr).toString("utf8");
+      if (exitCode && /dockerDesktopLinuxEngine|cannot connect to the Docker daemon|is the docker daemon running|error during connect|failed to connect to the docker/i.test(stderrText)) {
+        daemonUnavailable = true;
+        primaryError = new SandboxUnavailableError(this.options.executable, stderrText.trim());
+        throw primaryError;
+      }
       if (exitCode === 125 && /no such image|unable to find image|pull access denied/i.test(stderrText)) {
         primaryError = new Error(
           `Sandbox image for ${request.language} is not available locally (${this.options.images[request.language]}); run prepare() or docker pull first`,
