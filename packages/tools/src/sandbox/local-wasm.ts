@@ -494,7 +494,13 @@ export class LocalWasmSandbox implements CodeSandbox {
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
-            if (!value || value.byteLength === 0) continue;
+            if (!value || value.byteLength === 0) {
+              // Bun on Windows can repeatedly return empty pipe chunks when
+              // a child is killed. Yield so exit and timeout handlers can run.
+              if (exited || timedOut || aborted || outputExceeded) break;
+              await Bun.sleep(1);
+              continue;
+            }
             totalBytes += value.byteLength;
             if (totalBytes > maxOutputBytes) {
               outputExceeded = true;
