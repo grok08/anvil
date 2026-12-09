@@ -1,8 +1,19 @@
 import { blob, integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
+export const projectsTable = sqliteTable("projects", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull().default("local"),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  customInstructions: text("custom_instructions").notNull().default(""),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
 export const threadsTable = sqliteTable("threads", {
   id: text("id").primaryKey(),
   userId: text("user_id").notNull().default("local"),
+  projectId: text("project_id"),
   title: text("title").notNull(),
   memoryMode: text("memory_mode").notNull().default("full"),
   activeLeafTurnId: text("active_leaf_turn_id"),
@@ -77,6 +88,7 @@ export const userProfilesTable = sqliteTable("user_profiles", {
 export const temporalFactsTable = sqliteTable("temporal_facts", {
   id: text("id").primaryKey(),
   userId: text("user_id").notNull().default("local"),
+  projectId: text("project_id"),
   bucket: text("bucket").notNull(),
   entity: text("entity").notNull(),
   statement: text("statement").notNull(),
@@ -91,6 +103,7 @@ export const temporalFactsTable = sqliteTable("temporal_facts", {
 export const episodicSummariesTable = sqliteTable("episodic_summaries", {
   id: text("id").primaryKey(),
   userId: text("user_id").notNull().default("local"),
+  projectId: text("project_id"),
   threadId: text("thread_id").notNull(),
   topicTagsJson: text("topic_tags_json").notNull().default("[]"),
   summary: text("summary").notNull(),
@@ -105,5 +118,18 @@ export const memoryFeedbackTable = sqliteTable("memory_feedback", {
   turnId: text("turn_id"),
   verdict: text("verdict").notNull(),
   note: text("note"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const attachmentsTable = sqliteTable("attachments", {
+  id: text("id").primaryKey(),
+  threadId: text("thread_id"),
+  turnId: text("turn_id"),
+  filename: text("filename").notNull(),
+  mimeType: text("mime_type").notNull(),
+  sizeBytes: integer("size_bytes").notNull(),
+  kind: text("kind").notNull(),
+  storagePath: text("storage_path").notNull(),
+  sha256: text("sha256").notNull(),
   createdAt: text("created_at").notNull(),
 });

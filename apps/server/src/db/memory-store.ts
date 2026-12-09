@@ -19,7 +19,7 @@ import {
   type TemporalFact,
   type UserProfile,
 } from "@anvil/protocol";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull, or } from "drizzle-orm";
 import type { DagRepository } from "./repository.ts";
 import {
   episodicSummariesTable,
@@ -111,6 +111,7 @@ export class SqliteMemoryStore implements MemoryStore {
     return {
       id: row.id,
       userId: row.userId,
+      projectId: row.projectId ?? null,
       bucket: FactBucketSchema.parse(row.bucket),
       entity: row.entity,
       statement: row.statement,
@@ -125,12 +126,27 @@ export class SqliteMemoryStore implements MemoryStore {
 
   listFacts(
     userId: string,
-    options?: { activeOnly?: boolean },
+    options?: { activeOnly?: boolean; projectId?: string | null },
   ): TemporalFact[] {
+    const whereClause =
+      options === undefined || options.projectId === undefined
+        ? eq(temporalFactsTable.userId, userId)
+        : options.projectId === null
+          ? and(
+              eq(temporalFactsTable.userId, userId),
+              isNull(temporalFactsTable.projectId),
+            )
+          : and(
+              eq(temporalFactsTable.userId, userId),
+              or(
+                isNull(temporalFactsTable.projectId),
+                eq(temporalFactsTable.projectId, options.projectId),
+              ),
+            );
     const rows = this.repo.db
       .select()
       .from(temporalFactsTable)
-      .where(eq(temporalFactsTable.userId, userId))
+      .where(whereClause)
       .orderBy(desc(temporalFactsTable.validFrom))
       .all();
 
@@ -158,6 +174,7 @@ export class SqliteMemoryStore implements MemoryStore {
       .values({
         id: fact.id,
         userId: fact.userId,
+        projectId: fact.projectId ?? null,
         bucket: fact.bucket,
         entity: fact.entity,
         statement: fact.statement,
@@ -169,7 +186,7 @@ export class SqliteMemoryStore implements MemoryStore {
         pinned: fact.pinned ? 1 : 0,
       })
       .run();
-    return { ...fact };
+    return { ...fact, projectId: fact.projectId ?? null };
   }
 
   updateFact(factId: string, patch: FactUpdatePatch): TemporalFact | undefined {
@@ -225,10 +242,16 @@ export class SqliteMemoryStore implements MemoryStore {
     supersededIds: string[];
   } {
     const now = input.validFrom ?? new Date().toISOString();
+    const targetProjectId = input.projectId ?? null;
     const targetEntity = normalizeEntity(input.entity);
     const targetKey = normalizeStatementKey(input.statement);
-    const active = this.listFacts(input.userId, { activeOnly: true }).filter(
-      (fact) => normalizeEntity(fact.entity) === targetEntity,
+    const active = this.listFacts(input.userId, {
+      activeOnly: true,
+      projectId: targetProjectId,
+    }).filter(
+      (fact) =>
+        (fact.projectId ?? null) === targetProjectId &&
+        normalizeEntity(fact.entity) === targetEntity,
     );
 
     const exact = active.find(
@@ -260,6 +283,7 @@ export class SqliteMemoryStore implements MemoryStore {
     const created = this.insertFact({
       id: newFactId,
       userId: input.userId,
+      projectId: targetProjectId,
       bucket: input.bucket,
       entity: input.entity.trim(),
       statement: input.statement.trim(),
@@ -274,17 +298,36 @@ export class SqliteMemoryStore implements MemoryStore {
     return { fact: created, supersededIds };
   }
 
-  listEpisodes(userId: string): EpisodicSummary[] {
+  listEpisodes(
+    userId: string,
+    options?: { projectId?: string | null },
+  ): EpisodicSummary[] {
+    const whereClause =
+      options === undefined || options.projectId === undefined
+        ? eq(episodicSummariesTable.userId, userId)
+        : options.projectId === null
+          ? and(
+              eq(episodicSummariesTable.userId, userId),
+              isNull(episodicSummariesTable.projectId),
+            )
+          : and(
+              eq(episodicSummariesTable.userId, userId),
+              or(
+                isNull(episodicSummariesTable.projectId),
+                eq(episodicSummariesTable.projectId, options.projectId),
+              ),
+            );
     const rows = this.repo.db
       .select()
       .from(episodicSummariesTable)
-      .where(eq(episodicSummariesTable.userId, userId))
+      .where(whereClause)
       .orderBy(desc(episodicSummariesTable.createdAt))
       .all();
 
     return rows.map((row) => ({
       id: row.id,
       userId: row.userId,
+      projectId: row.projectId ?? null,
       threadId: row.threadId,
       topicTags: TopicTagsSchema.parse(JSON.parse(row.topicTagsJson)),
       summary: row.summary,
@@ -295,11 +338,13 @@ export class SqliteMemoryStore implements MemoryStore {
 
   insertEpisode(episode: EpisodicSummary): EpisodicSummary {
     const bytes = float32ToBytes(episode.embedding);
+    const projectId = episode.projectId ?? null;
     this.repo.db
       .insert(episodicSummariesTable)
       .values({
         id: episode.id,
         userId: episode.userId,
+        projectId,
         threadId: episode.threadId,
         topicTagsJson: JSON.stringify(episode.topicTags),
         summary: episode.summary,
@@ -309,6 +354,7 @@ export class SqliteMemoryStore implements MemoryStore {
       .run();
     return {
       ...episode,
+      projectId,
       topicTags: [...episode.topicTags],
       embedding: new Float32Array(episode.embedding),
     };
