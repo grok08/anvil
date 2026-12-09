@@ -580,6 +580,39 @@ describe("@anvil/server", () => {
     expect(envDel.status).toBe(400);
   });
 
+  test("passes workbook contents to the model and identifies unreadable files", async () => {
+    const threadRes = await fetch(`${baseUrl}/api/threads`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    const { thread } = await threadRes.json() as { thread: { id: string } };
+    const form = new FormData();
+    const workbook = await Bun.file(new URL("./fixture-workbook.xlsx", import.meta.url)).arrayBuffer();
+    form.append("file", new File([workbook], "budget.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+    const upload = await fetch(`${baseUrl}/api/attachments`, { method: "POST", body: form });
+    const attachment = AttachmentRecordSchema.parse((await upload.json() as { attachment: unknown }).attachment);
+    const result = await fetch(`${baseUrl}/api/threads/${thread.id}/turns`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: "What is in this file?", attachmentIds: [attachment.id] }),
+    });
+    expect(result.status).toBe(200);
+    await readSseTurnEvents(result);
+    expect(lastSeenSystem).toContain("Sheet: Budget");
+    expect(lastSeenSystem).toContain("Paper\t42");
+    expect(lastSeenSystem).toContain("formula: B2*2; cached result: 84");
+
+    const invalid = new FormData();
+    invalid.append("file", new File(["not a workbook"], "broken.xlsx"));
+    const invalidUpload = await fetch(`${baseUrl}/api/attachments`, { method: "POST", body: invalid });
+    const invalidAttachment = AttachmentRecordSchema.parse((await invalidUpload.json() as { attachment: unknown }).attachment);
+    const invalidTurn = await fetch(`${baseUrl}/api/threads/${thread.id}/turns`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: "Read this", attachmentIds: [invalidAttachment.id] }),
+    });
+    await readSseTurnEvents(invalidTurn);
+    expect(lastSeenSystem).toContain("broken.xlsx");
+    expect(lastSeenSystem).toContain("contents could not be read");
+  });
+
   test("handles multipart attachment upload, download security headers, >20MB rejection, deletion, turn linking, PDF extraction, and thread hydration", async () => {
     // 1. Create a thread
     const threadRes = await fetch(`${baseUrl}/api/threads`, {

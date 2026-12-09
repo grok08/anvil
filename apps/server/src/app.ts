@@ -52,7 +52,7 @@ import {
   type UpdateMcpServerRequest,
 } from "@anvil/protocol";
 import type { SkillRegistry } from "@anvil/skills";
-import { extractPdfText, McpServerNotFoundError } from "@anvil/tools";
+import { extractPdfText, extractSpreadsheetText, McpServerNotFoundError } from "@anvil/tools";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { streamSSE } from "hono/streaming";
@@ -666,6 +666,12 @@ export function createAnvilServerApp(options: AnvilServerOptions): Hono {
         try {
           const parsed = await extractPdfText(data);
           extractedText = parsed.text;
+        } catch {
+          extractedText = undefined;
+        }
+      } else if (extname(att.filename).toLowerCase() === ".xlsx") {
+        try {
+          extractedText = await extractSpreadsheetText(data);
         } catch {
           extractedText = undefined;
         }

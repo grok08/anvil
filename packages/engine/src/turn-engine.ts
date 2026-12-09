@@ -986,6 +986,13 @@ export class TurnEngine {
       }
 
       for (const att of attachments) {
+        if (att.kind === "binary") {
+          const content = att.extractedText?.trim();
+          const note = content
+            ? `Attached file: ${att.filename} (${att.mimeType}). Workbook preview; cached formula values may be stale. Do not assume omitted rows are available.\n${content}`
+            : `Attached file: ${att.filename} (${att.mimeType}). Its contents could not be read; tell the user and do not claim to have examined it.`;
+          combinedEvidenceBlock = combinedEvidenceBlock ? `${combinedEvidenceBlock}\n\n${note}` : note;
+        }
         if (att.kind !== "pdf") {
           continue;
         }

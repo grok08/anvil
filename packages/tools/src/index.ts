@@ -10,6 +10,7 @@ export * from "./search/brave.ts";
 export * from "./search/factory.ts";
 export * from "./extract/page-extractor.ts";
 export * from "./extract/pdf-extractor.ts";
+export * from "./extract/spreadsheet-extractor.ts";
 export * from "./research/ranker.ts";
 export * from "./research/pipeline.ts";
 export * from "./mcp/types.ts";
