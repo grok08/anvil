@@ -50,9 +50,21 @@ export const UserProfileSchema = z.object({
 });
 export type UserProfile = z.infer<typeof UserProfileSchema>;
 
+export const ProjectSchema = z.object({
+  id: z.string().min(1),
+  userId: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string(),
+  customInstructions: z.string(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type Project = z.infer<typeof ProjectSchema>;
+
 export const TemporalFactSchema = z.object({
   id: z.string().min(1),
   userId: z.string().min(1),
+  projectId: z.string().min(1).nullable().optional(),
   bucket: FactBucketSchema,
   entity: z.string().min(1),
   statement: z.string().min(1),
@@ -68,6 +80,7 @@ export type TemporalFact = z.infer<typeof TemporalFactSchema>;
 export const EpisodicSummaryMetaSchema = z.object({
   id: z.string().min(1),
   userId: z.string().min(1),
+  projectId: z.string().min(1).nullable().optional(),
   threadId: z.string().min(1),
   topicTags: z.array(z.string().min(1)),
   summary: z.string().min(1),

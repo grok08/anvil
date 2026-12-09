@@ -14,6 +14,8 @@ export const ExperimentFlagsSchema = z.object({
   progressiveSkills: z.boolean(),
   codeSandbox: z.boolean(),
   selectiveVerify: z.boolean(),
+  autoModelEscalation: z.boolean().default(true),
+  agenticTools: z.boolean().default(true),
   citationValidation: z.boolean(),
 });
 export type ExperimentFlags = z.infer<typeof ExperimentFlagsSchema>;
@@ -24,7 +26,9 @@ export const DEFAULT_EXPERIMENT_FLAGS: ExperimentFlags = {
   memoryCuration: true,
   progressiveSkills: true,
   codeSandbox: true,
-  selectiveVerify: true,
+  selectiveVerify: false,
+  autoModelEscalation: true,
+  agenticTools: true,
   citationValidation: true,
 };
 
@@ -35,5 +39,7 @@ export const RAW_BASELINE_FLAGS: ExperimentFlags = {
   progressiveSkills: false,
   codeSandbox: false,
   selectiveVerify: false,
+  autoModelEscalation: false,
+  agenticTools: false,
   citationValidation: false,
 };

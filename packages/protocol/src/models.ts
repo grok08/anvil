@@ -29,6 +29,7 @@ export const ModelProfileSchema = z
   .object({
     id: z.string().min(1),
     provider: z.string().min(1),
+    tier: z.enum(["fast", "balanced", "frontier"]).optional(),
     contextWindow: z.number().int().positive(),
     effectiveContextBudget: z.number().int().positive(),
     capabilities: ModelCapabilitiesSchema,

@@ -51,8 +51,16 @@ export const AttemptSubsystemSchema = z.enum([
   "skill",
   "model",
   "memory",
+  "mcp",
 ]);
 export type AttemptSubsystem = z.infer<typeof AttemptSubsystemSchema>;
+
+export const ToolApprovalDecisionSchema = z.enum([
+  "approve",
+  "deny",
+  "always_allow_session",
+]);
+export type ToolApprovalDecision = z.infer<typeof ToolApprovalDecisionSchema>;
 
 export const AttemptOutcomeSchema = z.enum(["succeeded", "skipped", "failed"]);
 export type AttemptOutcome = z.infer<typeof AttemptOutcomeSchema>;
@@ -105,6 +113,8 @@ export const TurnEventSchema = z.discriminatedUnion("type", [
     type: z.literal("turn/started"),
     ...TurnEnvelope,
     clientMessageId: z.string().min(1),
+    resolvedModelId: z.string().min(1).optional(),
+    escalatedFromModelId: z.string().min(1).optional(),
     route: RouteDecisionSchema,
   }),
   z.object({
@@ -171,6 +181,21 @@ export const TurnEventSchema = z.discriminatedUnion("type", [
     type: z.literal("turn/followups"),
     ...TurnEnvelope,
     suggestions: z.array(z.string().min(1)),
+  }),
+  z.object({
+    type: z.literal("tool/approvalRequired"),
+    ...ItemEnvelope,
+    approvalId: z.string().min(1),
+    server: z.string().min(1),
+    toolName: z.string().min(1),
+    argsPreview: z.string(),
+    reason: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("tool/approvalResolved"),
+    ...ItemEnvelope,
+    approvalId: z.string().min(1),
+    decision: ToolApprovalDecisionSchema,
   }),
   z.object({
     type: z.literal("turn/completed"),

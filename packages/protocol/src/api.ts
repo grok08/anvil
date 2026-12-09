@@ -3,6 +3,7 @@ import {
   ItemDisplayRoleSchema,
   SourceRecordSchema,
   TokenUsageSchema,
+  ToolApprovalDecisionSchema,
   TurnCompletionStatusSchema,
   TurnErrorSchema,
   TurnItemKindSchema,
@@ -35,10 +36,54 @@ export const SkillSummarySchema = z.object({
 });
 export type SkillSummary = z.infer<typeof SkillSummarySchema>;
 
+export const ProviderAuthStatusSchema = z.object({
+  provider: z.string(),
+  connected: z.boolean(),
+  accountLabel: z.string().optional(),
+  expiresAt: z.string().optional(),
+  error: z.string().optional(),
+});
+export type ProviderAuthStatus = z.infer<typeof ProviderAuthStatusSchema>;
+
+export const CopilotDeviceFlowStartSchema = z.object({
+  deviceCode: z.string().min(1),
+  userCode: z.string().min(1),
+  verificationUri: z.url({ protocol: /^https$/ }),
+  expiresIn: z.number().int().positive(),
+  interval: z.number().int().positive(),
+});
+export type CopilotDeviceFlowStart = z.infer<typeof CopilotDeviceFlowStartSchema>;
+export const CopilotDeviceFlowPollSchema = z.object({
+  status: z.enum(["pending", "slow_down", "authorized", "expired", "denied"]),
+  accountLabel: z.string().optional(),
+});
+export type CopilotDeviceFlowPoll = z.infer<typeof CopilotDeviceFlowPollSchema>;
+
 export interface TurnResourceHandle {
   id: string;
   onTurnEnded(reason: TurnCompletionStatus): Promise<void>;
 }
+
+export const AttachmentKindSchema = z.enum([
+  "image",
+  "text",
+  "csv",
+  "pdf",
+  "binary",
+]);
+export type AttachmentKind = z.infer<typeof AttachmentKindSchema>;
+
+export const AttachmentRecordSchema = z.object({
+  id: z.string().min(1),
+  threadId: z.string().min(1).nullable().optional(),
+  turnId: z.string().min(1).nullable().optional(),
+  filename: z.string().min(1),
+  mimeType: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  kind: AttachmentKindSchema,
+  createdAt: z.string().min(1),
+});
+export type AttachmentRecord = z.infer<typeof AttachmentRecordSchema>;
 
 export const TurnStatusSchema = z.enum([
   "running",
@@ -51,6 +96,7 @@ export type TurnStatus = z.infer<typeof TurnStatusSchema>;
 export const ThreadSummarySchema = z.object({
   id: z.string().min(1),
   userId: z.string().min(1),
+  projectId: z.string().min(1).nullable().optional(),
   title: z.string().min(1),
   memoryMode: ThreadMemoryModeSchema,
   activeLeafTurnId: z.string().min(1).nullable(),
@@ -95,6 +141,7 @@ export const TurnRecordSchema = z.object({
   items: z.array(TurnItemRecordSchema),
   sources: z.array(SourceRecordSchema),
   memoryCitations: z.array(MemoryCitationSchema).default([]),
+  attachments: z.array(AttachmentRecordSchema).default([]),
 });
 export type TurnRecord = z.infer<typeof TurnRecordSchema>;
 
@@ -105,18 +152,42 @@ export const ThreadSnapshotSchema = z.object({
 });
 export type ThreadSnapshot = z.infer<typeof ThreadSnapshotSchema>;
 
+export const CreateProjectRequestSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(1_000).optional(),
+  customInstructions: z.string().trim().max(4_000).optional(),
+});
+export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>;
+
+export const UpdateProjectRequestSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(1_000).optional(),
+  customInstructions: z.string().trim().max(4_000).optional(),
+});
+export type UpdateProjectRequest = z.infer<typeof UpdateProjectRequestSchema>;
+
 export const CreateThreadRequestSchema = z.object({
   title: z.string().trim().min(1).max(160).optional(),
   memoryMode: ThreadMemoryModeSchema.optional(),
+  projectId: z.string().min(1).nullable().optional(),
 });
 export type CreateThreadRequest = z.infer<typeof CreateThreadRequestSchema>;
+
+export const UpdateThreadRequestSchema = z.object({
+  title: z.string().trim().min(1).max(160).optional(),
+  memoryMode: ThreadMemoryModeSchema.optional(),
+  projectId: z.string().min(1).nullable().optional(),
+});
+export type UpdateThreadRequest = z.infer<typeof UpdateThreadRequestSchema>;
 
 export const StartTurnRequestSchema = z.object({
   input: z.string().trim().min(1),
   parentTurnId: z.string().min(1).nullable().optional(),
   clientMessageId: z.string().min(1).optional(),
   modelId: z.string().min(1).optional(),
+  readOnlyMemory: z.boolean().optional(),
   flags: ExperimentFlagsSchema.partial().optional(),
+  attachmentIds: z.array(z.string().min(1)).max(10).optional(),
 });
 export type StartTurnRequest = z.infer<typeof StartTurnRequestSchema>;
 
@@ -126,6 +197,7 @@ export const SteerTurnRequestSchema = z.object({
   clientMessageId: z.string().min(1).optional(),
   modelId: z.string().min(1).optional(),
   flags: ExperimentFlagsSchema.partial().optional(),
+  attachmentIds: z.array(z.string().min(1)).max(10).optional(),
 });
 export type SteerTurnRequest = z.infer<typeof SteerTurnRequestSchema>;
 
@@ -178,6 +250,7 @@ export type UpdateUserProfileRequest = z.infer<
 
 export const CreateTemporalFactRequestSchema = z.object({
   bucket: FactBucketSchema.default("SAVED_MEMORY"),
+  projectId: z.string().min(1).nullable().optional(),
   entity: z.string().trim().min(1).max(120),
   statement: z.string().trim().min(1).max(1_000),
   confidence: z.number().min(0).max(1).default(0.95),
@@ -210,6 +283,7 @@ export type CreateMemoryFeedbackRequest = z.infer<
 >;
 
 export const MemoryInspectorSnapshotSchema = z.object({
+  projectId: z.string().min(1).nullable().optional(),
   profile: UserProfileSchema,
   facts: z.array(TemporalFactSchema),
   episodes: z.array(EpisodicSummaryMetaSchema),
@@ -217,6 +291,33 @@ export const MemoryInspectorSnapshotSchema = z.object({
 });
 export type MemoryInspectorSnapshot = z.infer<
   typeof MemoryInspectorSnapshotSchema
+>;
+
+export const ResolveToolApprovalRequestSchema = z.object({
+  decision: ToolApprovalDecisionSchema,
+});
+export type ResolveToolApprovalRequest = z.infer<
+  typeof ResolveToolApprovalRequestSchema
+>;
+
+export const McpServerStatusSchema = z.object({
+  name: z.string().min(1),
+  transport: z.enum(["stdio", "http"]),
+  enabled: z.boolean(),
+  connected: z.boolean(),
+  trust: z.enum(["ask", "auto"]),
+  toolCount: z.number().int().nonnegative(),
+  tools: z.array(z.string()),
+  error: z.string().optional(),
+});
+export type McpServerStatus = z.infer<typeof McpServerStatusSchema>;
+
+export const UpdateMcpServerRequestSchema = z.object({
+  enabled: z.boolean().optional(),
+  trust: z.enum(["ask", "auto"]).optional(),
+});
+export type UpdateMcpServerRequest = z.infer<
+  typeof UpdateMcpServerRequestSchema
 >;
 
 export { TurnCompletionStatusSchema };
