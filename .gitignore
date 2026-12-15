@@ -5,6 +5,7 @@ node_modules/
 dist/
 build/
 out/
+apps/desktop/target/
 
 # Environment & secrets
 .env

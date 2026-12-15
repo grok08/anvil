@@ -1,0 +1,4 @@
+[package]
+name = "anvil-client"
+version.workspace = true
+edition.workspace = true
