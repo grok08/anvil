@@ -1,5 +1,6 @@
 use rune::tok::{TextStyle, type_};
-use rune::{App, AppSpec, Cx, El, col, el, row, text};
+use rune::{App, AppSpec, Cx, El, Tx, Waker, col, el, row, text};
+use rune_kit::math;
 
 use crate::scenes;
 use crate::theme::{self, AnvilKit};
@@ -7,14 +8,47 @@ use crate::theme::{self, AnvilKit};
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1024.0, 720.0);
 pub const CONTENT_MAX_WIDTH: f32 = 736.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SceneMode {
+    #[default]
+    Shell,
+    RenderingProbe,
+}
+
+#[derive(Clone, Default)]
+pub struct MathClient(pub std::sync::Arc<math::Client>);
+
+impl std::fmt::Debug for MathClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MathClient").finish()
+    }
+}
+
+impl PartialEq for MathClient {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppState {
     pub activations: u32,
     pub dark: bool,
+    pub scene: SceneMode,
+    pub clicked_link: Option<String>,
+    pub draft: rune::TextEdit,
+    pub math: MathClient,
 }
 
 /// Builds the root element tree for `anvil-desktop`.
-pub fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
+pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+    match state.scene {
+        SceneMode::Shell => shell_view(state, cx),
+        SceneMode::RenderingProbe => crate::views::probe::view(state, cx),
+    }
+}
+
+fn shell_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
     let tokens = AnvilKit::tokens(state.dark);
     let kit = AnvilKit::kit(state.dark);
     let action_text = if state.activations == 0 {
@@ -173,12 +207,24 @@ pub fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(content_region)
 }
 
+/// Wire the `MathClient` waker into Rune's frame loop so background Wasmi math notifies the view.
+pub fn setup_math_waker(state: &mut AppState, wake: Waker) {
+    state.math.0.set_waker(wake);
+}
+
+/// Poll hook reporting finished background math renders so Rune commits updated equation tiles.
+pub fn poll_math_changes(state: &mut AppState, _t: f64, _tx: &mut Tx) -> bool {
+    state.math.0.changed()
+}
+
 /// Returns the deterministic `AppSpec` with registered scenes and bundled OpenMono faces.
 pub fn app_spec() -> AppSpec<AppState> {
     AppSpec {
         scenes: scenes::SCENES,
         fonts: theme::BUNDLED_FONT_FACES,
         families: (theme::SANS_FAMILY_STACK, theme::MONO_FAMILY_STACK),
+        setup: Some(setup_math_waker),
+        poll: Some(poll_math_changes),
         ..AppSpec::new("Anvil", DEFAULT_WINDOW_SIZE, AppState::default, view)
     }
 }
@@ -186,6 +232,13 @@ pub fn app_spec() -> AppSpec<AppState> {
 /// Builds the Rune `App` configured for keyboard-accessible shell navigation.
 pub fn app() -> App<AppState> {
     App::new(app_spec()).tab_visits_controls(true)
+}
+
+/// Builds the Rune `App` seeded with `scene` before `setup` runs.
+pub fn app_with_scene(scene: fn(&mut AppState)) -> App<AppState> {
+    let mut state = AppState::default();
+    scene(&mut state);
+    app().with_state(state)
 }
 
 /// Starts the desktop application, forwarding Rune CLI/tooling flags.
