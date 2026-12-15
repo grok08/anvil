@@ -2,7 +2,7 @@
 
 [Master plan](../RUNE_DESKTOP_PLAN.md) · [Task tracker](PROGRESS.md) · [First task](phases/00-foundation/01-cargo-workspace.md)
 
-Use this workflow when assigned implementation. Reading or reviewing the plan does not start work. The desktop workspace, tests and packaging described here are future deliverables.
+Use this workflow when assigned implementation. Reading or reviewing the plan does not start work. Run the Windows rendering demo from the repository root with `cargo +1.99.1 run --manifest-path apps/desktop/Cargo.toml --locked -p anvil-desktop -- --scene rendering`. It uses sample content and needs no server.
 
 ## Handoff prompts
 
@@ -26,7 +26,7 @@ Use this workflow when assigned implementation. Reading or reviewing the plan do
 - Paths start at the repository root. Braces enumerate alternatives and a trailing slash covers that subtree only for the named work. The listed test target is part of the assignment. A new module may add its declaration or re-export to its immediate parent and register a scene in `src/scenes.rs`. Keep other changes inside the listed files.
 - Every task may update its [progress](PROGRESS.md) row and append a verified [lesson](LESSONS.md). Shared interface changes, additional dependencies or changes to the web client, backend, protocol, root scripts or unrelated files require a separately scoped decision. The only planned root edit is the ignore rule in 00.01.
 - Use local fixtures and temporary data. No personal chats, real credentials, paid calls or live account mutations in automated tests. Keep build outputs under `apps/desktop/target/`. Avoid automatic Git commits or publication.
-- Run each card’s commands from the repository root in PowerShell, checking each exit code. They are future commands. A new test target must run actual assertions. Record manual checks separately. Fix failures within scope. Keep failed checks visible and preserve the baseline if unrelated failures existed.
+- Run each card’s commands from the repository root in PowerShell, checking each exit code. A new test target must run actual assertions. Record manual checks separately. Fix failures within scope. Keep failed checks visible and preserve the baseline if unrelated failures existed.
 
 ## Closing one task
 

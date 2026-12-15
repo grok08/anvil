@@ -24,3 +24,40 @@ The temporary prototype ran outside this repository on Windows MSVC with Rust 1.
 - Reproduction and observed result
 - Verified fix or explicit limitation
 - Affected reference, regression test and when to recheck
+
+## 2026-12-15 · `00.02` · Rune `0d8a953d5716d460fbbdbcd8b301b95527eefcb5` -> `aa81e3a7c68abbba6043c6735dde63c0686e14ef`
+
+- **Reproduction & observed result:**
+  1. Under pinned Rune `0d8a953d5716d460fbbdbcd8b301b95527eefcb5`, launching `cargo +1.99.1 run --manifest-path apps/desktop/Cargo.toml --locked -p anvil-desktop` on Windows MSVC (`1.99.1`) hung the UI thread inside `CreateWindowExW` (`STYLE=0x06CF0000`, `IsWindowVisible == false`, `CLOAKED == 0`, `SendMessageTimeoutW(..., WM_NULL, SMTO_ABORTIFHUNG, 1000)` returned `ERROR_TIMEOUT` `1460`, `WM_CLOSE` never processed). `Win32Window::request_inner_size` (`crates/rune-window/src/win32/window.rs:291`) held `MutexGuard<WindowState>` across `SetWindowPos`, deadlocking on synchronous `WM_WINDOWPOSCHANGING`/`WM_NCCALCSIZE`.
+  2. After bumping the pin to `aa81e3a7c68abbba6043c6735dde63c0686e14ef` (which fixes the Win32 `request_inner_size` lock drop), unoptimized (`opt-level = 0`) `dev` builds hit `STATUS_STACK_OVERFLOW` (`0xc00000fd`) on Windows' default 1 MB main-thread stack during first-frame setup, while `--profile release-quick` succeeded.
+  3. In headless `--tree` JSON (`apps/desktop/target/empty.json`), Rune `ElementInfo.rect` is `[x, y, width, height]` (`rect[2] == 736.0` for a 736 px max-width region centered at `x = 144.0` inside `1024.0`), not `[x0, y0, x1, y1]`.
+- **Verified fix or explicit limitation:**
+  1. Bumped all six pinned/patched Rune entries in `apps/desktop/Cargo.toml` + `apps/desktop/Cargo.lock` to `aa81e3a7c68abbba6043c6735dde63c0686e14ef` (approved change; zero unused patches).
+  2. Added `[profile.dev.package.rune] opt-level = 2` to `apps/desktop/Cargo.toml` (avoiding `opt-level = 1` miscompile caveats on rustc `1.99.1` noted upstream while preserving `[profile.dev] debug = 0`), resolving the Windows main-thread `dev` stack overflow so `cargo +1.99.1 run --manifest-path apps/desktop/Cargo.toml --locked -p anvil-desktop` opens cleanly and exits with code 0 on `WM_CLOSE`.
+  3. Updated `apps/desktop/tests/minimal_window.rs` to assert `region.rect[2]` as width (`<= 736.0`).
+- **Affected reference, regression test & recheck:** [Rune reference](RUNE_REFERENCE.md) (originally documented `0d8a953`; `apps/desktop/Cargo.toml` & `apps/desktop/Cargo.lock` now pin `aa81e3a7c68abbba6043c6735dde63c0686e14ef` with `[profile.dev.package.rune] opt-level = 2`); `apps/desktop/tests/minimal_window.rs` + live `cargo +1.99.1 run --manifest-path apps/desktop/Cargo.toml --locked -p anvil-desktop` verified passing.
+
+## 2026-12-15 · `00.03` · Theme transitions, font magic validation, and extensible `AppState` in tests
+
+- **Reproduction & observed result:**
+  1. Toggling `state.dark` via `Key::Enter` / `Key::Text(" ")` on `theme-toggle` requires calling `rt.settle_all()` and stepping a frame before reading `"shell".fill` in headless tests, because Rune does not finalize surface fill updates until the post-press frame/settle pass.
+  2. Accepting non-WOFF2 font slices without validating the 4-byte SFNT header (`0x00010000`, `OTTO`, `true`, `ttcf`) lets arbitrary corrupt bytes pass `decode_font_face`, breaking missing-face fallback detection.
+  3. Exhaustive struct literals on `AppState` (e.g. `AppState { activations: 7 }`) in integration tests fail to compile once downstream tasks add fields like `pub dark: bool`.
+- **Verified fix or explicit limitation:**
+  1. Validated SFNT header tags inside `theme::decode_font_face` so corrupt payloads trigger fallback to `FALLBACK_MONO_FAMILY_STACK`.
+  2. Used `rt.settle_all(); rt.frame(1.0 / 60.0);` in `apps/desktop/tests/theme_fonts.rs` after toggling the theme switch, and exposed `"Theme: Dark"`/`"Theme: Light"` in both visible text and the `switch` accessible name.
+  3. Updated `apps/desktop/tests/minimal_window.rs` to use `..AppState::default()` so future `AppState` fields stay non-breaking.
+- **Affected reference, regression test & recheck:** [UI conventions](UI_SPEC.md), [00.03](phases/00-foundation/03-theme-fonts.md), `apps/desktop/tests/theme_fonts.rs`, and `apps/desktop/tests/minimal_window.rs`.
+
+## 2026-12-15 · `00.04` · Math worker waking, Link targets, Scroll viewport, and LineChart legend
+
+- **Reproduction & observed result:**
+  1. Even with `rune-kit`'s `math` feature enabled, `--at 2 --realtime` kept inline and `$$` equations as raw TeX fallback (`0` math `role="img"` nodes) until `math::Client` was stored in `AppState` and wired to `AppSpec::setup` (`set_waker`) and `AppSpec::poll` (`changed()`).
+  2. Custom citation destinations like `[1](anvil-cite:1)` require `.link_targets(|u| ...)` filtering on `Markdown` if mixed with untrusted schemes, and `.on_link` delivers the exact destination string.
+  3. Vertical scroll containers use `.scroll(rune::ScrollSpec::default())` (there is no `.scroll_y()` on `El`) and require `.min_h(0.0).shrink()` inside a full-height parent; scrolling shifts prior pointer coordinates for elements inside the viewport.
+  4. `LineChart` suppresses its series legend header when `series.len() == 1` and `hovered` is `None`.
+- **Verified fix or explicit limitation:**
+  1. Added `MathClient(Arc<math::Client>)` in `apps/desktop/src/app.rs` wired into `AppSpec::setup` and `AppSpec::poll`, enabling KaTeX rasterization on delayed frames while retaining first-frame TeX fallback.
+  2. Configured `.link_targets(allows_probe_link)` (`anvil-cite:`, `https://`, `http://`) and pinned `probe-header` above the scrollable viewport in `apps/desktop/src/views/probe.rs`.
+  3. Added a second series (`Target`) to `apps/desktop/tests/fixtures/rendering/charts.spec` so both series labels appear in `LineChart`'s legend.
+- **Affected reference, regression test & recheck:** [Rune reference](RUNE_REFERENCE.md), [00.04](phases/00-foundation/04-rendering-probe.md), `apps/desktop/src/views/probe.rs`, `apps/desktop/tests/rendering_probe.rs`, and `apps/desktop/target/rendering-delayed.json`.

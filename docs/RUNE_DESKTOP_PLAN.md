@@ -1,10 +1,10 @@
 # Anvil Desktop implementation plan
 
-**Proposed · Windows first · 12 phases · 58 tasks**
+**In progress · Windows first · 12 phases · 58 tasks**
 
-Build a native Rust desktop client using [Rune and rune-kit](https://github.com/anomalyco/rune) beside the React web client. Keep Anvil’s existing Bun/Hono server as the owner of conversations, providers, tools and memory. This plan describes future work. The feasibility probe ran outside this repository.
+Build a native Rust desktop client using [Rune and rune-kit](https://github.com/anomalyco/rune) beside the React web client. Keep Anvil’s existing Bun/Hono server as the owner of conversations, providers, tools and memory. The [Phase 00 review](desktop/PROGRESS.md#phase-00-approval) approved Rune for Windows development.
 
-**Start with the [handoff guide](desktop/README.md)** for copyable implementation and review prompts. Use the [progress tracker](desktop/PROGRESS.md) for eligibility, status and phase reviews. The first assignment is [00.01 · Pin the Cargo workspace](desktop/phases/00-foundation/01-cargo-workspace.md).
+**Start with the [handoff guide](desktop/README.md)** for implementation and review prompts. Use the [progress tracker](desktop/PROGRESS.md) to select the next eligible task and check phase decisions.
 
 ## Roadmap
 
@@ -27,7 +27,7 @@ Each phase link opens its first task. The tracker links every task individually.
 
 ## Decisions and scope
 
-- **After 00**, review the measured build and window, available fonts and math fallback. Decide whether to continue before investing in the second client.
+- **After 00**, continue with the protocol and transport work. The Windows rendering demo uses local fixtures.
 - **After 03**, a prototype must complete a conversation against an isolated Anvil server. An approval can pause the engine, so users need a decision or interruption path in the first usable chat. Steering must preserve the prior reader until the server accepts the replacement.
 - **After 04**, evaluate answer quality in the desktop UI. Require a stable streaming transcript, source navigation and documented equation behavior. Continue using web access for features that rely on browser isolation.
 - **After 10**, assess feature gaps and daily use before the packaging milestone. Phase 11 includes an explicit standalone Windows deliverable. Distribution outside the local test environment is a separate decision.
