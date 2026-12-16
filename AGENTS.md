@@ -14,10 +14,6 @@ Session wrap-up:
 
 - When the user ends or wraps up a session ("end session", "finish session", "wrap up", "done for today", or "capture lessons"), run [.agents/skills/session-retro/SKILL.md](.agents/skills/session-retro/SKILL.md) before closing out.
 
-Build cleanup:
-
-- Once Rust/desktop testing (`apps/desktop`) is finished, delete `apps/desktop/target` (e.g., `cargo clean --manifest-path apps/desktop/Cargo.toml` or remove `apps/desktop/target`) so multi-GB build artifacts do not remain on disk.
-
 ## Commit and push
 
 When the user says “commit”, split the requested changes into individual, small, composable, independently buildable commits, then push them to the current branch’s upstream unless the user asks otherwise.
