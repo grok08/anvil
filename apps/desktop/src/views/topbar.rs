@@ -1,0 +1,776 @@
+//! Workspace top bar with an accessible, searchable, provider-grouped model picker.
+
+use anvil_client::protocol::api::ModelCatalog;
+use anvil_client::protocol::models::{AUTO_MODEL_ID, ModelProfile};
+use rune::{Current, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::{Kit, TextInput};
+
+use crate::app::{AppState, ConnectionStatus};
+use crate::theme::{AnvilKit, AnvilTokens};
+
+pub const MODEL_PICKER_TRIGGER_KEY: &str = "model-picker-trigger";
+pub const MODEL_SEARCH_KEY: &str = "model-search";
+
+/// Formatted display title and raw provider hint derived from a wire model ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelLabel {
+    pub title: String,
+    pub provider: String,
+}
+
+/// Formats a wire model ID the same way as `apps/web/src/components/TopBar.tsx` without
+/// modifying the underlying ID.
+pub fn format_model_label(id: &str) -> ModelLabel {
+    if id == AUTO_MODEL_ID {
+        return ModelLabel {
+            title: "Auto".to_owned(),
+            provider: "hybrid".to_owned(),
+        };
+    }
+    let slash = id.find('/');
+    let provider = match slash {
+        Some(index) if index > 0 => id[..index].to_owned(),
+        _ => "local".to_owned(),
+    };
+    let raw_name = match slash {
+        Some(index) if index > 0 => &id[index + 1..],
+        _ => id,
+    };
+    let title = raw_name
+        .split('-')
+        .map(|part| match part {
+            "glm" => "GLM".to_owned(),
+            "gpt" => "GPT".to_owned(),
+            "hy4" => "HY4".to_owned(),
+            other if starts_with_digit_or_version(other) => other.to_owned(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    ModelLabel { title, provider }
+}
+
+fn starts_with_digit_or_version(part: &str) -> bool {
+    let mut chars = part.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_digit() => true,
+        Some('v') => chars.next().is_some_and(|next| next.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+pub fn provider_label(provider: &str) -> String {
+    match provider {
+        "github-copilot" => "GitHub Copilot".to_owned(),
+        "opencode-go" => "OpenCode Go".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+pub fn format_context(window: u32) -> String {
+    if window >= 1000 {
+        format!("{}k context", (f64::from(window) / 1000.0).round() as u32)
+    } else {
+        format!("{window} context")
+    }
+}
+
+/// Stable, key-safe element key for a model option while preserving its exact wire ID in state.
+pub fn model_option_key(id: &str) -> String {
+    let mut safe = String::with_capacity(id.len());
+    for ch in id.chars() {
+        if ch.is_ascii_alphanumeric() {
+            safe.push(ch);
+        } else {
+            safe.push('-');
+        }
+    }
+    format!("model-option-{safe}")
+}
+
+pub fn model_matches_query(profile: &ModelProfile, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let formatted = format_model_label(&profile.id);
+    let label = provider_label(&profile.provider);
+    profile.id.to_lowercase().contains(&needle)
+        || formatted.title.to_lowercase().contains(&needle)
+        || label.to_lowercase().contains(&needle)
+        || profile.provider.to_lowercase().contains(&needle)
+}
+
+pub fn filtered_models(state: &AppState) -> Vec<&ModelProfile> {
+    let query = state.model_filter.text.trim();
+    state
+        .catalog
+        .as_ref()
+        .map(|catalog| {
+            catalog
+                .models
+                .iter()
+                .filter(|profile| model_matches_query(profile, query))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Ordered focusable option keys currently shown in the open picker.
+pub fn picker_option_keys(state: &AppState) -> Vec<String> {
+    let mut keys = Vec::with_capacity(1 + state.catalog.as_ref().map_or(0, |c| c.models.len()));
+    keys.push(model_option_key(AUTO_MODEL_ID));
+    keys.extend(
+        filtered_models(state)
+            .into_iter()
+            .map(|profile| model_option_key(&profile.id)),
+    );
+    keys
+}
+
+fn focusable_button(
+    key: String,
+    label: String,
+    description: Option<String>,
+    selected: bool,
+    kit: &Kit,
+) -> El {
+    let mut button = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(kit.radius.md)
+        .checked(selected)
+        .a11y_selected(selected);
+    if let Some(description) = description {
+        button = button.description(description);
+    }
+    if selected {
+        button = button.current(Current::True);
+    }
+    button
+}
+
+fn option_badge(label: &str, color: rune::Color, fill: rune::Color, kit: &Kit) -> El {
+    el().px(6.0)
+        .py(2.0)
+        .radius(kit.radius.xs)
+        .fill(fill)
+        .shrink_by(0.0)
+        .child(text(label).font(kit.ty.caption()).color(color))
+}
+
+fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let request_id = state.selected_model_request_id();
+    let formatted = format_model_label(&request_id);
+    let title = formatted.title;
+    let profile = state
+        .catalog
+        .as_ref()
+        .and_then(|catalog| catalog.models.iter().find(|p| p.id == request_id));
+    let raw_provider = profile
+        .map(|p| p.provider.clone())
+        .unwrap_or(formatted.provider);
+    let hint = if request_id == AUTO_MODEL_ID {
+        "hybrid".to_owned()
+    } else {
+        provider_label(&raw_provider)
+    };
+    let is_server_default = state
+        .catalog
+        .as_ref()
+        .is_some_and(|catalog| catalog.default_model_id == request_id);
+
+    let shape = if state.model_picker_open {
+        "expanded"
+    } else {
+        "collapsed"
+    };
+    let mut parts = vec![title.clone(), hint.clone()];
+    if is_server_default {
+        parts.push("Server default".to_owned());
+    }
+    let label = format!("Choose model: {}", parts.join(" · "));
+    let description = format!("Selected model request ID: {request_id}; picker {shape}");
+
+    let mut trigger = focusable_button(
+        MODEL_PICKER_TRIGGER_KEY.to_owned(),
+        label,
+        Some(description),
+        false,
+        kit,
+    )
+    .grow(1.0)
+    .shrink()
+    .items_center()
+    .px(10.0)
+    .py(6.0)
+    .fill(if state.model_picker_open {
+        tokens.accent
+    } else {
+        kit.c.bg_button_neutral
+    })
+    .border(1.0, kit.c.border_strong)
+    .expanded(state.model_picker_open)
+    .on_press(|state: &mut AppState, tx: &mut Tx| {
+        let ring = tx.by_keys();
+        let opening = !state.model_picker_open;
+        state.toggle_model_picker();
+        if opening {
+            tx.focus(MODEL_SEARCH_KEY, ring);
+        } else {
+            tx.focus(MODEL_PICKER_TRIGGER_KEY, ring);
+        }
+    })
+    .child(
+        text(title)
+            .key("model-trigger-title")
+            .font(kit.ty.ui_medium)
+            .color(kit.c.text_base)
+            .truncate(),
+    )
+    .child(
+        text(hint)
+            .key("model-trigger-hint")
+            .font(kit.ty.caption())
+            .color(kit.c.text_muted)
+            .truncate(),
+    );
+    if is_server_default {
+        trigger = trigger.child(
+            text("Server default")
+                .key("model-trigger-default")
+                .font(kit.ty.caption())
+                .color(kit.c.text_accent)
+                .truncate(),
+        );
+    }
+    trigger
+}
+
+fn connection_badge(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let (short, full, color) = match &state.connection_status {
+        ConnectionStatus::Disconnected => (
+            "Not connected",
+            "Connection: Not connected".to_owned(),
+            kit.c.text_muted,
+        ),
+        ConnectionStatus::Connecting => (
+            "Connecting",
+            "Connection: Connecting".to_owned(),
+            kit.c.text_accent,
+        ),
+        ConnectionStatus::Connected => (
+            "Connected",
+            "Connection: Connected".to_owned(),
+            tokens.emerald,
+        ),
+        ConnectionStatus::Offline => ("Offline", "Connection: Offline".to_owned(), tokens.warning),
+        ConnectionStatus::Error(error) => (
+            "Error",
+            format!("Connection: Error — {}", error.message),
+            kit.c.danger.fg,
+        ),
+    };
+    el().key("topbar-connection")
+        .role("status")
+        .label(full)
+        .shrink_by(0.0)
+        .px(8.0)
+        .py(4.0)
+        .radius(kit.radius.md)
+        .fill(tokens.surface_sunken)
+        .border(1.0, kit.c.border_base)
+        .child(text(short).font(kit.ty.caption()).color(color).truncate())
+}
+
+fn theme_toggle(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let toggle_label = if state.dark {
+        "Theme: Dark"
+    } else {
+        "Theme: Light"
+    };
+    el().key("theme-toggle")
+        .role("switch")
+        .label(format!("Toggle dark theme ({toggle_label})"))
+        .checked(state.dark)
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .shrink_by(0.0)
+        .px(10.0)
+        .py(6.0)
+        .radius(kit.radius.md)
+        .fill(kit.c.bg_button_neutral)
+        .border(1.0, kit.c.border_strong)
+        .on_press(|state: &mut AppState| state.dark = !state.dark)
+        .child(
+            text(toggle_label)
+                .font(kit.ty.small_medium)
+                .color(tokens.secondary_foreground),
+        )
+}
+
+fn auto_option(
+    state: &AppState,
+    catalog: Option<&ModelCatalog>,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let selected = state.selected_model_request_id() == AUTO_MODEL_ID;
+    let is_default = catalog.is_some_and(|catalog| catalog.default_model_id == AUTO_MODEL_ID);
+    let mut label_parts = vec!["hybrid".to_owned(), "recommended".to_owned()];
+    if is_default {
+        label_parts.push("Server default".to_owned());
+    }
+    if selected {
+        label_parts.push("Selected".to_owned());
+    }
+    let accessible = format!("Auto — {}", label_parts.join(" · "));
+    let description = if selected {
+        "Selected model. Request ID: auto".to_owned()
+    } else {
+        "Request ID: auto".to_owned()
+    };
+
+    let mut heading = row()
+        .key("model-option-heading")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text("Auto")
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+        .child(option_badge(
+            "hybrid",
+            kit.c.text_accent,
+            kit.c.layer_02,
+            kit,
+        ));
+    if is_default {
+        heading = heading.child(option_badge(
+            "Server default",
+            kit.c.text_accent,
+            kit.c.layer_02,
+            kit,
+        ));
+    }
+    if selected {
+        heading = heading.child(option_badge(
+            "✓ Selected",
+            kit.c.text_accent,
+            tokens.accent,
+            kit,
+        ));
+    }
+
+    let content = col()
+        .key("model-option-content")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .w_full()
+        .gap(2.0)
+        .child(heading)
+        .child(
+            text("hybrid · recommended · Request ID: auto")
+                .key("model-option-meta")
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .truncate()
+                .w_full(),
+        )
+        .child(
+            text("Picks a suitable available model for each request.")
+                .key("model-option-note")
+                .font(kit.ty.caption())
+                .color(kit.c.text_faint)
+                .truncate()
+                .w_full(),
+        );
+
+    focusable_button(
+        model_option_key(AUTO_MODEL_ID),
+        accessible,
+        Some(description),
+        selected,
+        kit,
+    )
+    .w_full()
+    .fill(if selected {
+        tokens.accent
+    } else {
+        rune::Color::TRANSPARENT
+    })
+    .border(
+        1.0,
+        if selected {
+            kit.c.text_accent
+        } else {
+            rune::Color::TRANSPARENT
+        },
+    )
+    .child(content)
+    .on_press(|state: &mut AppState, tx: &mut Tx| {
+        let ring = tx.by_keys();
+        state.select_model_id(AUTO_MODEL_ID);
+        state.close_model_picker();
+        tx.focus(MODEL_PICKER_TRIGGER_KEY, ring);
+    })
+}
+
+fn model_option(
+    state: &AppState,
+    profile: &ModelProfile,
+    catalog: Option<&ModelCatalog>,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let formatted = format_model_label(&profile.id);
+    let provider = provider_label(&profile.provider);
+    let context = format_context(profile.context_window);
+    let selected = state.selected_model_request_id() == profile.id;
+    let is_default = catalog.is_some_and(|catalog| catalog.default_model_id == profile.id);
+
+    let mut label_parts = vec![provider.clone(), context.clone()];
+    if profile.capabilities.native_reasoning {
+        label_parts.push("reasoning".to_owned());
+    }
+    if is_default {
+        label_parts.push("Server default".to_owned());
+    }
+    if selected {
+        label_parts.push("Selected".to_owned());
+    }
+    let accessible = format!("{} — {}", formatted.title, label_parts.join(" · "));
+    let description = if selected {
+        format!("Selected model. Request ID: {}", profile.id)
+    } else {
+        format!("Request ID: {}", profile.id)
+    };
+
+    let mut heading = row()
+        .key("model-option-heading")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(formatted.title)
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base)
+                .truncate(),
+        );
+    if profile.capabilities.native_reasoning {
+        heading = heading.child(option_badge(
+            "reasoning",
+            kit.c.text_accent,
+            kit.c.layer_02,
+            kit,
+        ));
+    }
+    if is_default {
+        heading = heading.child(option_badge(
+            "Server default",
+            kit.c.text_accent,
+            kit.c.layer_02,
+            kit,
+        ));
+    }
+    if selected {
+        heading = heading.child(option_badge(
+            "✓ Selected",
+            kit.c.text_accent,
+            tokens.accent,
+            kit,
+        ));
+    }
+
+    let content = col()
+        .key("model-option-content")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .w_full()
+        .gap(2.0)
+        .child(heading)
+        .child(
+            text(format!("{provider} · {context} · {}", profile.id))
+                .key("model-option-meta")
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .truncate()
+                .w_full(),
+        );
+
+    let id = profile.id.clone();
+    focusable_button(
+        model_option_key(&profile.id),
+        accessible,
+        Some(description),
+        selected,
+        kit,
+    )
+    .w_full()
+    .fill(if selected {
+        tokens.accent
+    } else {
+        rune::Color::TRANSPARENT
+    })
+    .border(
+        1.0,
+        if selected {
+            kit.c.text_accent
+        } else {
+            rune::Color::TRANSPARENT
+        },
+    )
+    .child(content)
+    .on_press(move |state: &mut AppState, tx: &mut Tx| {
+        let ring = tx.by_keys();
+        state.select_model_id(&id);
+        state.close_model_picker();
+        tx.focus(MODEL_PICKER_TRIGGER_KEY, ring);
+    })
+}
+
+fn status_line(key: &str, message: String, kit: &Kit) -> El {
+    text(message)
+        .key(key)
+        .role("status")
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .font(kit.ty.caption())
+        .color(kit.c.text_muted)
+        .truncate()
+}
+
+fn model_picker_panel(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let catalog = state.catalog.as_ref();
+    let filtered = filtered_models(state);
+    let query = state.model_filter.text.trim().to_owned();
+
+    let search = TextInput::new(&state.model_filter)
+        .label("Search models")
+        .placeholder("Search models")
+        .leading_icon(kit.glyph.search)
+        .width(None)
+        .on_edit(|state: &mut AppState| &mut state.model_filter)
+        .build(kit)
+        .key(MODEL_SEARCH_KEY);
+
+    let mut list = col()
+        .key("model-picker-list")
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(auto_option(state, catalog, kit, tokens));
+
+    match catalog {
+        None => {
+            list = list.child(status_line(
+                "model-picker-empty",
+                "Catalog not loaded yet.".to_owned(),
+                kit,
+            ));
+        }
+        Some(catalog) if catalog.models.is_empty() => {
+            list = list.child(status_line(
+                "model-picker-empty",
+                "No models are available in the catalog. Auto will be used when available."
+                    .to_owned(),
+                kit,
+            ));
+        }
+        Some(_) if filtered.is_empty() => {
+            list = list.child(status_line(
+                "model-picker-no-match",
+                format!("No models match \"{query}\"."),
+                kit,
+            ));
+        }
+        Some(_) => {
+            let mut groups: Vec<(String, Vec<&ModelProfile>)> = Vec::new();
+            for profile in filtered {
+                if let Some((_, items)) = groups
+                    .iter_mut()
+                    .find(|(provider, _)| provider == &profile.provider)
+                {
+                    items.push(profile);
+                } else {
+                    groups.push((profile.provider.clone(), vec![profile]));
+                }
+            }
+            for (provider, items) in groups {
+                let label = provider_label(&provider);
+                let mut section = col()
+                    .key(format!(
+                        "model-group-{}",
+                        model_option_key(&provider).trim_start_matches("model-option-")
+                    ))
+                    .role("group")
+                    .label(label.clone())
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(format!("{label} ({})", items.len()))
+                            .key("model-group-label")
+                            .font(kit.ty.caption())
+                            .color(kit.c.text_muted)
+                            .truncate()
+                            .w_full(),
+                    );
+                for profile in items {
+                    section = section.child(model_option(state, profile, catalog, kit, tokens));
+                }
+                list = list.child(section);
+            }
+        }
+    }
+
+    let scroll = col()
+        .key("model-picker-scroll")
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .max_h(340.0)
+        .scroll(ScrollSpec::default())
+        .child(list);
+
+    col()
+        .key("model-picker")
+        .role("region")
+        .label("Choose model")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(kit.radius.lg)
+        .fill(kit.c.bg_base)
+        .border(1.0, kit.c.border_base)
+        .on_key_preview(|state: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            handle_picker_key(state, ev, tx)
+        })
+        .child(search)
+        .child(scroll)
+}
+
+fn handle_picker_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !state.model_picker_open {
+        return false;
+    }
+    match &ev.key {
+        Key::Escape => {
+            state.close_model_picker();
+            tx.focus(MODEL_PICKER_TRIGGER_KEY, true);
+            true
+        }
+        Key::Up | Key::Down => {
+            let keys = picker_option_keys(state);
+            if keys.is_empty() {
+                return false;
+            }
+            let current = if tx.focus_within(MODEL_SEARCH_KEY) {
+                None
+            } else {
+                tx.focused()
+                    .and_then(|focused| keys.iter().position(|key| key == focused))
+            };
+            let next = match (&ev.key, current) {
+                (Key::Down, None) => 0,
+                (Key::Down, Some(index)) => (index + 1).min(keys.len() - 1),
+                (Key::Up, None) => keys.len() - 1,
+                (Key::Up, Some(index)) => index.saturating_sub(1),
+                _ => return false,
+            };
+            let target = keys[next].clone();
+            tx.focus(target.clone(), true);
+            tx.scroll_into_view(target);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Closes an open picker on Escape when focus is not on a picker-owned key handler.
+pub fn handle_app_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.model_picker_open && ev.key == Key::Escape {
+        state.close_model_picker();
+        tx.focus(MODEL_PICKER_TRIGGER_KEY, true);
+        return true;
+    }
+    false
+}
+
+/// Workspace top bar with the selected model trigger, connection badge, theme toggle and the
+/// searchable grouped model picker when open.
+pub fn view(state: &AppState) -> El {
+    let tokens = AnvilKit::tokens(state.dark);
+    let kit = AnvilKit::kit(state.dark);
+
+    let header = row()
+        .key("topbar-header")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(8.0)
+        .child(model_trigger(state, &kit, &tokens))
+        .child(connection_badge(state, &kit, &tokens))
+        .child(theme_toggle(state, &kit, &tokens));
+
+    let mut root = col()
+        .key("topbar")
+        .role("region")
+        .label("Workspace top bar")
+        .w_full()
+        .min_w(0.0)
+        .shrink_by(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .fill(kit.c.bg_deep)
+        .border(1.0, kit.c.border_base)
+        .child(header);
+
+    if let Some(notice) = &state.model_fallback_notice {
+        root = root.child(
+            text(notice.clone())
+                .key("model-fallback-notice")
+                .role("status")
+                .w_full()
+                .min_w(0.0)
+                .font(kit.ty.caption())
+                .color(tokens.warning)
+                .truncate(),
+        );
+    }
+
+    if state.model_picker_open {
+        root = root.child(model_picker_panel(state, &kit, &tokens));
+    }
+
+    root
+}
