@@ -20,8 +20,9 @@ Build cleanup:
 
 ## Commit and push
 
-When the user says “commit”, split the requested changes into the smallest independently buildable commits, then push them to the current branch’s upstream unless the user asks otherwise.
+When the user says “commit”, split the requested changes into individual, small, composable, independently buildable commits, then push them to the current branch’s upstream unless the user asks otherwise.
 
+- Never bundle a whole phase, multiple desktop tasks, or unrelated modules/views into one giant commit. Commit each task or cohesive change separately (for example, one commit per task card such as `02.01`, `02.02`, etc., or per independent module/feature and its tests).
 - Review the working tree and index first. Stage only the requested changes, using individual hunks when a file contains unrelated edits. Preserve unrelated staged and unstaged work.
 - Give each commit one purpose and a concise, scoped subject matching the repository history. Keep required tests, fixtures, manifests and lockfile changes with the behavior they support. Separate independent fixes, features and documentation.
-- Check each staged diff and verify the resulting commits before pushing. Push only the intended branch without force, then confirm the remote tip matches the local commit. Report the commit range, checks and any blockers.
+- Check each staged diff and verify every commit builds and passes its relevant checks before creating the next commit or pushing. Push only the intended branch without force, then confirm the remote tip matches the local commit. Report the commit range, checks and any blockers.
