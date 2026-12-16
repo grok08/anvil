@@ -13,3 +13,11 @@ Verification commands (use `;` between commands in Windows PowerShell 5.1):
 Session wrap-up:
 
 - When the user ends or wraps up a session ("end session", "finish session", "wrap up", "done for today", or "capture lessons"), run [.agents/skills/session-retro/SKILL.md](.agents/skills/session-retro/SKILL.md) before closing out.
+
+## Commit and push
+
+When the user says “commit”, split the requested changes into the smallest independently buildable commits, then push them to the current branch’s upstream unless the user asks otherwise.
+
+- Review the working tree and index first. Stage only the requested changes, using individual hunks when a file contains unrelated edits. Preserve unrelated staged and unstaged work.
+- Give each commit one purpose and a concise, scoped subject matching the repository history. Keep required tests, fixtures, manifests and lockfile changes with the behavior they support. Separate independent fixes, features and documentation.
+- Check each staged diff and verify the resulting commits before pushing. Push only the intended branch without force, then confirm the remote tip matches the local commit. Report the commit range, checks and any blockers.
