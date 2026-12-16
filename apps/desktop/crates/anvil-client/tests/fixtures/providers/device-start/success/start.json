@@ -1,0 +1,7 @@
+{
+  "deviceCode": "dev_123",
+  "userCode": "ABCD-EFGH",
+  "verificationUri": "https://github.com/login/device",
+  "expiresIn": 900,
+  "interval": 5
+}

@@ -4,8 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use anvil_client::protocol::api::{
-    AttachmentKind, AttachmentRecord, McpServerStatus, McpTransport, McpTrust,
-    MemoryInspectorSnapshot, ThreadSnapshot, ThreadSummary, TurnItemContent, TurnStatus,
+    AttachmentKind, AttachmentRecord, CopilotDeviceFlowPoll, CopilotDeviceFlowStart,
+    CopilotDeviceFlowStatus, McpServerStatus, McpTransport, McpTrust, MemoryInspectorSnapshot,
+    ProviderAuthStatus, ThreadSnapshot, ThreadSummary, TurnItemContent, TurnStatus,
 };
 use anvil_client::protocol::events::{ItemDisplayRole, TurnEvent, TurnItemKind};
 
@@ -437,4 +438,30 @@ fn project_attachment_memory_and_mcp_fixtures_round_trip() {
     assert_eq!(unlinked.thread_id, None);
     assert_eq!(unlinked.turn_id, None);
     assert_eq!(unlinked.kind, AttachmentKind::Csv);
+}
+
+#[test]
+fn provider_auth_and_device_flow_fixtures_round_trip() {
+    assert_fixture_round_trip::<ProviderAuthStatus>("providers/auth/success");
+    assert_fixture_round_trip::<CopilotDeviceFlowStart>("providers/device-start/success");
+    assert_fixture_round_trip::<CopilotDeviceFlowPoll>("providers/device-poll/success");
+
+    let connected: ProviderAuthStatus =
+        serde_json::from_value(fixture_json("providers/auth/success/connected.json"))
+            .expect("decode connected auth");
+    assert!(connected.connected);
+    assert_eq!(connected.account_label.as_deref(), Some("octocat"));
+
+    let start: CopilotDeviceFlowStart =
+        serde_json::from_value(fixture_json("providers/device-start/success/start.json"))
+            .expect("decode device start");
+    assert_eq!(start.user_code, "ABCD-EFGH");
+    assert_eq!(start.expires_in, 900);
+
+    let authorized: CopilotDeviceFlowPoll = serde_json::from_value(fixture_json(
+        "providers/device-poll/success/authorized.json",
+    ))
+    .expect("decode device poll");
+    assert_eq!(authorized.status, CopilotDeviceFlowStatus::Authorized);
+    assert_eq!(authorized.account_label.as_deref(), Some("octocat"));
 }

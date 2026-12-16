@@ -61,6 +61,75 @@ pub struct ModelCatalog {
     pub quota: Option<ProviderQuotaSummary>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthStatus {
+    pub provider: String,
+    pub connected: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub account_label: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub expires_at: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotDeviceFlowStart {
+    #[serde(deserialize_with = "nonempty")]
+    pub device_code: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub user_code: String,
+    #[serde(deserialize_with = "https_url")]
+    pub verification_uri: String,
+    #[serde(deserialize_with = "positive_u32")]
+    pub expires_in: u32,
+    #[serde(deserialize_with = "positive_u32")]
+    pub interval: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopilotDeviceFlowStatus {
+    Pending,
+    SlowDown,
+    Authorized,
+    Expired,
+    Denied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotDeviceFlowPoll {
+    pub status: CopilotDeviceFlowStatus,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub account_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotDeviceFlowPollRequest {
+    #[serde(deserialize_with = "nonempty")]
+    pub device_code: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AttachmentKind {
@@ -694,6 +763,25 @@ pub struct UpdateMcpServerRequest {
         deserialize_with = "optional_non_null"
     )]
     pub trust: Option<McpTrust>,
+}
+
+fn positive_u32<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let value = u32::deserialize(d)?;
+    if value == 0 {
+        return Err(de::Error::custom("expected a positive integer"));
+    }
+    Ok(value)
+}
+
+fn https_url<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = nonempty(d)?;
+    if !value.starts_with("https://")
+        || value.len() <= "https://".len()
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(de::Error::custom("expected an https URL"));
+    }
+    Ok(value)
 }
 
 fn validate_trimmed(name: &str, value: &str, min: usize, max: usize) -> Result<(), String> {
