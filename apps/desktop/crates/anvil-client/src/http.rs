@@ -12,12 +12,14 @@ use std::net::IpAddr;
 use std::str::FromStr;
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::from_slice;
 use ureq::http::Uri;
 
 use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
-use crate::protocol::api::{ModelCatalog, ThreadSnapshot, ThreadSummary};
+use crate::protocol::api::{
+    CreateThreadRequest, ModelCatalog, ThreadSnapshot, ThreadSummary, UpdateThreadRequest,
+};
 use crate::protocol::memory::Project;
 
 /// Maximum accepted success response body size.
@@ -108,6 +110,36 @@ impl Client {
         self.send_json("GET", &path, &path, None)
     }
 
+    /// `POST /api/threads`
+    pub fn create_thread(
+        &self,
+        request: &CreateThreadRequest,
+    ) -> Result<ThreadSummary, ClientError> {
+        let path = "/api/threads";
+        let body = encode_json("POST", path, request)?;
+        let envelope: ThreadEnvelope = self.send_json("POST", path, path, Some(&body))?;
+        Ok(envelope.thread)
+    }
+
+    /// `PATCH /api/threads/:id`
+    pub fn update_thread(
+        &self,
+        thread_id: &str,
+        request: &UpdateThreadRequest,
+    ) -> Result<ThreadSummary, ClientError> {
+        let path = thread_path(thread_id, None)?;
+        let body = encode_json("PATCH", &path, request)?;
+        let envelope: ThreadEnvelope = self.send_json("PATCH", &path, &path, Some(&body))?;
+        Ok(envelope.thread)
+    }
+
+    /// `DELETE /api/threads/:id`
+    pub fn delete_thread(&self, thread_id: &str) -> Result<(), ClientError> {
+        let path = thread_path(thread_id, None)?;
+        let _: DeletedEnvelope = self.send_json("DELETE", &path, &path, None)?;
+        Ok(())
+    }
+
     fn send_json<T: DeserializeOwned>(
         &self,
         method: &'static str,
@@ -189,6 +221,11 @@ impl Client {
 }
 
 #[derive(Deserialize)]
+struct ThreadEnvelope {
+    thread: ThreadSummary,
+}
+
+#[derive(Deserialize)]
 struct ThreadsEnvelope {
     threads: Vec<ThreadSummary>,
 }
@@ -196,6 +233,23 @@ struct ThreadsEnvelope {
 #[derive(Deserialize)]
 struct ProjectsEnvelope {
     projects: Vec<Project>,
+}
+
+#[derive(Deserialize)]
+struct DeletedEnvelope {
+    #[serde(deserialize_with = "expect_true")]
+    #[allow(dead_code)]
+    deleted: (),
+}
+
+fn expect_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    if bool::deserialize(deserializer)? {
+        Ok(())
+    } else {
+        Err(serde::de::Error::custom(
+            "expected `deleted` response field to be true",
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -316,6 +370,21 @@ fn with_query(path: &str, pairs: &[(&str, &str)]) -> String {
         result.push_str(&encode_query_value(value));
     }
     result
+}
+
+fn encode_json<T: Serialize>(
+    method: &'static str,
+    path: &str,
+    value: &T,
+) -> Result<Vec<u8>, ClientError> {
+    serde_json::to_vec(value).map_err(|source| {
+        ClientError::Schema(SchemaError {
+            method,
+            path: path.to_owned(),
+            context: "encode request",
+            source,
+        })
+    })
 }
 
 fn transport_error(method: &'static str, path: &str, source: ureq::Error) -> ClientError {

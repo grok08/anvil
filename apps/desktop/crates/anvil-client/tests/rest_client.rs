@@ -5,6 +5,8 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::thread;
 
+use anvil_client::protocol::api::{CreateThreadRequest, NullableField, UpdateThreadRequest};
+use anvil_client::protocol::memory::ThreadMemoryMode;
 use anvil_client::{Client, ClientError, HttpError};
 use serde_json::{Value, json};
 use support::{CannedResponse, TestServer};
@@ -16,6 +18,10 @@ fn fixture_json(relative: &str) -> Value {
         .join(relative);
     let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{relative}: {error}"));
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("{relative}: {error}"))
+}
+
+fn thread_fixture() -> Value {
+    fixture_json("snapshots/success/multi-branch-thread.json")["thread"].clone()
 }
 
 fn health_body() -> &'static str {
@@ -57,6 +63,19 @@ fn expect_http(error: ClientError) -> HttpError {
             panic!("expected HTTP error, got transport: {:?}", transport.source)
         }
         other => panic!("expected HTTP error, got {other:?}"),
+    }
+}
+
+fn expect_schema(error: ClientError) {
+    match error {
+        ClientError::Schema(_) => {}
+        ClientError::Transport(transport) => {
+            panic!(
+                "expected schema error, got transport: {:?}",
+                transport.source
+            )
+        }
+        other => panic!("expected schema error, got {other:?}"),
     }
 }
 
@@ -139,6 +158,68 @@ fn projects_threads_and_snapshot_unwrap_server_envelopes() {
 }
 
 #[test]
+fn thread_writes_send_exact_bodies_and_escaped_paths() {
+    let original = thread_fixture();
+    let mut created = original.clone();
+    created["id"] = json!("thr_created");
+    let mut updated = original.clone();
+    updated["title"] = json!("Renamed");
+    updated["memoryMode"] = json!("incognito");
+    updated["projectId"] = json!("proj_anvil");
+    let server = TestServer::start(vec![
+        CannedResponse::json(201, json!({"thread": created}).to_string()),
+        CannedResponse::json(200, json!({"thread": updated}).to_string()),
+        CannedResponse::json(200, r#"{"deleted":true}"#),
+    ]);
+    let client = Client::new(&server.base_url()).unwrap();
+
+    let create_request = CreateThreadRequest {
+        title: Some("New chat".into()),
+        memory_mode: Some(ThreadMemoryMode::Full),
+        project_id: NullableField::Null,
+    };
+    let created_thread = client.create_thread(&create_request).unwrap();
+    assert_eq!(created_thread.id, "thr_created");
+
+    let escaped_id = "thr/a b?c#d é%";
+    let encoded_id = "thr%2Fa%20b%3Fc%23d%20%C3%A9%25";
+    let update_request = UpdateThreadRequest {
+        title: Some("Renamed".into()),
+        memory_mode: Some(ThreadMemoryMode::Incognito),
+        project_id: NullableField::Value("proj_anvil".into()),
+    };
+    let updated_thread = client.update_thread(escaped_id, &update_request).unwrap();
+    assert_eq!(updated_thread.title, "Renamed");
+    assert_eq!(updated_thread.memory_mode, ThreadMemoryMode::Incognito);
+    assert_eq!(updated_thread.project_id.as_deref(), Some("proj_anvil"));
+
+    client.delete_thread(escaped_id).unwrap();
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].target, "/api/threads");
+    assert_eq!(
+        requests[0].body_text(),
+        r#"{"title":"New chat","memoryMode":"full","projectId":null}"#
+    );
+    assert_eq!(requests[0].header("content-type"), Some("application/json"));
+
+    assert_eq!(requests[1].method, "PATCH");
+    assert_eq!(requests[1].target, format!("/api/threads/{encoded_id}"));
+    assert_eq!(
+        requests[1].body_text(),
+        r#"{"title":"Renamed","memoryMode":"incognito","projectId":"proj_anvil"}"#
+    );
+    assert_eq!(requests[1].header("content-type"), Some("application/json"));
+
+    assert_eq!(requests[2].method, "DELETE");
+    assert_eq!(requests[2].target, format!("/api/threads/{encoded_id}"));
+    assert!(requests[2].body.is_empty());
+}
+
+#[test]
 fn snapshot_path_escapes_every_unreserved_hostile_segment() {
     let snapshot = fixture_json("snapshots/success/multi-branch-thread.json");
     let server = TestServer::start(vec![CannedResponse::json(200, snapshot.to_string())]);
@@ -172,6 +253,32 @@ fn missing_thread_is_a_typed_404_http_error() {
     assert!(!http.body_truncated);
     assert_eq!(http.path, "/api/threads/thr_missing");
     assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn conflict_is_a_typed_409_json_http_error_and_write_is_not_retried() {
+    let server = TestServer::start(vec![CannedResponse::json(
+        409,
+        r#"{"error":"SteerConflictError","message":"Another turn is active on this thread"}"#,
+    )]);
+    let client = Client::new(&server.base_url()).unwrap();
+
+    let error = client
+        .update_thread("thr_busy", &UpdateThreadRequest::default())
+        .unwrap_err();
+    let http = expect_http(error);
+    assert_eq!(http.status, 409);
+    assert_eq!(http.error.as_deref(), Some("SteerConflictError"));
+    assert_eq!(
+        http.message.as_deref(),
+        Some("Another turn is active on this thread")
+    );
+    assert!(!http.body_truncated);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "a failed write must send one request");
+    assert_eq!(requests[0].method, "PATCH");
+    assert_eq!(requests[0].body_text(), "{}");
 }
 
 #[test]
@@ -215,6 +322,44 @@ fn diagnostics_do_not_echo_untrusted_response_fields() {
     assert!(!format!("{http} {http:?}").contains("private-value"));
     let schema = client.health().unwrap_err();
     assert!(!format!("{schema} {schema:?}").contains("private-value"));
+}
+
+#[test]
+fn schema_failures_are_separate_from_http_and_transport_errors() {
+    let server = TestServer::start(vec![
+        CannedResponse::json(200, r#"{"ok":"yes","version":"0.1.0"}"#),
+        CannedResponse::json(200, "not json"),
+        CannedResponse::json(200, r#"{"deleted":false}"#),
+        CannedResponse::json(200, r#"{"threads":"not-an-array"}"#),
+    ]);
+    let client = Client::new(&server.base_url()).unwrap();
+
+    expect_schema(client.health().unwrap_err());
+    expect_schema(client.health().unwrap_err());
+    expect_schema(client.delete_thread("thr_1").unwrap_err());
+    expect_schema(client.list_threads().unwrap_err());
+    assert_eq!(server.request_count(), 4);
+}
+
+#[test]
+fn failed_create_sends_one_request_and_redirect_is_not_followed() {
+    let failed = TestServer::start(vec![CannedResponse::json(
+        500,
+        r#"{"error":"InternalServerError","message":"boom"}"#,
+    )]);
+    let client = Client::new(&failed.base_url()).unwrap();
+    let request = CreateThreadRequest::default();
+    let error = client.create_thread(&request).unwrap_err();
+    assert_eq!(expect_http(error).status, 500);
+    assert_eq!(failed.request_count(), 1);
+
+    let redirect = TestServer::start(vec![CannedResponse::redirect(302, "/api/elsewhere")]);
+    let client = Client::new(&redirect.base_url()).unwrap();
+    let error = client.create_thread(&request).unwrap_err();
+    let http = expect_http(error);
+    assert_eq!(http.status, 302);
+    assert_eq!(http.body, "");
+    assert_eq!(redirect.request_count(), 1);
 }
 
 #[test]
