@@ -21,7 +21,7 @@ use anvil_desktop::worker::{
 };
 use anvil_desktop::{AppState, app, app_spec, poll, scenes};
 use rune::{Env, Tx, Waker};
-use support::{CannedResponse, FakeTransport, TestServer};
+use support::{CannedResponse, FakeTransport, TestResponse, TestServer, send_response};
 
 fn health(version: &str) -> Health {
     Health {
@@ -762,6 +762,25 @@ fn loopback_http_transport_worker_round_trip() {
     assert_eq!(requests[0].target, "/api/health");
     assert_eq!(requests[0].header("Accept"), Some("application/json"));
     drop(state);
+}
+
+#[test]
+fn loopback_handler_and_hangup_record_requests() {
+    let server = TestServer::start_with(vec![
+        TestResponse::handler(|request, mut stream| {
+            assert_eq!(request.target, "/api/health");
+            send_response(
+                &mut stream,
+                &CannedResponse::json(200, r#"{"ok":true,"version":"handler"}"#),
+            )
+            .expect("send response");
+        }),
+        TestResponse::hang_up(),
+    ]);
+    let client = Client::new(&server.base_url()).expect("loopback client");
+    assert_eq!(client.health().expect("handler response").version, "handler");
+    assert!(client.health().is_err());
+    assert_eq!(server.requests().len(), 2);
 }
 
 struct GenerationGateTransport {

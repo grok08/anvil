@@ -99,10 +99,14 @@ impl ChunkedWriter {
     }
 }
 
-/// One scripted response: either a complete canned response or a chunked stream.
+/// One scripted response: either a complete canned response, a chunked stream, a custom
+/// handler (for example accepting a write and hanging up before sending a response), or
+/// dropping the connection without writing anything.
 pub enum TestResponse {
     Canned(CannedResponse),
     Streaming(StreamingResponse),
+    Handler(Box<dyn FnOnce(RecordedRequest, TcpStream) + Send>),
+    HangUp,
 }
 
 impl TestResponse {
@@ -111,6 +115,17 @@ impl TestResponse {
         F: FnOnce(ChunkedWriter) + Send + 'static,
     {
         Self::Streaming(StreamingResponse::new(status, content_type, handler))
+    }
+
+    pub fn handler<F>(handler: F) -> Self
+    where
+        F: FnOnce(RecordedRequest, TcpStream) + Send + 'static,
+    {
+        Self::Handler(Box::new(handler))
+    }
+
+    pub fn hang_up() -> Self {
+        Self::HangUp
     }
 }
 
@@ -144,6 +159,11 @@ impl RecordedRequest {
 struct ServerState {
     responses: VecDeque<TestResponse>,
     requests: Vec<RecordedRequest>,
+}
+
+/// Writes one canned HTTP response on an accepted loopback stream.
+pub fn send_response(stream: &mut TcpStream, response: &CannedResponse) -> io::Result<()> {
+    write_response(stream, response)
 }
 
 pub struct TestServer {
@@ -235,7 +255,7 @@ impl Drop for TestServer {
     }
 }
 
-fn handle_connection(stream: TcpStream, state: Arc<Mutex<ServerState>>) {
+fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
     // A nonblocking listener can yield accepted sockets that need blocking
     // mode restored (notably on Windows).
     if stream.set_nonblocking(false).is_err() {
@@ -249,18 +269,20 @@ fn handle_connection(stream: TcpStream, state: Arc<Mutex<ServerState>>) {
     };
     let response = {
         let mut guard = state.lock().unwrap();
-        guard.requests.push(request);
+        guard.requests.push(request.clone());
         guard.responses.pop_front()
     };
     let response = response
         .unwrap_or_else(|| TestResponse::Canned(CannedResponse::text(500, "no scripted response")));
     match response {
         TestResponse::Canned(response) => {
-            let _ = write_response(stream, &response);
+            let _ = write_response(&mut stream, &response);
         }
         TestResponse::Streaming(response) => {
             let _ = write_streaming_response(stream, response);
         }
+        TestResponse::Handler(handler) => handler(request, stream),
+        TestResponse::HangUp => {}
     }
 }
 
@@ -309,7 +331,7 @@ fn read_request(stream: &TcpStream) -> Option<RecordedRequest> {
     })
 }
 
-fn write_response(mut stream: TcpStream, response: &CannedResponse) -> std::io::Result<()> {
+fn write_response(stream: &mut TcpStream, response: &CannedResponse) -> std::io::Result<()> {
     let reason = reason_phrase(response.status);
     let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, reason);
     for (name, value) in &response.headers {
