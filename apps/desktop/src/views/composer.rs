@@ -1,7 +1,7 @@
-//! Anchored composer slot and starter prompts for the conversation workspace.
+//! Anchored composer: scoped TextArea draft, Verify toggle and submit intent.
 //!
-//! Sending is intentionally not wired in 02.05; the composer is a scoped draft slot with a
-//! disabled send control so the layout and focus behavior are in place for 03.01.
+//! Plain Enter submits outside IME preedit, Shift+Enter inserts a newline and empty input does not
+//! emit an intent. Draft text is persisted off-thread by `AppState::on_draft_edited`.
 
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Kit, TextArea};
@@ -13,6 +13,14 @@ use crate::theme::AnvilTokens;
 pub const COMPOSER_INPUT_KEY: &str = "timeline-composer-input";
 /// Anchored composer region key.
 pub const COMPOSER_REGION_KEY: &str = "timeline-composer";
+/// Verify toggle key.
+pub const COMPOSER_VERIFY_KEY: &str = "composer-verify";
+/// Send/steer button key.
+pub const COMPOSER_SEND_KEY: &str = "timeline-send";
+/// Stop button key while a turn is streaming.
+pub const COMPOSER_STOP_KEY: &str = "composer-stop";
+/// Hint and draft-persistence status key.
+pub const COMPOSER_NOTE_KEY: &str = "timeline-composer-note";
 
 /// One starter prompt mirroring `apps/web/src/components/EmptyState.tsx`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +79,7 @@ pub fn starter_card(index: usize, starter: &StarterPrompt, kit: &Kit, tokens: &A
         .fill(kit.c.bg_base)
         .border(1.0, kit.c.border_base)
         .on_press(move |state: &mut AppState, tx: &mut Tx| {
-            state.draft.replace_text(prompt.clone());
+            state.set_draft_text(prompt.clone());
             tx.focus(COMPOSER_INPUT_KEY, true);
         })
         .child(
@@ -90,37 +98,247 @@ pub fn starter_card(index: usize, starter: &StarterPrompt, kit: &Kit, tokens: &A
         )
 }
 
+fn composer_note(state: &AppState) -> String {
+    if state.is_draft_incognito() {
+        return "Incognito draft · kept in memory only".to_owned();
+    }
+    if let Some(error) = state.draft_store.last_error() {
+        return format!("Draft not saved: {error}");
+    }
+    if state.is_selected_streaming() {
+        if state.is_stopping_selected() {
+            return "Stopping the current turn…".to_owned();
+        }
+        if state.steer_in_flight_for_selected() {
+            return "Sending steering input…".to_owned();
+        }
+        return "Anvil is responding. Type to steer it, or stop and edit your message.".to_owned();
+    }
+    if state.draft_store.is_saving() {
+        return "Saving draft… · Enter to send · Shift+Enter for a new line".to_owned();
+    }
+    "Enter to send · Shift+Enter for a new line".to_owned()
+}
+
 /// Builds the bottom-anchored composer slot, bounded to the content column width.
 pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let streaming = state.is_selected_streaming();
     let input = TextArea::new(&state.draft)
         .label("Message composer")
-        .description("Unsent draft for the active conversation. Sending is not available yet.")
-        .placeholder("Ask a follow-up...")
+        .description(
+            "Unsent draft for the active conversation. Enter to send, Shift+Enter for a new line.",
+        )
+        .placeholder(if streaming {
+            "Add a correction or steer the answer…"
+        } else {
+            "Ask a follow-up..."
+        })
         .width(None)
         .rows(2)
         .plain()
         .on_edit(|state: &mut AppState| &mut state.draft)
+        .on_change(|state: &mut AppState, _tx: &mut Tx| {
+            state.on_draft_edited();
+        })
+        .on_submit(|state: &mut AppState, _tx: &mut Tx| {
+            state.submit_composer();
+        })
         .build(kit)
         .key(COMPOSER_INPUT_KEY);
 
-    let send = el()
-        .key("timeline-send")
+    let verify_label = if state.verify {
+        "Turn verification off"
+    } else {
+        "Turn verification on"
+    };
+    let verify_hint = if state.verify {
+        "Fact-check pass on"
+    } else {
+        "Fact-check pass off"
+    };
+    let verify_button = el()
+        .key(COMPOSER_VERIFY_KEY)
         .role("button")
-        .label("Send (not available yet)")
-        .description("Sending becomes available in a later task.")
-        .disabled(true)
-        .focusable(false)
+        .label(verify_label)
+        .description(format!("Verify: {verify_hint}"))
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .px(10.0)
+        .py(6.0)
+        .radius(kit.radius.md)
+        .fill(if state.verify {
+            kit.c.bg_accent
+        } else {
+            kit.c.bg_button_neutral
+        })
+        .border(
+            1.0,
+            if state.verify {
+                kit.c.border_strong
+            } else {
+                kit.c.border_base
+            },
+        )
+        .on_press(|state: &mut AppState| {
+            state.toggle_verify();
+        })
+        .child(
+            text(if state.verify {
+                "Verify: On"
+            } else {
+                "Verify: Off"
+            })
+            .font(kit.ty.small_medium)
+            .color(if state.verify {
+                kit.c.submit_fg
+            } else {
+                tokens.text_secondary
+            })
+            .truncate(),
+        );
+
+    let steerable = state.steer_target().is_some();
+    let steering_pending = state.steer_in_flight_for_selected();
+    let submission_busy = state.submission_busy_for_selected();
+    let reconcile_blocked = state.is_reconcile_blocked_for_selected();
+    let can_send = state.can_submit_composer()
+        && !submission_busy
+        && !reconcile_blocked
+        && (!streaming || (steerable && !steering_pending));
+    let send_label = if streaming {
+        "Send steering input"
+    } else {
+        "Send message"
+    };
+    let send_description = if reconcile_blocked {
+        "Wait for server state reconciliation before sending"
+    } else if submission_busy || steering_pending {
+        "Wait for the pending message or steering request"
+    } else if streaming {
+        if !steerable {
+            "Wait for the response to start before steering"
+        } else if can_send {
+            "Send steering input (Enter)"
+        } else {
+            "Type a steering message to send"
+        }
+    } else if can_send {
+        "Send message (Enter)"
+    } else {
+        "Type a message to send"
+    };
+    let mut send = el()
+        .key(COMPOSER_SEND_KEY)
+        .role("button")
+        .label(send_label)
+        .description(send_description)
         .px(12.0)
         .py(6.0)
         .radius(kit.radius.md)
-        .fill(kit.c.surface_disabled)
-        .border(1.0, kit.c.border_base)
+        .fill(if can_send {
+            kit.c.bg_accent
+        } else {
+            kit.c.surface_disabled
+        })
+        .border(1.0, kit.c.border_base);
+    if can_send {
+        send = send
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .on_press(|state: &mut AppState| {
+                state.submit_composer();
+            });
+    } else {
+        send = send.disabled(true).focusable(false);
+    }
+    let send = send.child(
+        text(if streaming { "Steer" } else { "Send" })
+            .font(kit.ty.small_medium)
+            .color(if can_send {
+                kit.c.submit_fg
+            } else {
+                kit.c.text_faint
+            })
+            .truncate(),
+    );
+
+    let mut actions = row()
+        .key("timeline-composer-actions")
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .items_center()
+        .gap(8.0)
+        .child(verify_button)
         .child(
-            text("Send")
-                .font(kit.ty.small_medium)
-                .color(kit.c.text_faint)
+            text(composer_note(state))
+                .key(COMPOSER_NOTE_KEY)
+                .role("status")
+                .font(kit.ty.caption())
+                .color(tokens.muted_foreground)
+                .grow(1.0)
+                .shrink()
                 .truncate(),
         );
+    if streaming {
+        let stopping = state.is_stopping_selected();
+        let stop_target = state.stop_target_for_selected().is_some();
+        let can_stop = stop_target && !stopping;
+        let stop_text = if stopping { "Stopping…" } else { "Stop" };
+        let stop_description = if stopping {
+            "Waiting for the current turn to stop"
+        } else if stop_target {
+            "Stop generating"
+        } else {
+            "Wait for the response to start before stopping"
+        };
+        let mut stop = el()
+            .key(COMPOSER_STOP_KEY)
+            .role("button")
+            .label(if stopping {
+                "Stopping turn"
+            } else {
+                "Stop generating"
+            })
+            .description(stop_description)
+            .px(12.0)
+            .py(6.0)
+            .radius(kit.radius.md)
+            .fill(if can_stop {
+                kit.c.bg_button_neutral
+            } else {
+                kit.c.surface_disabled
+            })
+            .border(1.0, kit.c.border_base);
+        if can_stop {
+            stop = stop
+                .focusable(true)
+                .tab_always(true)
+                .press_on_return()
+                .focus_ring(2.0, 2.0, kit.c.border_focus)
+                .on_press(|state: &mut AppState| {
+                    state.request_stop_selected();
+                });
+        } else {
+            stop = stop.disabled(true).focusable(false);
+        }
+        let stop = stop.child(
+            text(stop_text)
+                .font(kit.ty.small_medium)
+                .color(if can_stop {
+                    tokens.secondary_foreground
+                } else {
+                    kit.c.text_faint
+                })
+                .truncate(),
+        );
+        actions = actions.child(stop);
+    }
+    let actions = actions.child(send);
 
     let card = col()
         .key(COMPOSER_REGION_KEY)
@@ -135,25 +353,7 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .fill(kit.c.bg_base)
         .border(1.0, kit.c.border_base)
         .child(input)
-        .child(
-            row()
-                .key("timeline-composer-actions")
-                .w_full()
-                .min_w(0.0)
-                .min_h(0.0)
-                .items_center()
-                .gap(8.0)
-                .child(
-                    text("Draft only · sending is not enabled yet")
-                        .key("timeline-composer-note")
-                        .font(kit.ty.caption())
-                        .color(tokens.muted_foreground)
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(send),
-        );
+        .child(actions);
 
     col()
         .key("timeline-composer-slot")

@@ -777,6 +777,21 @@ impl TurnState {
         changed
     }
 
+    /// Finish an already received completion before its scheduler is disposed.
+    /// Do not synthesize a completion for a still-streaming predecessor.
+    pub(crate) fn take_completed_predecessor(&mut self, thread_id: &str) -> Option<LiveTurn> {
+        let live = self.turns.get_mut(thread_id)?;
+        if !live.completion_received() {
+            return None;
+        }
+        if !live.final_status_applied() {
+            let runner = self.runners.get_mut(thread_id)?;
+            runner.scheduler.set_hidden(true);
+            drain_sink(live, &runner.sink);
+        }
+        self.turns.remove(thread_id)
+    }
+
     /// Removes one thread's live turn and schedules a new pending turn for an accepted steer,
     /// installing the steer stream's new sequence boundary so stale packets are discarded.
     pub fn accept_steer(

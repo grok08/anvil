@@ -2,23 +2,30 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use anvil_client::Health;
-use anvil_client::protocol::api::{ModelCatalog, ThreadSnapshot, ThreadSummary, TurnStatus};
-use anvil_client::protocol::memory::Project;
+use anvil_client::protocol::api::{
+    CreateThreadRequest, InterruptTurnRequest, ModelCatalog, NullableField, ParentTurnId,
+    ResolveToolApprovalRequest, StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary,
+    TurnStatus,
+};
+use anvil_client::protocol::events::ToolApprovalDecision;
+use anvil_client::protocol::flags::PartialExperimentFlags;
+use anvil_client::protocol::memory::{Project, ThreadMemoryMode};
 use anvil_client::protocol::models::{AUTO_MODEL_ID, ModelSelection};
 use rune::tok::{TextStyle, type_};
 use rune::{App, AppSpec, Cx, El, Tx, Waker, col, el, row, text};
 use rune_kit::math;
 use rune_kit::shell::PaneState;
 
+use crate::drafts::{DraftAck, DraftMap, DraftRepository, DraftStore};
 use crate::views::sidebar::{LocalDate, SIDEBAR_WIDTH, draft_key_for};
 
 use crate::scenes;
 use crate::theme::{self, AnvilKit};
-use crate::turn::TurnState;
+use crate::turn::{LiveTurn, TurnState};
 use crate::worker::{
-    BackendError, BackendMsg, BackendPayload, BackendReply, Clock, ConnectionGen,
-    DEFAULT_SERVER_URL, InboxPoll, MAX_MESSAGES_PER_POLL, RequestId, RuntimeError, RuntimeState,
-    ScheduledWork, StreamPacket, Transport, resolve_startup,
+    BackendError, BackendFailureKind, BackendMsg, BackendPayload, BackendReply, Clock,
+    ConnectionGen, DEFAULT_SERVER_URL, InboxPoll, MAX_MESSAGES_PER_POLL, RequestId, RuntimeError,
+    RuntimeState, ScheduledWork, StreamPacket, StreamSeq, Transport, resolve_startup,
 };
 
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1024.0, 720.0);
@@ -85,6 +92,141 @@ pub struct PendingRequest {
     pub selection_seq: u64,
     pub thread_id: Option<String>,
     pub snapshot_token: u64,
+    pub dispatch_order: u64,
+}
+
+/// A single composer submission intent. Sending is wired in 03.04; 03.01 only emits this value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitIntent {
+    pub submit_id: u64,
+    pub server_origin: String,
+    pub draft_key: String,
+    pub thread_id: Option<String>,
+    pub project_id: Option<String>,
+    pub prompt: String,
+    pub model_id: String,
+    pub verify: bool,
+    pub incognito: bool,
+}
+
+/// Submission that may still be acknowledged (accepted) or superseded by a newer submit/edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSubmission {
+    pub submit_id: u64,
+    pub draft_key: String,
+    pub prompt: String,
+}
+
+/// Queued composer steering submission targeting one running turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SteerIntent {
+    pub submit_id: u64,
+    pub server_origin: String,
+    pub draft_key: String,
+    pub thread_id: String,
+    pub expected_turn_id: String,
+    pub project_id: Option<String>,
+    pub prompt: String,
+    pub model_id: String,
+    pub verify: bool,
+    pub incognito: bool,
+}
+
+/// In-flight steer open request awaiting HTTP 200 acceptance and sequence installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveSteer {
+    pub client_message_id: String,
+    pub submit_id: u64,
+    pub draft_key: String,
+    pub project_id: Option<String>,
+    pub thread_id: String,
+    pub expected_turn_id: String,
+    pub prompt: String,
+    pub model_id: String,
+    pub verify: bool,
+    pub start_seq: StreamSeq,
+    pub navigation_seq: u64,
+}
+
+/// Targeted interrupt request awaiting its HTTP 200 `interrupted` result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterruptTarget {
+    pub thread_id: String,
+    pub turn_id: String,
+}
+
+/// In-flight approval decision request awaiting its HTTP 200 `resolved` result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalDecisionTarget {
+    pub thread_id: String,
+    pub approval_id: String,
+    pub decision: ToolApprovalDecision,
+}
+
+/// Stage of an in-flight send request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendStage {
+    CreatingThread,
+    OpeningTurn,
+}
+
+/// In-flight create-thread or open-turn request owned by the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveSend {
+    pub client_message_id: String,
+    pub submit_id: u64,
+    pub draft_key: String,
+    pub project_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub prompt: String,
+    pub model_id: String,
+    pub verify: bool,
+    pub stage: SendStage,
+    pub navigation_seq: u64,
+}
+
+/// Accepted turn stream request bound to its dedicated reader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamBinding {
+    pub client_message_id: String,
+    pub thread_id: String,
+    pub draft_key: String,
+    pub submit_id: u64,
+    pub prompt: String,
+    pub model_id: String,
+    /// Server turn bound to this reader once its first event applies. `None` while pending.
+    pub turn_id: Option<String>,
+}
+
+/// Pending post-completion snapshot refresh for one thread/turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotRefresh {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub serial: u64,
+    pub order: u64,
+}
+
+/// Diagnostic text associated with one draft/thread scope and optional turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedDiagnostic {
+    pub message: String,
+    pub turn_id: Option<String>,
+}
+
+/// What must be re-read from the server after an ambiguous write outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconcileKind {
+    Threads,
+    ThreadSnapshot(String),
+}
+
+/// In-flight reconciliation triggered by an ambiguous send or steer failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconcileRequest {
+    pub scope_key: String,
+    pub kind: ReconcileKind,
+    pub order: u64,
 }
 
 /// Independent scroll state for one conversation/scope transcript.
@@ -237,12 +379,73 @@ pub struct AppState {
     pub pending_requests: HashMap<RequestId, PendingRequest>,
     pub startup_started: bool,
     pub startup_suppressed: bool,
+    pub next_state_order: u64,
+    pub turn_terminal_orders: HashMap<String, (String, u64)>,
+    /// Durable per-thread snapshot ordering watermark retained after live turns are removed.
+    pub thread_snapshot_watermarks: HashMap<String, u64>,
+    /// Latest applied thread-list request order.
+    pub thread_list_watermark: u64,
+    /// Per-thread metadata order for preserving newer local creations/snapshot updates.
+    pub thread_orders: HashMap<String, u64>,
+    /// Server memory mode and its ordering per draft scope key.
+    pub thread_memory_modes: HashMap<String, (ThreadMemoryMode, u64)>,
+    /// Thread scopes whose selected snapshot metadata has not resolved yet (fail closed).
+    pub unresolved_thread_scopes: HashSet<String>,
+    pub send_errors: HashMap<String, ScopedDiagnostic>,
+    pub stop_errors: HashMap<String, ScopedDiagnostic>,
+    pub pending_reconciliations: HashMap<RequestId, ReconcileRequest>,
+    pub reconcile_blocked_scopes: HashSet<String>,
+    /// Reconcile kind remembered for blocked scopes so a failed read can be retried.
+    pub reconcile_kinds: HashMap<String, ReconcileKind>,
+    /// Minimum request order required for an authoritative read to resolve each blocked scope.
+    pub reconcile_min_orders: HashMap<String, u64>,
+    /// Actionable running-turn recovery notices keyed by recovery scope.
+    pub running_recovery_notices: HashMap<String, String>,
+    /// Latest authoritative snapshot-reported active running turn per thread.
+    pub authoritative_running_turns: HashMap<String, String>,
+    /// Earlier reads can supply history but cannot supersede a newly accepted reader.
+    pub stream_accept_orders: HashMap<String, u64>,
+    /// Transport calls still executing after a same-origin reconnect, by recovery scope.
+    pub retiring_writes: HashMap<String, RequestId>,
+    pub last_submit_intent: Option<SubmitIntent>,
+    pub last_steer_intent: Option<SteerIntent>,
     pub selected_project_id: Option<String>,
     pub selected_thread_id: Option<String>,
     pub thread_selection_seq: u64,
     pub selected_snapshot: Option<ThreadSnapshot>,
+    pub selected_snapshot_order: u64,
     pub snapshot_status: LoadState,
     pub scoped_drafts: HashMap<String, String>,
+    /// Scopes holding unsent text created or edited during this session (not loaded baseline).
+    pub session_draft_scopes: HashSet<String>,
+    /// Terminal live turns replaced by a newer stream before their snapshot was reconciled.
+    pub unreconciled_terminal_turns: HashMap<String, Vec<LiveTurn>>,
+    pub draft_store: DraftStore,
+    pub incognito_scopes: HashSet<String>,
+    /// Explicit local memory-only protection, kept separate from server metadata.
+    pub local_incognito_scopes: HashSet<String>,
+    /// Server-derived incognito scopes, kept separate from explicit local protection.
+    pub server_incognito_scopes: HashSet<String>,
+    pub verify: bool,
+    pub submit_intents: Vec<SubmitIntent>,
+    pub pending_submissions: HashMap<u64, PendingSubmission>,
+    pub next_submit_id: u64,
+    pub steer_intents: Vec<SteerIntent>,
+    pub active_steers: HashMap<RequestId, ActiveSteer>,
+    pub last_dispatched_steer_id: u64,
+    pub pending_interrupts: HashMap<RequestId, InterruptTarget>,
+    pub requested_interrupts: HashMap<String, String>,
+    pub pending_approval_decisions: HashMap<RequestId, ApprovalDecisionTarget>,
+    pub stop_error: Option<String>,
+    pub send_error: Option<String>,
+    pub navigation_seq: u64,
+    pub last_dispatched_submit_id: u64,
+    pub active_sends: HashMap<RequestId, ActiveSend>,
+    pub active_streams: HashMap<RequestId, StreamBinding>,
+    pub completed_refresh_turns: HashMap<String, String>,
+    pub thread_refresh_serial: HashMap<String, u64>,
+    pub next_refresh_serial: u64,
+    pub pending_snapshot_refreshes: HashMap<RequestId, SnapshotRefresh>,
     pub timeline_scroll: TimelineScrollStore,
     pub running_thread_ids: HashSet<String>,
     pub awaiting_approval_thread_ids: HashSet<String>,
@@ -280,12 +483,58 @@ impl Default for AppState {
             pending_requests: HashMap::new(),
             startup_started: false,
             startup_suppressed: false,
+            next_state_order: 0,
+            turn_terminal_orders: HashMap::new(),
+            thread_snapshot_watermarks: HashMap::new(),
+            thread_list_watermark: 0,
+            thread_orders: HashMap::new(),
+            thread_memory_modes: HashMap::new(),
+            unresolved_thread_scopes: HashSet::new(),
+            send_errors: HashMap::new(),
+            stop_errors: HashMap::new(),
+            pending_reconciliations: HashMap::new(),
+            reconcile_blocked_scopes: HashSet::new(),
+            reconcile_kinds: HashMap::new(),
+            reconcile_min_orders: HashMap::new(),
+            running_recovery_notices: HashMap::new(),
+            authoritative_running_turns: HashMap::new(),
+            stream_accept_orders: HashMap::new(),
+            retiring_writes: HashMap::new(),
+            last_submit_intent: None,
+            last_steer_intent: None,
             selected_project_id: None,
             selected_thread_id: None,
             thread_selection_seq: 0,
             selected_snapshot: None,
+            selected_snapshot_order: 0,
             snapshot_status: LoadState::default(),
             scoped_drafts: HashMap::new(),
+            session_draft_scopes: HashSet::new(),
+            unreconciled_terminal_turns: HashMap::new(),
+            draft_store: DraftStore::default(),
+            incognito_scopes: HashSet::new(),
+            local_incognito_scopes: HashSet::new(),
+            server_incognito_scopes: HashSet::new(),
+            verify: false,
+            submit_intents: Vec::new(),
+            pending_submissions: HashMap::new(),
+            next_submit_id: 0,
+            steer_intents: Vec::new(),
+            active_steers: HashMap::new(),
+            last_dispatched_steer_id: 0,
+            pending_interrupts: HashMap::new(),
+            requested_interrupts: HashMap::new(),
+            pending_approval_decisions: HashMap::new(),
+            stop_error: None,
+            send_error: None,
+            navigation_seq: 0,
+            last_dispatched_submit_id: 0,
+            active_sends: HashMap::new(),
+            active_streams: HashMap::new(),
+            completed_refresh_turns: HashMap::new(),
+            thread_refresh_serial: HashMap::new(),
+            next_refresh_serial: 0,
+            pending_snapshot_refreshes: HashMap::new(),
             timeline_scroll: TimelineScrollStore::default(),
             running_thread_ids: HashSet::new(),
             awaiting_approval_thread_ids: HashSet::new(),
@@ -303,9 +552,188 @@ fn model_selection_from_wire(model_id: &str) -> ModelSelection {
     }
 }
 
+/// Correlate a saved turn with its submission even before the first SSE packet.
+/// The counter also distinguishes submissions made in the same clock tick.
+fn new_client_message_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "desktop-{:x}-{stamp:x}-{:x}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn build_start_turn_request_from(send: &ActiveSend) -> StartTurnRequest {
+    StartTurnRequest {
+        input: send.prompt.trim().to_owned(),
+        parent_turn_id: ParentTurnId::Omitted,
+        client_message_id: Some(send.client_message_id.clone()),
+        model_id: Some(model_selection_from_wire(&send.model_id)),
+        read_only_memory: None,
+        flags: send
+            .verify
+            .then(PartialExperimentFlags::selective_verify_only),
+        attachment_ids: None,
+    }
+}
+
+fn build_create_thread_request(intent: &SubmitIntent) -> CreateThreadRequest {
+    CreateThreadRequest {
+        title: None,
+        memory_mode: Some(if intent.incognito {
+            ThreadMemoryMode::Incognito
+        } else {
+            ThreadMemoryMode::Full
+        }),
+        project_id: match &intent.project_id {
+            Some(project_id) => NullableField::Value(project_id.clone()),
+            None => NullableField::Null,
+        },
+    }
+}
+
+fn build_steer_turn_request_from(
+    client_message_id: &str,
+    prompt: &str,
+    expected_turn_id: &str,
+    model_id: &str,
+    verify: bool,
+) -> SteerTurnRequest {
+    SteerTurnRequest {
+        expected_turn_id: expected_turn_id.to_owned(),
+        input: prompt.trim().to_owned(),
+        client_message_id: Some(client_message_id.to_owned()),
+        model_id: Some(model_selection_from_wire(model_id)),
+        flags: verify.then(PartialExperimentFlags::selective_verify_only),
+        attachment_ids: None,
+    }
+}
+
+/// Assigns a steer stream a fresh high-bit sequence epoch so its packets are strictly newer
+/// than any packet the superseded reader can still emit.
+fn next_steer_sequence_base(last: Option<StreamSeq>) -> StreamSeq {
+    const EPOCH_SHIFT: u32 = 32;
+    let last = last.unwrap_or(0);
+    let epoch = (last >> EPOCH_SHIFT).saturating_add(1);
+    (epoch << EPOCH_SHIFT) | 1
+}
+
 impl AppState {
+    fn apply_thread_summary_from_snapshot(
+        &mut self,
+        snapshot: &ThreadSnapshot,
+        order: u64,
+        changed: &mut bool,
+    ) {
+        let thread = &snapshot.thread;
+        let newer_existing = self
+            .thread_orders
+            .get(&thread.id)
+            .copied()
+            .is_some_and(|existing| existing > order);
+        match self.threads.as_mut() {
+            Some(items) => {
+                if let Some(existing) = items.iter_mut().find(|item| item.id == thread.id) {
+                    if !newer_existing && existing != thread {
+                        *existing = thread.clone();
+                        *changed = true;
+                    }
+                } else if !newer_existing {
+                    items.insert(0, thread.clone());
+                    *changed = true;
+                }
+            }
+            None => {
+                self.threads = Some(vec![thread.clone()]);
+                *changed = true;
+            }
+        }
+        if !newer_existing {
+            self.thread_orders.insert(thread.id.clone(), order);
+        }
+    }
+
+    fn apply_threads_response(&mut self, threads: Vec<ThreadSummary>, order: u64) -> bool {
+        let previous_watermark = self.thread_list_watermark;
+        let fresh = order >= previous_watermark;
+        if fresh {
+            self.thread_list_watermark = order;
+        }
+        let old_exists = self.threads.is_some();
+        let old_list = self.threads.take().unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut merged = Vec::with_capacity(threads.len());
+        let mut retained = Vec::new();
+        for thread in threads {
+            if !fresh && !old_list.iter().any(|item| item.id == thread.id) {
+                continue;
+            }
+            seen.insert(thread.id.clone());
+            let newer_existing = self
+                .thread_orders
+                .get(&thread.id)
+                .copied()
+                .is_some_and(|existing| existing > order);
+            if newer_existing
+                && let Some(existing) = old_list.iter().find(|item| item.id == thread.id)
+            {
+                merged.push(existing.clone());
+            } else {
+                self.thread_orders.insert(thread.id.clone(), order);
+                merged.push(thread);
+            }
+        }
+        for existing in &old_list {
+            if !seen.contains(&existing.id)
+                && self
+                    .thread_orders
+                    .get(&existing.id)
+                    .copied()
+                    .is_some_and(|existing_order| existing_order > order)
+            {
+                retained.push(existing.clone());
+            }
+        }
+        if !retained.is_empty() {
+            retained.extend(merged);
+            merged = retained;
+        }
+        let mut changed = !old_exists || old_list != merged;
+        let metadata_changed = self.apply_thread_incognito_metadata(&merged, order, false);
+        changed |= metadata_changed;
+        self.threads = Some(merged);
+        let newer_pending = self
+            .pending_requests
+            .values()
+            .any(|pending| pending.kind == ResourceKind::Threads && pending.dispatch_order > order);
+        let next_status = if newer_pending {
+            LoadState::Loading
+        } else {
+            LoadState::Ready
+        };
+        if self.threads_status != next_status {
+            self.threads_status = next_status;
+            changed = true;
+        }
+        if fresh {
+            changed |= self.resolve_reconcile_blocks_for_threads(order);
+        }
+        if metadata_changed {
+            changed |= self.sync_draft_persistence();
+        }
+        changed
+    }
+
     pub fn with_runtime(runtime: RuntimeState) -> Self {
+        let clock = runtime.clock();
         Self {
+            turn_state: TurnState::with_clock(clock),
             runtime,
             ..Self::default()
         }
@@ -318,9 +746,268 @@ impl AppState {
         Self::with_runtime(RuntimeState::with_transport_and_clock(transport, clock))
     }
 
+    fn next_order(&mut self) -> u64 {
+        self.next_state_order = self.next_state_order.wrapping_add(1);
+        self.next_state_order
+    }
+
+    fn snapshot_watermark(&self, thread_id: &str) -> u64 {
+        self.thread_snapshot_watermarks
+            .get(thread_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn snapshot_order_is_stale(&self, thread_id: &str, order: u64) -> bool {
+        if order < self.snapshot_watermark(thread_id) {
+            return true;
+        }
+        self.turn_terminal_orders
+            .get(thread_id)
+            .is_some_and(|(_, terminal_order)| order < *terminal_order)
+    }
+
+    fn note_snapshot_watermark(&mut self, thread_id: &str, order: u64) {
+        let entry = self
+            .thread_snapshot_watermarks
+            .entry(thread_id.to_owned())
+            .or_insert(0);
+        if order > *entry {
+            *entry = order;
+        }
+    }
+
+    fn snapshot_active_running_turn(snapshot: &ThreadSnapshot) -> Option<String> {
+        let active = snapshot
+            .thread
+            .active_leaf_turn_id
+            .as_deref()
+            .or_else(|| snapshot.active_path_turn_ids.last().map(String::as_str))?;
+        snapshot
+            .turns
+            .iter()
+            .find(|turn| turn.id == active && turn.status == TurnStatus::Running)
+            .map(|turn| turn.id.clone())
+    }
+
+    fn update_authoritative_running_turn(
+        &mut self,
+        thread_id: &str,
+        snapshot: &ThreadSnapshot,
+    ) -> bool {
+        match Self::snapshot_active_running_turn(snapshot) {
+            Some(turn_id) => {
+                let changed = self
+                    .authoritative_running_turns
+                    .get(thread_id)
+                    .map(String::as_str)
+                    != Some(turn_id.as_str());
+                self.authoritative_running_turns
+                    .insert(thread_id.to_owned(), turn_id);
+                changed
+            }
+            None => self.authoritative_running_turns.remove(thread_id).is_some(),
+        }
+    }
+
+    fn has_matching_usable_local_stream(&self, thread_id: &str, turn_id: &str) -> bool {
+        let live_matches = self.turn_state.turn(thread_id).is_some_and(|live| {
+            live.turn_id == turn_id
+                && live.status == TurnStatus::Running
+                && !live.final_status_applied()
+        });
+        (live_matches || self.turn_state.pending_turn(thread_id).is_some())
+            && self.active_streams.values().any(|binding| {
+                binding.thread_id == thread_id && binding.turn_id.as_deref() == Some(turn_id)
+            })
+    }
+
+    fn server_running_without_local_stream(&self, thread_id: &str) -> Option<String> {
+        let turn_id = self.authoritative_running_turns.get(thread_id)?;
+        (!self.has_matching_usable_local_stream(thread_id, turn_id)).then(|| turn_id.clone())
+    }
+
+    fn note_stream_acceptance(&mut self, thread_id: &str) {
+        let order = self.next_order();
+        self.stream_accept_orders
+            .insert(thread_id.to_owned(), order);
+        self.authoritative_running_turns.remove(thread_id);
+        // A selection GET can observe the new running leaf before its POST
+        // delivers the reader. Acceptance ends that temporary recovery state.
+        let scope = self.thread_scope_key(thread_id);
+        if self.running_recovery_notices.contains_key(&scope) {
+            self.resolve_reconcile_scope(&scope);
+        }
+    }
+
+    /// A snapshot can arrive on either side of HTTP acceptance, before the first SSE event.
+    /// Only the submission ID proves which saved turn belongs to this reader.
+    fn correlate_pending(&mut self, thread_id: &str, incoming: Option<&ThreadSnapshot>) -> bool {
+        if self.turn_state.pending_turn(thread_id).is_none() {
+            return false;
+        }
+        let Some(snapshot) = incoming
+            .or(self.selected_snapshot.as_ref())
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+        else {
+            return false;
+        };
+        let Some((binding, turn)) = self
+            .active_streams
+            .values_mut()
+            .filter(|binding| binding.thread_id == thread_id)
+            .find_map(|binding| {
+                snapshot
+                    .turns
+                    .iter()
+                    .find(|turn| turn.client_message_id == binding.client_message_id)
+                    .map(|turn| (binding, turn))
+            })
+        else {
+            return false;
+        };
+        let id = turn.id.clone();
+        binding.turn_id = Some(id.clone());
+        if turn.status == TurnStatus::Running {
+            self.authoritative_running_turns
+                .insert(thread_id.to_owned(), id);
+        } else {
+            self.authoritative_running_turns.remove(thread_id);
+            self.turn_state.cancel_pending(thread_id);
+            self.retire_turn_streams(thread_id, &id);
+            self.sync_turn_thread_flags();
+        }
+        true
+    }
+
+    fn protect_running_turn(&mut self, thread_id: &str, id: &str) -> bool {
+        // Do not cancel a concurrent recovery GET. It may already contain the result.
+        let scope = self.thread_scope_key(thread_id);
+        let changed = self.reconcile_blocked_scopes.insert(scope.clone());
+        self.reconcile_kinds.insert(
+            scope.clone(),
+            ReconcileKind::ThreadSnapshot(thread_id.to_owned()),
+        );
+        let notice = format!(
+            "Server reports turn {id} is still running. Refresh server state before sending another message."
+        );
+        self.running_recovery_notices
+            .insert(scope.clone(), notice.clone());
+        changed | self.set_send_error(&scope, notice, None)
+    }
+
+    /// All three snapshot sources share ownership, recovery and reader retirement rules.
+    /// Callers validate their request token, ordering and required persisted records first.
+    fn install_snapshot(
+        &mut self,
+        snapshot: ThreadSnapshot,
+        order: u64,
+        explicit_reload: bool,
+    ) -> bool {
+        let thread_id = snapshot.thread.id.clone();
+        let scope = self.thread_scope_key(&thread_id);
+        let current = self
+            .stream_accept_orders
+            .get(&thread_id)
+            .is_none_or(|accepted| order >= *accepted)
+            && self.reconcile_order_allows_resolution(&scope, order);
+        let mut changed = self.apply_thread_snapshot_metadata(&snapshot, order);
+        self.note_snapshot_watermark(&thread_id, order);
+        changed |= self.remove_reconciled_terminal_turns(&thread_id, &snapshot);
+        if explicit_reload && current && self.turn_state.pending_turn(&thread_id).is_none() {
+            changed |= self.clear_unreconciled_terminal_turns(&thread_id);
+        }
+        // Unrelated snapshots (including those for the predecessor) cannot retire a pending reader.
+        changed |= self.correlate_pending(&thread_id, Some(&snapshot));
+        if current && self.turn_state.pending_turn(&thread_id).is_none() {
+            changed |= self.update_authoritative_running_turn(&thread_id, &snapshot);
+        }
+        let remote = self.server_running_without_local_stream(&thread_id);
+        if let Some(live) = self.turn_state.turn(&thread_id) {
+            let saved_terminal = snapshot
+                .turns
+                .iter()
+                .any(|turn| turn.id == live.turn_id && turn.status != TurnStatus::Running);
+            let superseded = remote.as_ref().is_some_and(|id| *id != live.turn_id);
+            if (saved_terminal && (current || live.final_status_applied()))
+                || (current
+                    && (superseded
+                        || (explicit_reload && remote.is_none() && live.final_status_applied())))
+            {
+                let id = live.turn_id.clone();
+                changed |= self.turn_state.remove_turn(&thread_id);
+                changed |= self.retire_turn_streams(&thread_id, &id);
+                changed |= self.prune_settled_approval_decisions();
+                self.sync_turn_thread_flags();
+            }
+        }
+        if current {
+            if let Some(id) = remote {
+                changed |= self.protect_running_turn(&thread_id, &id);
+            } else {
+                changed |= self.resolve_reconcile_blocks_for_thread(&thread_id, order);
+            }
+        }
+        self.apply_thread_summary_from_snapshot(&snapshot, order, &mut changed);
+        if self.selected_thread_id.as_deref() == Some(&thread_id) {
+            changed |= self.selected_snapshot.as_ref() != Some(&snapshot)
+                || self.snapshot_status != LoadState::Ready;
+            self.selected_snapshot = Some(snapshot);
+            self.selected_snapshot_order = order;
+            self.snapshot_status = LoadState::Ready;
+        }
+        changed | self.sync_draft_persistence()
+    }
+
+    fn archive_terminal_turn(&mut self, thread_id: &str, live: LiveTurn) -> bool {
+        let archived = self
+            .unreconciled_terminal_turns
+            .entry(thread_id.to_owned())
+            .or_default();
+        if archived.iter().any(|turn| turn.turn_id == live.turn_id) {
+            return false;
+        }
+        archived.push(live);
+        true
+    }
+
+    fn remove_reconciled_terminal_turns(
+        &mut self,
+        thread_id: &str,
+        snapshot: &ThreadSnapshot,
+    ) -> bool {
+        let Some(archived) = self.unreconciled_terminal_turns.get_mut(thread_id) else {
+            return false;
+        };
+        let before = archived.len();
+        archived.retain(|turn| {
+            !snapshot.turns.iter().any(|persisted| {
+                persisted.id == turn.turn_id && persisted.status != TurnStatus::Running
+            })
+        });
+        let changed = archived.len() != before;
+        if archived.is_empty() {
+            self.unreconciled_terminal_turns.remove(thread_id);
+        }
+        changed
+    }
+
+    fn clear_unreconciled_terminal_turns(&mut self, thread_id: &str) -> bool {
+        self.unreconciled_terminal_turns.remove(thread_id).is_some()
+    }
+
     /// Applies one backend message after validating generation, active request and stream order.
     /// Returns whether visible state changed; rejected messages leave state untouched.
     pub fn apply(&mut self, message: BackendMsg) -> bool {
+        let mut changed = self.apply_inner(message);
+        self.record_turn_terminals();
+        if self.sync_visible_diagnostics() {
+            changed = true;
+        }
+        changed
+    }
+
+    fn apply_inner(&mut self, message: BackendMsg) -> bool {
         if message.generation != self.runtime.generation() {
             return false;
         }
@@ -330,6 +1017,39 @@ impl AppState {
         }
         match message.payload {
             BackendPayload::Reply(result) => {
+                if self.active_sends.contains_key(&request_id) {
+                    return self.apply_send_reply(request_id, result);
+                }
+                if self.active_steers.contains_key(&request_id) {
+                    return self.apply_steer_reply(request_id, result);
+                }
+                if self.pending_interrupts.contains_key(&request_id) {
+                    return self.apply_interrupt_reply(request_id, result);
+                }
+                if self.pending_approval_decisions.contains_key(&request_id) {
+                    return self.apply_approval_reply(request_id, result);
+                }
+                if self.active_streams.contains_key(&request_id) {
+                    // A turn stream request has already been accepted; only its packets and
+                    // close message may retire or advance it.
+                    return false;
+                }
+                if let Some(reconcile) = self.pending_reconciliations.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_reconciliation_reply(reconcile, result);
+                }
+                if let Some(refresh) = self.pending_snapshot_refreshes.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return match result {
+                        Ok(BackendReply::ThreadSnapshot(snapshot)) => {
+                            self.apply_thread_snapshot_refresh(refresh, snapshot)
+                        }
+                        Ok(_) => false,
+                        Err(error) => self.apply_thread_snapshot_refresh_error(refresh, error),
+                    };
+                }
                 self.runtime.take_request(request_id);
                 self.runtime.record_applied();
                 let pending = self.pending_requests.remove(&request_id);
@@ -414,11 +1134,11 @@ impl AppState {
                         changed
                     }
                     Ok(BackendReply::Threads(threads)) => {
-                        let changed = self.threads.as_ref() != Some(&threads)
-                            || self.threads_status != LoadState::Ready;
-                        self.threads = Some(threads);
-                        self.threads_status = LoadState::Ready;
-                        changed
+                        let request_order = match pending.as_ref() {
+                            Some(item) => item.dispatch_order,
+                            None => self.next_order(),
+                        };
+                        self.apply_threads_response(threads, request_order)
                     }
                     Ok(BackendReply::ThreadSnapshot(snapshot)) => {
                         self.apply_thread_snapshot(pending.as_ref(), snapshot)
@@ -434,6 +1154,12 @@ impl AppState {
                             .is_some_and(|item| item.kind == ResourceKind::ThreadSnapshot)
                         {
                             self.apply_snapshot_error(pending.as_ref(), error)
+                        } else if pending.as_ref().is_some_and(|item| {
+                            item.kind == ResourceKind::Threads
+                                && item.dispatch_order < self.thread_list_watermark
+                        }) {
+                            // A stale thread-list failure cannot overwrite a newer accepted list.
+                            false
                         } else {
                             let kind = pending
                                 .map(|item| item.kind)
@@ -445,21 +1171,154 @@ impl AppState {
                 }
             }
             BackendPayload::StreamPacket(packet) => {
+                if self.active_sends.contains_key(&request_id)
+                    || self.active_steers.contains_key(&request_id)
+                {
+                    // Packets cannot be applied before the open or steer acceptance for their stream.
+                    return false;
+                }
                 if let Some(last) = self.runtime.last_stream_sequence(&packet.thread_id)
                     && packet.seq <= last
                 {
                     return false;
                 }
+                // An accepted reader owns exactly one server turn. Check before
+                // changing sequence counters, archives or reducer state.
+                if let Some(binding) = self.active_streams.get(&request_id)
+                    && (binding.thread_id != packet.thread_id
+                        || binding.turn_id.as_deref().is_some_and(|id| {
+                            packet
+                                .event
+                                .turn_id()
+                                .is_some_and(|event_id| id != event_id)
+                        }))
+                {
+                    return false;
+                }
+                let event_turn_id = packet.event.turn_id().map(str::to_owned);
                 self.runtime
                     .record_stream_sequence(packet.thread_id.clone(), packet.seq);
-                self.turn_state.set_clock(self.runtime.clock());
-                self.turn_state.apply_packet(&packet);
-                self.sync_turn_thread_flags();
-                self.last_stream = Some(packet);
                 self.runtime.record_applied();
+                self.turn_state.set_clock(self.runtime.clock());
+                let replaced_terminal = event_turn_id.as_deref().and_then(|new_turn_id| {
+                    self.turn_state
+                        .turn(&packet.thread_id)
+                        .filter(|live| live.final_status_applied() && live.turn_id != new_turn_id)
+                        .cloned()
+                });
+                if !self.turn_state.apply_packet(&packet) {
+                    return false;
+                }
+                if let Some(previous) = replaced_terminal {
+                    self.archive_terminal_turn(&packet.thread_id, previous);
+                }
+                if self
+                    .authoritative_running_turns
+                    .get(&packet.thread_id)
+                    .is_some_and(|turn_id| {
+                        self.turn_state.turn(&packet.thread_id).is_some_and(|live| {
+                            live.turn_id == *turn_id && live.completion_received()
+                        })
+                    })
+                {
+                    self.authoritative_running_turns.remove(&packet.thread_id);
+                }
+                if let Some(turn_id) = event_turn_id
+                    && let Some(binding) = self.active_streams.get_mut(&request_id)
+                {
+                    binding.turn_id = Some(turn_id);
+                }
+                self.last_stream = Some(packet);
+                self.sync_turn_thread_flags();
+                self.prune_settled_approval_decisions();
                 true
             }
             BackendPayload::StreamClosed { error, .. } => {
+                if let Some(binding) = self.active_streams.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    let mut changed = true;
+                    let stream_turn_id = binding.turn_id.as_deref();
+                    let live_completed = stream_turn_id.is_some_and(|turn_id| {
+                        self.turn_state
+                            .turn(&binding.thread_id)
+                            .is_some_and(|live| {
+                                live.turn_id == turn_id
+                                    && (live.completion_received() || live.final_status_applied())
+                            })
+                    });
+                    if !live_completed {
+                        let error = error.unwrap_or_else(|| {
+                            let message = stream_turn_id.map_or_else(
+                                || {
+                                    "event stream ended without a matching `turn/completed` event."
+                                        .to_owned()
+                                },
+                                |turn_id| {
+                                    format!(
+                                        "event stream ended without a matching `turn/completed` for turn {turn_id}."
+                                    )
+                                },
+                            );
+                            BackendError::with_kind(
+                                message,
+                                BackendFailureKind::Protocol,
+                                None,
+                            )
+                        });
+                        let message = error.message.clone();
+                        let had_own_live = stream_turn_id.is_some_and(|turn_id| {
+                            self.turn_state
+                                .turn(&binding.thread_id)
+                                .is_some_and(|live| live.turn_id == turn_id)
+                        });
+                        let was_pending =
+                            self.turn_state.pending_turn(&binding.thread_id).is_some();
+                        let error_scope = self.thread_scope_key(&binding.thread_id);
+                        changed |= self.set_send_error(&error_scope, message.clone(), None);
+                        changed |= self.turn_state.fail_stream(&binding.thread_id, &message);
+                        if let Some(id) =
+                            self.server_running_without_local_stream(&binding.thread_id)
+                        {
+                            changed |= self.protect_running_turn(&binding.thread_id, &id);
+                            // Bound turns get their usual automatic completion refresh.
+                            if was_pending {
+                                changed |= self.schedule_reconciliation(
+                                    &error_scope,
+                                    ReconcileKind::ThreadSnapshot(binding.thread_id.clone()),
+                                );
+                            }
+                        } else if !had_own_live && was_pending {
+                            changed |= self.restore_submitted_prompt(&binding);
+                        }
+                    }
+                    self.sync_turn_thread_flags();
+                    self.prune_settled_approval_decisions();
+                    return changed;
+                }
+                if let Some(steer) = self.active_steers.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    let error = error.unwrap_or_else(|| {
+                        BackendError::new(
+                            "The response stream closed before the steer was accepted.",
+                        )
+                    });
+                    return self.fail_steer_values(&steer, error);
+                }
+                if self.active_sends.contains_key(&request_id) {
+                    let Some(send) = self.active_sends.remove(&request_id) else {
+                        return false;
+                    };
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    let error = error.unwrap_or_else(|| {
+                        BackendError::new(
+                            "The response stream closed before the turn was accepted.",
+                        )
+                    });
+                    return self.fail_send_values(send, error);
+                }
                 self.runtime.take_request(request_id);
                 self.pending_requests.remove(&request_id);
                 self.runtime.record_applied();
@@ -475,6 +1334,1050 @@ impl AppState {
                 }
             }
         }
+    }
+
+    fn apply_send_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(send) = self.active_sends.remove(&request_id) else {
+            return false;
+        };
+        match (send.stage, result) {
+            (SendStage::CreatingThread, Ok(BackendReply::ThreadCreated(thread))) => {
+                self.runtime.take_request(request_id);
+                self.runtime.record_applied();
+                self.handle_thread_created(thread, send)
+            }
+            (SendStage::OpeningTurn, Ok(BackendReply::TurnAccepted { thread_id })) => {
+                if send.thread_id.as_deref() != Some(thread_id.as_str()) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.fail_send_values(
+                        send,
+                        BackendError::new(
+                            "The server accepted a turn on a different conversation than requested.",
+                        ),
+                    );
+                }
+                // Keep this request active: the dedicated reader carries its ID on every
+                // packet and the final StreamClosed retires it.
+                self.runtime.record_applied();
+                self.handle_turn_accepted(request_id, thread_id, send)
+            }
+            (_, Ok(_)) => {
+                self.runtime.take_request(request_id);
+                self.runtime.record_applied();
+                self.fail_send_values(
+                    send,
+                    BackendError::new("Unexpected reply while sending a message."),
+                )
+            }
+            (_, Err(error)) => {
+                self.runtime.take_request(request_id);
+                self.runtime.record_applied();
+                self.fail_send_values(send, error)
+            }
+        }
+    }
+
+    fn handle_thread_created(&mut self, thread: ThreadSummary, mut send: ActiveSend) -> bool {
+        let metadata_order = self.next_order();
+        let mut changed = false;
+        match self.threads.as_mut() {
+            Some(threads) => {
+                let existing = threads.iter().position(|item| item.id == thread.id);
+                if existing != Some(0) || threads.first() != Some(&thread) {
+                    threads.retain(|item| item.id != thread.id);
+                    threads.insert(0, thread.clone());
+                    changed = true;
+                }
+            }
+            None => {
+                self.threads = Some(vec![thread.clone()]);
+                changed = true;
+            }
+        }
+        self.thread_orders.insert(thread.id.clone(), metadata_order);
+
+        let still_in_scope = self.navigation_seq == send.navigation_seq
+            && self.selected_thread_id.is_none()
+            && self.draft_key() == send.draft_key;
+        if still_in_scope {
+            let old_key = send.draft_key.clone();
+            let created_key = draft_key_for(
+                self.runtime.server_url().unwrap_or(DEFAULT_SERVER_URL),
+                Some(&thread.id),
+                None,
+            );
+            let mut migrated = false;
+            if old_key != created_key {
+                self.scoped_drafts.remove(&old_key);
+                if self.draft.text.is_empty() {
+                    self.scoped_drafts.remove(&created_key);
+                    self.session_draft_scopes.remove(&created_key);
+                } else {
+                    self.scoped_drafts
+                        .insert(created_key.clone(), self.draft.text.clone());
+                }
+                if self.session_draft_scopes.remove(&old_key) && !self.draft.text.is_empty() {
+                    self.session_draft_scopes.insert(created_key.clone());
+                }
+                if self.local_incognito_scopes.remove(&old_key) {
+                    self.local_incognito_scopes.insert(created_key.clone());
+                }
+                if self.server_incognito_scopes.remove(&old_key) {
+                    self.server_incognito_scopes.insert(created_key.clone());
+                }
+                self.refresh_effective_incognito(&old_key);
+                self.refresh_effective_incognito(&created_key);
+                self.unresolved_thread_scopes.remove(&old_key);
+                if let Some(pending) = self.pending_submissions.get_mut(&send.submit_id) {
+                    pending.draft_key = created_key.clone();
+                }
+                send.draft_key = created_key;
+                self.selected_thread_id = Some(thread.id.clone());
+                self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
+                self.selected_snapshot = Some(ThreadSnapshot {
+                    thread: thread.clone(),
+                    turns: Vec::new(),
+                    active_path_turn_ids: Vec::new(),
+                });
+                self.selected_snapshot_order = metadata_order;
+                self.snapshot_status = LoadState::Ready;
+                changed = true;
+                migrated = true;
+            }
+            // The created thread's summary resolves its memory mode, while explicit local
+            // incognito protection remains effective even if a stale Full snapshot arrives.
+            changed |= self.apply_thread_snapshot_metadata(
+                &ThreadSnapshot {
+                    thread: thread.clone(),
+                    turns: Vec::new(),
+                    active_path_turn_ids: Vec::new(),
+                },
+                metadata_order,
+            );
+            if migrated {
+                self.sync_draft_persistence();
+            }
+            let start_seq = self
+                .runtime
+                .stream_sequence(&thread.id)
+                .map_or(1, |seq| seq.saturating_add(1));
+            let start_request = build_start_turn_request_from(&send);
+            send.stage = SendStage::OpeningTurn;
+            send.thread_id = Some(thread.id.clone());
+            match self
+                .runtime
+                .request_open_turn(&thread.id, start_seq, start_request)
+            {
+                Ok(request_id) => {
+                    self.active_sends.insert(request_id, send);
+                }
+                Err(error) => {
+                    changed |= self.fail_send_values(send, BackendError::from(error));
+                }
+            }
+            return changed;
+        }
+
+        let thread_id = thread.id;
+        let start_seq = self
+            .runtime
+            .stream_sequence(&thread_id)
+            .map_or(1, |seq| seq.saturating_add(1));
+        let start_request = build_start_turn_request_from(&send);
+        send.stage = SendStage::OpeningTurn;
+        send.thread_id = Some(thread_id.clone());
+        match self
+            .runtime
+            .request_open_turn(&thread_id, start_seq, start_request)
+        {
+            Ok(request_id) => {
+                self.active_sends.insert(request_id, send);
+            }
+            Err(error) => {
+                changed |= self.fail_send_values(send, BackendError::from(error));
+            }
+        }
+        changed
+    }
+
+    fn handle_turn_accepted(
+        &mut self,
+        request_id: RequestId,
+        thread_id: String,
+        send: ActiveSend,
+    ) -> bool {
+        self.active_streams.insert(
+            request_id,
+            StreamBinding {
+                thread_id: thread_id.clone(),
+                draft_key: send.draft_key.clone(),
+                client_message_id: send.client_message_id,
+                submit_id: send.submit_id,
+                prompt: send.prompt.clone(),
+                model_id: send.model_id.clone(),
+                turn_id: None,
+            },
+        );
+        let _ = self.acknowledge_submission(send.submit_id);
+        self.turn_state.set_clock(self.runtime.clock());
+        self.note_stream_acceptance(&thread_id);
+        self.turn_state
+            .accept_turn(&thread_id, send.prompt, send.model_id);
+        self.correlate_pending(&thread_id, None);
+        // Clear stale submission diagnostics for this conversation when a new open is accepted.
+        let scope = self.thread_scope_key(&thread_id);
+        self.clear_send_error(&scope);
+        self.sync_turn_thread_flags();
+        true
+    }
+
+    fn handle_steer_accepted(&mut self, request_id: RequestId, steer: ActiveSteer) -> bool {
+        let thread_id = steer.thread_id.clone();
+        self.note_stream_acceptance(&thread_id);
+        let previous_terminal = self.turn_state.take_completed_predecessor(&thread_id);
+        let stale_streams: Vec<RequestId> = self
+            .active_streams
+            .iter()
+            .filter(|(_, binding)| binding.thread_id == thread_id)
+            .map(|(old_request_id, _)| *old_request_id)
+            .collect();
+        for old_request_id in stale_streams {
+            self.active_streams.remove(&old_request_id);
+            self.runtime.take_request(old_request_id);
+            self.runtime.cancel_stream(old_request_id);
+        }
+        self.runtime
+            .record_stream_sequence(thread_id.clone(), steer.start_seq.saturating_sub(1));
+        self.turn_state.set_clock(self.runtime.clock());
+        self.turn_state.accept_steer(
+            &thread_id,
+            steer.prompt.clone(),
+            steer.model_id.clone(),
+            steer.start_seq,
+        );
+        if let Some(previous) = previous_terminal {
+            self.archive_terminal_turn(&thread_id, previous);
+        }
+        let recovery_scope = self.recovery_scope_for_thread(&thread_id);
+        self.active_streams.insert(
+            request_id,
+            StreamBinding {
+                thread_id: thread_id.clone(),
+                draft_key: steer.draft_key.clone(),
+                client_message_id: steer.client_message_id,
+                submit_id: steer.submit_id,
+                prompt: steer.prompt.clone(),
+                model_id: steer.model_id.clone(),
+                turn_id: None,
+            },
+        );
+        self.correlate_pending(&thread_id, None);
+        let _ = self.acknowledge_submission(steer.submit_id);
+        self.clear_send_error(&recovery_scope);
+        self.stop_errors.remove(&recovery_scope);
+        self.sync_turn_thread_flags();
+        true
+    }
+
+    fn apply_steer_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(steer) = self.active_steers.remove(&request_id) else {
+            return false;
+        };
+        match result {
+            Ok(BackendReply::TurnSteered { thread_id }) => {
+                if steer.thread_id != thread_id {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.fail_steer_values(
+                        &steer,
+                        BackendError::new(
+                            "The server accepted a steer on a different conversation than requested.",
+                        ),
+                    );
+                }
+                // Keep the request active: the dedicated steer reader carries this ID.
+                self.runtime.record_applied();
+                self.handle_steer_accepted(request_id, steer)
+            }
+            Ok(_) => {
+                self.runtime.take_request(request_id);
+                self.runtime.record_applied();
+                self.fail_steer_values(
+                    &steer,
+                    BackendError::new("Unexpected reply while steering a message."),
+                )
+            }
+            Err(error) => {
+                self.runtime.take_request(request_id);
+                self.runtime.record_applied();
+                self.fail_steer_values(&steer, error)
+            }
+        }
+    }
+
+    fn thread_scope_key(&self, thread_id: &str) -> String {
+        draft_key_for(
+            self.runtime.server_url().unwrap_or(DEFAULT_SERVER_URL),
+            Some(thread_id),
+            None,
+        )
+    }
+
+    fn set_send_error(
+        &mut self,
+        scope_key: &str,
+        message: String,
+        turn_id: Option<String>,
+    ) -> bool {
+        let diagnostic = ScopedDiagnostic { message, turn_id };
+        let map_changed = self.send_errors.get(scope_key) != Some(&diagnostic);
+        if map_changed {
+            self.send_errors.insert(scope_key.to_owned(), diagnostic);
+        }
+        self.sync_visible_diagnostics() || map_changed
+    }
+
+    fn clear_send_error(&mut self, scope_key: &str) -> bool {
+        let removed = self.send_errors.remove(scope_key).is_some();
+        self.sync_visible_diagnostics() || removed
+    }
+
+    fn fail_submission(&mut self, submit_id: u64, scope_key: &str, error: BackendError) -> bool {
+        let removed = self.pending_submissions.remove(&submit_id).is_some();
+        let changed = self.set_send_error(scope_key, error.message, None);
+        changed || removed
+    }
+
+    fn reconcile_kind_for_send(send: &ActiveSend) -> ReconcileKind {
+        match (send.stage, send.thread_id.as_deref()) {
+            (SendStage::OpeningTurn, Some(thread_id)) => {
+                ReconcileKind::ThreadSnapshot(thread_id.to_owned())
+            }
+            _ => ReconcileKind::Threads,
+        }
+    }
+
+    fn recovery_scope_for_thread(&self, thread_id: &str) -> String {
+        self.thread_scope_key(thread_id)
+    }
+
+    fn recovery_scope_for_send(&self, send: &ActiveSend) -> String {
+        send.thread_id
+            .as_deref()
+            .map(|thread_id| self.recovery_scope_for_thread(thread_id))
+            .unwrap_or_else(|| send.draft_key.clone())
+    }
+
+    fn recovery_scope_for_steer(&self, steer: &ActiveSteer) -> String {
+        self.recovery_scope_for_thread(&steer.thread_id)
+    }
+
+    fn reconcile_blocked_for(&self, scope_key: &str, thread_id: Option<&str>) -> bool {
+        if self.reconcile_blocked_scopes.contains(scope_key) {
+            return true;
+        }
+        thread_id.is_some_and(|thread_id| {
+            self.reconcile_blocked_scopes.iter().any(|scope| {
+                self.reconcile_kinds.get(scope).is_some_and(
+                    |kind| matches!(kind, ReconcileKind::ThreadSnapshot(id) if id == thread_id),
+                )
+            })
+        })
+    }
+
+    fn dispatch_reconciliation_read(&mut self, scope_key: &str, kind: ReconcileKind) -> bool {
+        let order = self.next_order();
+        let result = match &kind {
+            ReconcileKind::Threads => self.runtime.request_threads(),
+            ReconcileKind::ThreadSnapshot(thread_id) => {
+                self.runtime.request_thread_snapshot(thread_id)
+            }
+        };
+        match result {
+            Ok(request_id) => {
+                self.pending_reconciliations.insert(
+                    request_id,
+                    ReconcileRequest {
+                        scope_key: scope_key.to_owned(),
+                        kind,
+                        order,
+                    },
+                );
+                true
+            }
+            Err(error) => {
+                let message = format!(
+                    "{} (server state reconciliation could not be started)",
+                    BackendError::from(error).message
+                );
+                let _ = self.set_send_error(scope_key, message, None);
+                true
+            }
+        }
+    }
+
+    fn reconcile_order_allows_resolution(&self, scope_key: &str, order: u64) -> bool {
+        !self.retiring_writes.contains_key(scope_key)
+            && self
+                .reconcile_min_orders
+                .get(scope_key)
+                .copied()
+                .unwrap_or(0)
+                <= order
+    }
+
+    fn schedule_reconciliation(&mut self, scope_key: &str, kind: ReconcileKind) -> bool {
+        let min_order = self.next_order();
+        let first_block = self.reconcile_blocked_scopes.insert(scope_key.to_owned());
+        let previous_kind = self
+            .reconcile_kinds
+            .insert(scope_key.to_owned(), kind.clone());
+        let kind_changed = previous_kind != Some(kind.clone());
+        let min_changed = match self.reconcile_min_orders.get_mut(scope_key) {
+            Some(existing) if *existing < min_order => {
+                *existing = min_order;
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.reconcile_min_orders
+                    .insert(scope_key.to_owned(), min_order);
+                true
+            }
+        };
+        let mut changed = first_block || kind_changed || min_changed;
+        if self
+            .pending_reconciliations
+            .values()
+            .any(|request| request.scope_key == scope_key)
+        {
+            return changed;
+        }
+        changed |= self.dispatch_reconciliation_read(scope_key, kind);
+        changed
+    }
+
+    /// Retries only the read used to reconcile an ambiguous write; the original write is never
+    /// resubmitted automatically.
+    pub fn retry_reconciliation_for_selected(&mut self) -> bool {
+        let scope = self.draft_key();
+        if !self.reconcile_blocked_scopes.contains(&scope)
+            || self.retiring_writes.contains_key(&scope)
+        {
+            return false;
+        }
+        if self
+            .pending_reconciliations
+            .values()
+            .any(|request| request.scope_key == scope)
+        {
+            return false;
+        }
+        let kind = match self.reconcile_kinds.get(&scope).cloned() {
+            Some(kind) => kind,
+            None => {
+                let fallback = self
+                    .selected_thread_id
+                    .as_ref()
+                    .map(|thread_id| ReconcileKind::ThreadSnapshot(thread_id.clone()))
+                    .unwrap_or(ReconcileKind::Threads);
+                self.reconcile_kinds.insert(scope.clone(), fallback.clone());
+                fallback
+            }
+        };
+        self.dispatch_reconciliation_read(&scope, kind)
+    }
+
+    fn resolve_reconcile_scope(&mut self, scope_key: &str) -> bool {
+        let mut changed = self.reconcile_blocked_scopes.remove(scope_key);
+        if self.reconcile_kinds.remove(scope_key).is_some() {
+            changed = true;
+        }
+        if self.reconcile_min_orders.remove(scope_key).is_some() {
+            changed = true;
+        }
+        if let Some(notice) = self.running_recovery_notices.remove(scope_key)
+            && self
+                .send_errors
+                .get(scope_key)
+                .is_some_and(|diagnostic| diagnostic.message == notice)
+            && self.clear_send_error(scope_key)
+        {
+            changed = true;
+        }
+        let pending: Vec<RequestId> = self
+            .pending_reconciliations
+            .iter()
+            .filter(|(_, request)| request.scope_key == scope_key)
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in pending {
+            self.pending_reconciliations.remove(&request_id);
+            self.runtime.take_request(request_id);
+            changed = true;
+        }
+        changed
+    }
+
+    fn resolve_reconcile_blocks_for_thread(&mut self, thread_id: &str, order: u64) -> bool {
+        let scopes: Vec<String> = self
+            .reconcile_kinds
+            .iter()
+            .filter(
+                |(_, kind)| matches!(kind, ReconcileKind::ThreadSnapshot(id) if id == thread_id),
+            )
+            .map(|(scope, _)| scope.clone())
+            .filter(|scope| self.reconcile_order_allows_resolution(scope, order))
+            .collect();
+        let mut changed = false;
+        for scope in scopes {
+            changed |= self.resolve_reconcile_scope(&scope);
+        }
+        let key = self.thread_scope_key(thread_id);
+        if self.reconcile_blocked_scopes.contains(&key)
+            && self.reconcile_order_allows_resolution(&key, order)
+        {
+            changed |= self.resolve_reconcile_scope(&key);
+        }
+        changed
+    }
+
+    fn resolve_reconcile_blocks_for_threads(&mut self, order: u64) -> bool {
+        let origin = self
+            .runtime
+            .server_url()
+            .unwrap_or(DEFAULT_SERVER_URL)
+            .to_owned();
+        let prefix = format!("{origin}|");
+        let scopes: Vec<String> = self
+            .reconcile_kinds
+            .iter()
+            .filter(|(scope, kind)| {
+                matches!(kind, ReconcileKind::Threads) && scope.starts_with(&prefix)
+            })
+            .map(|(scope, _)| scope.clone())
+            .filter(|scope| self.reconcile_order_allows_resolution(scope, order))
+            .collect();
+        let mut changed = false;
+        for scope in scopes {
+            changed |= self.resolve_reconcile_scope(&scope);
+        }
+        changed
+    }
+
+    fn fail_send_values(&mut self, send: ActiveSend, error: BackendError) -> bool {
+        let ambiguous = error.is_ambiguous_write();
+        let recovery_scope = self.recovery_scope_for_send(&send);
+        let mut changed = self.fail_submission(send.submit_id, &recovery_scope, error);
+        if ambiguous {
+            let kind = Self::reconcile_kind_for_send(&send);
+            changed |= self.schedule_reconciliation(&recovery_scope, kind);
+        }
+        changed
+    }
+
+    fn fail_steer_values(&mut self, steer: &ActiveSteer, error: BackendError) -> bool {
+        let ambiguous = error.is_ambiguous_write();
+        let recovery_scope = self.recovery_scope_for_steer(steer);
+        let mut changed = self.fail_submission(steer.submit_id, &recovery_scope, error);
+        if ambiguous {
+            let kind = ReconcileKind::ThreadSnapshot(steer.thread_id.clone());
+            changed |= self.schedule_reconciliation(&recovery_scope, kind);
+        }
+        changed
+    }
+
+    fn apply_reconciliation_reply(
+        &mut self,
+        reconcile: ReconcileRequest,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        match (reconcile.kind, result) {
+            (ReconcileKind::Threads, Ok(BackendReply::Threads(threads))) => {
+                if reconcile.order < self.thread_list_watermark
+                    || !self
+                        .reconcile_order_allows_resolution(&reconcile.scope_key, reconcile.order)
+                {
+                    return true;
+                }
+                let _ = self.apply_threads_response(threads, reconcile.order);
+                let _ = self.resolve_reconcile_scope(&reconcile.scope_key);
+                true
+            }
+            (
+                ReconcileKind::ThreadSnapshot(thread_id),
+                Ok(BackendReply::ThreadSnapshot(snapshot)),
+            ) if snapshot.thread.id == thread_id => {
+                let changed = self.apply_thread_snapshot_metadata(&snapshot, reconcile.order);
+                let stale = self.snapshot_order_is_stale(&thread_id, reconcile.order)
+                    || !self
+                        .reconcile_order_allows_resolution(&reconcile.scope_key, reconcile.order);
+                if stale {
+                    if changed {
+                        let _ = self.sync_draft_persistence();
+                    }
+                    return true;
+                }
+                if let Some(live) = self.turn_state.turn(&thread_id)
+                    && live.final_status_applied()
+                    && !live.stream_failed
+                {
+                    let has_matching_terminal = snapshot
+                        .turns
+                        .iter()
+                        .any(|turn| turn.id == live.turn_id && turn.status != TurnStatus::Running);
+                    if !has_matching_terminal {
+                        if changed {
+                            let _ = self.sync_draft_persistence();
+                        }
+                        return true;
+                    }
+                }
+                self.install_snapshot(snapshot, reconcile.order, false);
+                true
+            }
+            (kind, Ok(_)) => {
+                let stale = match &kind {
+                    ReconcileKind::Threads => reconcile.order < self.thread_list_watermark,
+                    ReconcileKind::ThreadSnapshot(thread_id) => {
+                        self.snapshot_order_is_stale(thread_id, reconcile.order)
+                    }
+                };
+                if self.reconcile_blocked_scopes.contains(&reconcile.scope_key)
+                    && !stale
+                    && self.reconcile_order_allows_resolution(&reconcile.scope_key, reconcile.order)
+                {
+                    let message =
+                        "Could not reconcile server state: unexpected response.".to_owned();
+                    let _ = self.set_send_error(&reconcile.scope_key, message, None);
+                }
+                true
+            }
+            (kind, Err(error)) => {
+                let stale = match &kind {
+                    ReconcileKind::Threads => reconcile.order < self.thread_list_watermark,
+                    ReconcileKind::ThreadSnapshot(thread_id) => {
+                        self.snapshot_order_is_stale(thread_id, reconcile.order)
+                    }
+                };
+                if self.reconcile_blocked_scopes.contains(&reconcile.scope_key)
+                    && !stale
+                    && self.reconcile_order_allows_resolution(&reconcile.scope_key, reconcile.order)
+                {
+                    let message = format!("Could not reconcile server state: {}", error.message);
+                    let _ = self.set_send_error(&reconcile.scope_key, message, None);
+                }
+                true
+            }
+        }
+    }
+
+    /// Starts create-thread and open-turn requests for newly emitted submission intents.
+    pub fn dispatch_pending_sends(&mut self) -> bool {
+        let pending = std::mem::take(&mut self.submit_intents);
+        let mut changed = false;
+        for intent in pending {
+            if self.startup_suppressed {
+                continue;
+            }
+            if self.begin_send(&intent) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Opens queued steering submissions on the worker without touching the prior reader until
+    /// the server accepts the steer.
+    pub fn dispatch_pending_steers(&mut self) -> bool {
+        let pending = std::mem::take(&mut self.steer_intents);
+        let mut changed = false;
+        for intent in pending {
+            if self.startup_suppressed {
+                continue;
+            }
+            if self.begin_steer(&intent) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn begin_steer(&mut self, intent: &SteerIntent) -> bool {
+        let mut changed = self.clear_send_error(&intent.draft_key);
+        if intent.prompt.trim().is_empty() {
+            self.pending_submissions.remove(&intent.submit_id);
+            return changed;
+        }
+        if self.reconcile_blocked_for(&intent.draft_key, Some(&intent.thread_id)) {
+            return changed
+                | self.fail_submission(
+                    intent.submit_id,
+                    &intent.draft_key,
+                    BackendError::new(
+                        "Server state must be reconciled before another steering request.",
+                    ),
+                );
+        }
+        let origin = self
+            .runtime
+            .server_url()
+            .unwrap_or(DEFAULT_SERVER_URL)
+            .to_owned();
+        if origin != intent.server_origin {
+            return changed
+                | self.fail_submission(
+                    intent.submit_id,
+                    &intent.draft_key,
+                    BackendError::new(
+                        "The selected server changed before the steer could be sent.",
+                    ),
+                );
+        }
+        let still_running = self.turn_state.turn(&intent.thread_id).is_some_and(|live| {
+            live.turn_id == intent.expected_turn_id
+                && live.status == TurnStatus::Running
+                && !live.completion_received()
+                && !live.final_status_applied()
+        });
+        if !still_running {
+            return changed
+                | self.fail_submission(
+                    intent.submit_id,
+                    &intent.draft_key,
+                    BackendError::new("The turn is no longer running; steering was not sent."),
+                );
+        }
+        if self.active_sends.values().any(|send| {
+            send.draft_key == intent.draft_key
+                || send.thread_id.as_deref() == Some(intent.thread_id.as_str())
+        }) {
+            return changed
+                | self.fail_submission(
+                    intent.submit_id,
+                    &intent.draft_key,
+                    BackendError::new("A message is already being sent in this conversation."),
+                );
+        }
+        if self
+            .active_steers
+            .values()
+            .any(|active| active.thread_id == intent.thread_id)
+        {
+            return changed
+                | self.fail_submission(
+                    intent.submit_id,
+                    &intent.draft_key,
+                    BackendError::new(
+                        "A steering request is already in flight for this conversation.",
+                    ),
+                );
+        }
+        let start_seq = next_steer_sequence_base(self.runtime.stream_sequence(&intent.thread_id));
+        let client_message_id = new_client_message_id();
+        let request = build_steer_turn_request_from(
+            &client_message_id,
+            &intent.prompt,
+            &intent.expected_turn_id,
+            &intent.model_id,
+            intent.verify,
+        );
+        match self
+            .runtime
+            .request_open_steer(&intent.thread_id, start_seq, request)
+        {
+            Ok(request_id) => {
+                self.active_steers.insert(
+                    request_id,
+                    ActiveSteer {
+                        client_message_id,
+                        submit_id: intent.submit_id,
+                        draft_key: intent.draft_key.clone(),
+                        project_id: intent.project_id.clone(),
+                        thread_id: intent.thread_id.clone(),
+                        expected_turn_id: intent.expected_turn_id.clone(),
+                        prompt: intent.prompt.clone(),
+                        model_id: intent.model_id.clone(),
+                        verify: intent.verify,
+                        start_seq,
+                        navigation_seq: self.navigation_seq,
+                    },
+                );
+            }
+            Err(error) => {
+                changed |= self.fail_submission(
+                    intent.submit_id,
+                    &intent.draft_key,
+                    BackendError::from(error),
+                );
+            }
+        }
+        changed
+    }
+
+    fn begin_send(&mut self, intent: &SubmitIntent) -> bool {
+        let mut changed = self.clear_send_error(&intent.draft_key);
+        if intent.prompt.trim().is_empty() {
+            self.pending_submissions.remove(&intent.submit_id);
+            return changed;
+        }
+        if self.reconcile_blocked_for(&intent.draft_key, intent.thread_id.as_deref()) {
+            return changed
+                | self.fail_submission(
+                    intent.submit_id,
+                    &intent.draft_key,
+                    BackendError::new(
+                        "Server state must be reconciled before sending another message.",
+                    ),
+                );
+        }
+        if self.active_sends.values().any(|send| {
+            send.draft_key == intent.draft_key
+                || (intent.thread_id.is_some() && send.thread_id == intent.thread_id)
+        }) {
+            return changed
+                | self.fail_submission(
+                    intent.submit_id,
+                    &intent.draft_key,
+                    BackendError::new("A message is already being sent in this conversation."),
+                );
+        }
+        let origin = self
+            .runtime
+            .server_url()
+            .unwrap_or(DEFAULT_SERVER_URL)
+            .to_owned();
+        let send = ActiveSend {
+            client_message_id: new_client_message_id(),
+            submit_id: intent.submit_id,
+            draft_key: intent.draft_key.clone(),
+            project_id: intent.project_id.clone(),
+            thread_id: intent.thread_id.clone(),
+            prompt: intent.prompt.clone(),
+            model_id: intent.model_id.clone(),
+            verify: intent.verify,
+            stage: if intent.thread_id.is_some() {
+                SendStage::OpeningTurn
+            } else {
+                SendStage::CreatingThread
+            },
+            navigation_seq: self.navigation_seq,
+        };
+        if origin != intent.server_origin {
+            return self.fail_send_values(
+                send,
+                BackendError::new("The selected server changed before the message could be sent."),
+            );
+        }
+
+        if let Some(thread_id) = intent.thread_id.as_deref() {
+            if self.thread_is_busy(thread_id) {
+                return changed
+                    | self.fail_send_values(
+                        send,
+                        BackendError::new("A turn is already running in this conversation."),
+                    );
+            }
+            let start_seq = self
+                .runtime
+                .stream_sequence(thread_id)
+                .map_or(1, |seq| seq.saturating_add(1));
+            let request = build_start_turn_request_from(&send);
+            match self
+                .runtime
+                .request_open_turn(thread_id, start_seq, request)
+            {
+                Ok(request_id) => {
+                    self.active_sends.insert(request_id, send);
+                }
+                Err(error) => {
+                    changed |= self.fail_send_values(send, BackendError::from(error));
+                }
+            }
+            return changed;
+        }
+
+        let request = build_create_thread_request(intent);
+        match self.runtime.request_create_thread(request) {
+            Ok(request_id) => {
+                self.active_sends.insert(request_id, send);
+            }
+            Err(error) => {
+                changed |= self.fail_send_values(send, BackendError::from(error));
+            }
+        }
+        changed
+    }
+
+    fn thread_is_busy(&self, thread_id: &str) -> bool {
+        self.active_sends
+            .values()
+            .any(|send| send.thread_id.as_deref() == Some(thread_id))
+            || self
+                .active_steers
+                .values()
+                .any(|steer| steer.thread_id == thread_id)
+            || self
+                .steer_intents
+                .iter()
+                .any(|intent| intent.thread_id == thread_id)
+            || self
+                .active_streams
+                .values()
+                .any(|binding| binding.thread_id == thread_id)
+            || self.turn_state.pending_turn(thread_id).is_some()
+            || self.turn_state.turn(thread_id).is_some_and(|turn| {
+                turn.status == TurnStatus::Running && !turn.final_status_applied()
+            })
+            || self
+                .server_running_without_local_stream(thread_id)
+                .is_some()
+    }
+
+    fn maybe_dispatch_completion_refreshes(&mut self) -> bool {
+        let completed: Vec<(String, String)> = self
+            .turn_state
+            .turns()
+            .iter()
+            .filter(|(_, turn)| turn.final_status_applied())
+            .map(|(thread_id, turn)| (thread_id.clone(), turn.turn_id.clone()))
+            .collect();
+        let mut changed = false;
+        for (thread_id, turn_id) in completed {
+            if self
+                .completed_refresh_turns
+                .get(&thread_id)
+                .map(String::as_str)
+                == Some(turn_id.as_str())
+            {
+                continue;
+            }
+            changed |= self.dispatch_snapshot_refresh(&thread_id, &turn_id, true);
+        }
+        changed
+    }
+
+    fn dispatch_snapshot_refresh(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        mark_completed: bool,
+    ) -> bool {
+        if mark_completed {
+            self.completed_refresh_turns
+                .insert(thread_id.to_owned(), turn_id.to_owned());
+        }
+        let order = self.next_order();
+        self.next_refresh_serial = self.next_refresh_serial.wrapping_add(1);
+        let serial = self.next_refresh_serial;
+        self.thread_refresh_serial
+            .insert(thread_id.to_owned(), serial);
+        match self.runtime.request_thread_snapshot(thread_id) {
+            Ok(request_id) => {
+                self.pending_snapshot_refreshes.insert(
+                    request_id,
+                    SnapshotRefresh {
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        serial,
+                        order,
+                    },
+                );
+                false
+            }
+            Err(error) => {
+                let message = BackendError::from(error).message;
+                let scope = self.thread_scope_key(thread_id);
+                let changed = self.set_send_error(&scope, message, Some(turn_id.to_owned()));
+                if self.selected_thread_id.as_deref() == Some(thread_id) {
+                    return changed;
+                }
+                false
+            }
+        }
+    }
+
+    /// Cancels and retires only active stream bindings owned by the exact thread turn.
+    fn retire_turn_streams(&mut self, thread_id: &str, turn_id: &str) -> bool {
+        let stale: Vec<RequestId> = self
+            .active_streams
+            .iter()
+            .filter(|(_, binding)| {
+                binding.thread_id == thread_id && binding.turn_id.as_deref() == Some(turn_id)
+            })
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        let mut changed = false;
+        for request_id in stale {
+            self.active_streams.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+            changed = true;
+        }
+        changed
+    }
+
+    fn apply_thread_snapshot_refresh(
+        &mut self,
+        refresh: SnapshotRefresh,
+        snapshot: ThreadSnapshot,
+    ) -> bool {
+        if snapshot.thread.id != refresh.thread_id {
+            return false;
+        }
+        if self.thread_refresh_serial.get(&refresh.thread_id).copied() != Some(refresh.serial) {
+            return false;
+        }
+        if self.snapshot_order_is_stale(&refresh.thread_id, refresh.order) {
+            return false;
+        }
+        if let Some(live) = self.turn_state.turn(&refresh.thread_id)
+            && live.turn_id != refresh.turn_id
+        {
+            // A newer live turn owns the thread now; this refresh is stale.
+            return false;
+        }
+        let Some(persisted) = snapshot
+            .turns
+            .iter()
+            .find(|turn| turn.id == refresh.turn_id)
+        else {
+            // Delayed snapshot without the completed turn must not erase the live answer.
+            return false;
+        };
+        // EOF finalizes local rendering only. The server may still own this turn.
+        if persisted.status == TurnStatus::Running
+            && !self
+                .turn_state
+                .turn(&refresh.thread_id)
+                .is_some_and(|live| live.stream_failed)
+        {
+            return false;
+        }
+        self.install_snapshot(snapshot, refresh.order, false)
+    }
+
+    fn apply_thread_snapshot_refresh_error(
+        &mut self,
+        refresh: SnapshotRefresh,
+        _error: BackendError,
+    ) -> bool {
+        if self.thread_refresh_serial.get(&refresh.thread_id).copied() != Some(refresh.serial)
+            || self.snapshot_order_is_stale(&refresh.thread_id, refresh.order)
+        {
+            return false;
+        }
+        // Keep the completed live answer visible; a later selection still reloads the snapshot.
+        false
     }
 
     fn sync_turn_thread_flags(&mut self) {
@@ -534,20 +2437,42 @@ impl AppState {
         pending: Option<&PendingRequest>,
         snapshot: ThreadSnapshot,
     ) -> bool {
-        let thread_id = snapshot.thread.id.as_str();
+        let thread_id = snapshot.thread.id.clone();
+        let request_order = pending.map_or(0, |item| item.dispatch_order);
+        let mut changed = false;
+        if pending.is_some_and(|item| {
+            item.kind == ResourceKind::ThreadSnapshot
+                && item.thread_id.as_deref() == Some(thread_id.as_str())
+        }) {
+            changed |= self.apply_thread_snapshot_metadata(&snapshot, request_order);
+            if changed {
+                changed |= self.sync_draft_persistence();
+            }
+        }
         let accepted = pending.is_some_and(|item| {
             item.kind == ResourceKind::ThreadSnapshot
-                && item.thread_id.as_deref() == Some(thread_id)
+                && item.thread_id.as_deref() == Some(thread_id.as_str())
                 && item.snapshot_token == self.thread_selection_seq
-        }) && self.selected_thread_id.as_deref() == Some(thread_id);
+        }) && self.selected_thread_id.as_deref() == Some(thread_id.as_str());
         if !accepted {
-            return false;
+            return changed;
         }
-        let changed = self.selected_snapshot.as_ref() != Some(&snapshot)
-            || self.snapshot_status != LoadState::Ready;
-        self.selected_snapshot = Some(snapshot);
-        self.snapshot_status = LoadState::Ready;
-        changed
+        if self.snapshot_order_is_stale(&thread_id, request_order) {
+            // An older selection snapshot cannot replace a newer reconciled snapshot.
+            return changed;
+        }
+        if let Some(live) = self.turn_state.turn(&thread_id)
+            && live.completion_received()
+            && !live.stream_failed
+            && snapshot
+                .turns
+                .iter()
+                .any(|turn| turn.id == live.turn_id && turn.status == TurnStatus::Running)
+        {
+            // A stale running snapshot cannot replace a newer terminal live turn.
+            return changed;
+        }
+        changed | self.install_snapshot(snapshot, request_order, true)
     }
 
     fn apply_snapshot_error(
@@ -555,12 +2480,18 @@ impl AppState {
         pending: Option<&PendingRequest>,
         error: BackendError,
     ) -> bool {
-        let accepted = pending.is_some_and(|item| {
-            item.kind == ResourceKind::ThreadSnapshot
-                && item.thread_id.as_deref() == self.selected_thread_id.as_deref()
-                && item.snapshot_token == self.thread_selection_seq
-        });
+        let Some(item) = pending else {
+            return false;
+        };
+        let accepted = item.kind == ResourceKind::ThreadSnapshot
+            && item.thread_id.as_deref() == self.selected_thread_id.as_deref()
+            && item.snapshot_token == self.thread_selection_seq;
         if !accepted {
+            return false;
+        }
+        if let Some(thread_id) = item.thread_id.as_deref()
+            && self.snapshot_order_is_stale(thread_id, item.dispatch_order)
+        {
             return false;
         }
         let next_status = LoadState::Failed(error);
@@ -608,44 +2539,939 @@ impl AppState {
         crate::views::timeline::scroll_key_for_scope(&self.timeline_scope())
     }
 
+    fn effective_incognito_scope(&self, key: &str) -> bool {
+        self.local_incognito_scopes.contains(key) || self.server_incognito_scopes.contains(key)
+    }
+
+    fn refresh_effective_incognito(&mut self, key: &str) -> bool {
+        if self.effective_incognito_scope(key) {
+            self.incognito_scopes.insert(key.to_owned())
+        } else {
+            self.incognito_scopes.remove(key)
+        }
+    }
+
+    fn scope_is_thread_key(key: &str) -> bool {
+        key.split_once('|')
+            .is_some_and(|(_, rest)| rest.starts_with("thread:"))
+    }
+
+    fn scope_is_unresolved(&self, key: &str) -> bool {
+        self.unresolved_thread_scopes.contains(key)
+            || (Self::scope_is_thread_key(key)
+                && !self.effective_incognito_scope(key)
+                && !matches!(
+                    self.thread_memory_modes.get(key),
+                    Some((ThreadMemoryMode::Full | ThreadMemoryMode::ReadOnly, _))
+                ))
+    }
+
+    fn scope_persistence_allowed(&self, key: &str) -> bool {
+        !self.effective_incognito_scope(key) && !self.scope_is_unresolved(key)
+    }
+
+    fn remove_loaded_incognito_draft(&mut self, key: &str) -> bool {
+        if self.session_draft_scopes.contains(key) {
+            return false;
+        }
+        let mut changed = self.scoped_drafts.remove(key).is_some();
+        if self.draft_key() == key && !self.draft.text.is_empty() {
+            self.draft.replace_text("");
+            changed = true;
+        }
+        changed
+    }
+
+    fn record_thread_memory_mode(
+        &mut self,
+        key: &str,
+        mode: ThreadMemoryMode,
+        order: u64,
+        resolved: bool,
+    ) -> bool {
+        if let Some((_, existing_order)) = self.thread_memory_modes.get(key)
+            && order < *existing_order
+        {
+            return false;
+        }
+        let mut changed = false;
+        let previous = self
+            .thread_memory_modes
+            .insert(key.to_owned(), (mode, order));
+        if previous.map(|(mode, _)| mode) != Some(mode) {
+            changed = true;
+        }
+        if mode == ThreadMemoryMode::Incognito {
+            if self.server_incognito_scopes.insert(key.to_owned()) {
+                changed = true;
+            }
+            changed |= self.remove_loaded_incognito_draft(key);
+        } else if self.server_incognito_scopes.remove(key) {
+            changed = true;
+        }
+        if resolved && self.unresolved_thread_scopes.remove(key) {
+            changed = true;
+        }
+        if self.refresh_effective_incognito(key) {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Applies server-provided thread memory modes to draft persistence. Incognito thread scopes
+    /// are memory-only and any persisted copy is removed; unknown scopes stay fail-closed until a
+    /// snapshot resolves their mode. Explicit local protection is tracked separately.
+    fn apply_thread_incognito_metadata(
+        &mut self,
+        threads: &[ThreadSummary],
+        order: u64,
+        resolved: bool,
+    ) -> bool {
+        let origin = self
+            .runtime
+            .server_url()
+            .unwrap_or(DEFAULT_SERVER_URL)
+            .to_owned();
+        let mut changed = false;
+        for thread in threads {
+            let key = draft_key_for(&origin, Some(&thread.id), thread.project_id.as_deref());
+            changed |= self.record_thread_memory_mode(&key, thread.memory_mode, order, resolved);
+        }
+        changed
+    }
+
+    fn apply_thread_snapshot_metadata(&mut self, snapshot: &ThreadSnapshot, order: u64) -> bool {
+        self.apply_thread_incognito_metadata(std::slice::from_ref(&snapshot.thread), order, true)
+    }
+
+    /// Resolves a selected thread's memory mode from an already-ready snapshot when tests or
+    /// callers install snapshots directly; production snapshot application already records it.
+    /// Reads only the thread header/mode and never clones the conversation snapshot.
+    fn observe_selected_thread_metadata(&mut self) -> bool {
+        let Some(thread_id) = self.selected_thread_id.as_deref() else {
+            return false;
+        };
+        if self.snapshot_status != LoadState::Ready {
+            return false;
+        }
+        let Some(mode) = self
+            .selected_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+            .map(|snapshot| snapshot.thread.memory_mode)
+        else {
+            return false;
+        };
+        let key = draft_key_for(
+            self.runtime.server_url().unwrap_or(DEFAULT_SERVER_URL),
+            Some(thread_id),
+            None,
+        );
+        let needs_resolution = self.unresolved_thread_scopes.contains(&key)
+            || !self.thread_memory_modes.contains_key(&key);
+        if !needs_resolution {
+            return false;
+        }
+        let snapshot_order = self.selected_snapshot_order;
+        if let Some((existing_mode, existing_order)) = self.thread_memory_modes.get(&key).copied()
+            && existing_order > snapshot_order
+        {
+            if existing_mode != mode {
+                // Newer server metadata already won; observing an older installed snapshot cannot
+                // assign itself a new order and override it.
+                return false;
+            }
+            let mut changed = self.unresolved_thread_scopes.remove(&key);
+            if mode == ThreadMemoryMode::Incognito {
+                changed |= self.remove_loaded_incognito_draft(&key);
+            }
+            return changed;
+        }
+        self.record_thread_memory_mode(&key, mode, snapshot_order, true)
+    }
+
+    fn record_turn_terminals(&mut self) {
+        let terminal: Vec<(String, String)> = self
+            .turn_state
+            .turns()
+            .iter()
+            .filter(|(_, turn)| turn.final_status_applied())
+            .map(|(thread_id, turn)| (thread_id.clone(), turn.turn_id.clone()))
+            .collect();
+        for (thread_id, turn_id) in terminal {
+            let already = self
+                .turn_terminal_orders
+                .get(&thread_id)
+                .is_some_and(|(recorded, _)| *recorded == turn_id);
+            if !already {
+                let order = self.next_order();
+                self.turn_terminal_orders
+                    .insert(thread_id, (turn_id, order));
+            }
+        }
+    }
+
+    fn sync_visible_diagnostics(&mut self) -> bool {
+        let key = self.draft_key();
+        let next_send = self.send_errors.get(&key).map(|item| item.message.clone());
+        let next_stop = self.stop_errors.get(&key).and_then(|item| {
+            let current = match (item.turn_id.as_deref(), self.selected_thread_id.as_deref()) {
+                (Some(turn_id), Some(thread_id)) => self
+                    .turn_state
+                    .turn(thread_id)
+                    .is_some_and(|live| live.turn_id == turn_id && !live.final_status_applied()),
+                (None, _) => true,
+                _ => false,
+            };
+            current.then(|| item.message.clone())
+        });
+        let mut changed = false;
+        if self.send_error != next_send {
+            self.send_error = next_send;
+            changed = true;
+        }
+        if self.stop_error != next_stop {
+            self.stop_error = next_stop;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Reconciles window visibility with the turn schedulers: hidden windows flush buffered
+    /// prose/tool output immediately and stop arming idle timers; restored windows resume pacing.
+    pub fn set_window_visible(&mut self, visible: bool) -> bool {
+        let mut changed = self.turn_state.set_hidden(!visible);
+        self.record_turn_terminals();
+        if changed {
+            self.sync_turn_thread_flags();
+            changed |= self.prune_settled_approval_decisions();
+        }
+        changed |= self.sync_visible_diagnostics();
+        changed
+    }
+
     fn transition_scope(&mut self, old_scope: String, new_scope: String) {
         if old_scope == new_scope {
             return;
         }
-        self.scoped_drafts
-            .insert(old_scope, self.draft.text.clone());
-        let next = self.scoped_drafts.remove(&new_scope).unwrap_or_default();
-        if self.draft.text != next {
-            self.draft.replace_text(next);
+        if self.draft.text.is_empty() {
+            self.scoped_drafts.remove(&old_scope);
+            self.session_draft_scopes.remove(&old_scope);
+        } else {
+            self.scoped_drafts
+                .insert(old_scope, self.draft.text.clone());
         }
+        let next = self.scoped_drafts.remove(&new_scope).unwrap_or_default();
+        // Always replace on a real scope change, even when both scopes hold identical text, so
+        // TextEdit undo history and IME composition cannot leak across draft scopes.
+        self.draft.replace_text(next);
         self.draft.focused = false;
         self.timeline_scroll.mark_scope_entered(&new_scope);
+        self.sync_draft_persistence();
+    }
+
+    /// Records the active composer text under its server/conversation or project scope.
+    pub fn record_active_draft(&mut self) {
+        let key = self.draft_key();
+        if self.draft.text.is_empty() {
+            self.scoped_drafts.remove(&key);
+            self.session_draft_scopes.remove(&key);
+        } else {
+            self.scoped_drafts
+                .insert(key.clone(), self.draft.text.clone());
+            self.session_draft_scopes.insert(key);
+        }
+    }
+
+    /// Compacted persisted view of every allowed scope, including the active composer. Thread
+    /// scopes whose memory mode is unresolved or protected fail closed; previously persisted
+    /// copies are preserved only while unresolved so metadata changes never write new text.
+    pub fn persisted_draft_map(&self) -> DraftMap {
+        let baseline = self.draft_store.scheduled_snapshot();
+        let mut map = DraftMap::new();
+        for (key, value) in &self.scoped_drafts {
+            if value.trim().is_empty() {
+                continue;
+            }
+            if self.scope_persistence_allowed(key) {
+                map.insert(key.clone(), value.clone());
+            } else if !self.effective_incognito_scope(key)
+                && self.scope_is_unresolved(key)
+                && let Some(old) = baseline.get(key)
+            {
+                map.insert(key.clone(), old.clone());
+            }
+        }
+        let active_key = self.draft_key();
+        if self.draft.text.trim().is_empty() {
+            map.remove(&active_key);
+        } else if self.scope_persistence_allowed(&active_key) {
+            map.insert(active_key, self.draft.text.clone());
+        } else {
+            map.remove(&active_key);
+            if !self.effective_incognito_scope(&active_key)
+                && self.scope_is_unresolved(&active_key)
+                && let Some(old) = baseline.get(&active_key)
+            {
+                map.insert(active_key, old.clone());
+            }
+        }
+        map
+    }
+
+    /// Queues an off-thread draft save if the persisted map changed.
+    pub fn sync_draft_persistence(&mut self) -> bool {
+        let observed = self.observe_selected_thread_metadata();
+        let desired = self.persisted_draft_map();
+        let queued = self.draft_store.queue_save(desired);
+        observed || queued
+    }
+
+    /// Called by the composer after user edits (typing, newline, paste, IME commit).
+    pub fn on_draft_edited(&mut self) {
+        self.record_active_draft();
+        self.sync_draft_persistence();
+    }
+
+    /// Replaces the active draft programmatically (for example a starter prompt) and persists it.
+    pub fn set_draft_text(&mut self, text: impl Into<String>) {
+        self.draft.replace_text(text);
+        self.on_draft_edited();
+    }
+
+    /// Attaches scoped draft persistence, loading existing entries before the first frame.
+    pub fn attach_draft_repository(&mut self, repository: Arc<dyn DraftRepository>) -> bool {
+        let loaded = repository.load();
+        let baseline = crate::drafts::compact_drafts(loaded.clone());
+        self.draft_store.attach(repository, baseline);
+        for (key, value) in loaded {
+            if value.trim().is_empty() {
+                continue;
+            }
+            self.scoped_drafts.entry(key).or_insert(value);
+        }
+        let active_key = self.draft_key();
+        let mut changed = false;
+        if self.draft.text.is_empty()
+            && let Some(text) = self.scoped_drafts.get(&active_key).cloned()
+        {
+            self.draft.replace_text(text);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Keeps the active scope's draft in memory only when `incognito` is true, removing any
+    /// previously persisted copy without letting server metadata override explicit protection.
+    pub fn set_draft_incognito(&mut self, incognito: bool) -> bool {
+        let key = self.draft_key();
+        let local_changed = if incognito {
+            self.local_incognito_scopes.insert(key.clone())
+        } else {
+            self.local_incognito_scopes.remove(&key)
+        };
+        let effective_changed = self.refresh_effective_incognito(&key);
+        if local_changed || effective_changed {
+            self.sync_draft_persistence();
+        }
+        local_changed || effective_changed
+    }
+
+    pub fn is_draft_incognito(&self) -> bool {
+        self.effective_incognito_scope(&self.draft_key())
+    }
+
+    /// Whether a thread currently has a live stream, pending accepted turn or running turn.
+    pub fn is_thread_streaming(&self, thread_id: &str) -> bool {
+        self.active_streams
+            .values()
+            .any(|binding| binding.thread_id == thread_id)
+            || self.turn_state.pending_turn(thread_id).is_some()
+            || self.turn_state.turn(thread_id).is_some_and(|live| {
+                live.status == TurnStatus::Running && !live.final_status_applied()
+            })
+    }
+
+    pub fn is_selected_streaming(&self) -> bool {
+        self.selected_thread_id
+            .as_deref()
+            .is_some_and(|thread_id| self.is_thread_streaming(thread_id))
+    }
+
+    fn active_turn_target(&self, thread_id: &str) -> Option<String> {
+        let live = self.turn_state.turn(thread_id)?;
+        if live.status == TurnStatus::Running
+            && !live.completion_received()
+            && !live.final_status_applied()
+            && !live.turn_id.is_empty()
+        {
+            Some(live.turn_id.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Actual active server turn ID for steering the selected conversation, if available.
+    pub fn steer_target(&self) -> Option<(String, String)> {
+        let thread_id = self.selected_thread_id.clone()?;
+        let turn_id = self.active_turn_target(&thread_id)?;
+        Some((thread_id, turn_id))
+    }
+
+    /// Actual active server turn ID for stopping the selected conversation, if available.
+    pub fn stop_target_for_selected(&self) -> Option<(String, String)> {
+        self.steer_target()
+    }
+
+    pub fn steer_in_flight_for_selected(&self) -> bool {
+        let Some(thread_id) = self.selected_thread_id.as_deref() else {
+            return false;
+        };
+        self.active_steers
+            .values()
+            .any(|steer| steer.thread_id == thread_id)
+            || self
+                .steer_intents
+                .iter()
+                .any(|intent| intent.thread_id == thread_id)
+    }
+
+    /// True while a create-thread, open-turn or steer submission is pending for the selected
+    /// draft scope or conversation.
+    pub fn submission_busy_for_selected(&self) -> bool {
+        let scope = self.draft_key();
+        let selected = self.selected_thread_id.as_deref();
+        self.active_sends.values().any(|send| {
+            send.draft_key == scope
+                || selected.is_some_and(|thread_id| send.thread_id.as_deref() == Some(thread_id))
+        }) || self.submit_intents.iter().any(|intent| {
+            intent.draft_key == scope
+                || (selected.is_some() && intent.thread_id.as_deref() == selected)
+        }) || self
+            .pending_submissions
+            .values()
+            .any(|pending| pending.draft_key == scope)
+            || self.steer_in_flight_for_selected()
+            || selected.is_some_and(|thread_id| {
+                self.server_running_without_local_stream(thread_id)
+                    .is_some()
+            })
+    }
+
+    /// True while the selected draft scope must reconcile an ambiguous write before retrying.
+    pub fn is_reconcile_blocked_for_selected(&self) -> bool {
+        self.reconcile_blocked_for(&self.draft_key(), self.selected_thread_id.as_deref())
+    }
+
+    /// True while the selected active turn has an interrupt request in flight or accepted.
+    pub fn is_stopping_selected(&self) -> bool {
+        let Some(thread_id) = self.selected_thread_id.as_deref() else {
+            return false;
+        };
+        let Some(turn_id) = self.active_turn_target(thread_id) else {
+            return false;
+        };
+        self.requested_interrupts
+            .get(thread_id)
+            .is_some_and(|requested| *requested == turn_id)
+            || self
+                .pending_interrupts
+                .values()
+                .any(|target| target.thread_id == thread_id && target.turn_id == turn_id)
+    }
+
+    pub fn toggle_verify(&mut self) -> bool {
+        self.verify = !self.verify;
+        true
+    }
+
+    /// Whether the composer may submit: non-empty trimmed text and no active IME preedit.
+    pub fn can_submit_composer(&self) -> bool {
+        !self.draft.is_composing() && !self.draft.text.trim().is_empty()
+    }
+
+    /// Emits one submit intent with the selected model and Verify setting. While the selected
+    /// conversation is streaming with an actual active turn ID, emits a steering intent instead.
+    /// Duplicate submits stay blocked while a create/open/steer request is pending; newer edits
+    /// remain allowed in the draft until a matching acknowledgement clears unchanged text.
+    pub fn submit_composer(&mut self) -> bool {
+        if !self.can_submit_composer()
+            || self.submission_busy_for_selected()
+            || self.is_reconcile_blocked_for_selected()
+        {
+            return false;
+        }
+        if self.is_selected_streaming() {
+            return self.submit_steer();
+        }
+        let prompt = self.draft.text.trim().to_owned();
+        self.record_active_draft();
+        self.sync_draft_persistence();
+        self.next_submit_id = self.next_submit_id.saturating_add(1);
+        let submit_id = self.next_submit_id;
+        let draft_key = self.draft_key();
+        let intent = SubmitIntent {
+            submit_id,
+            server_origin: self
+                .runtime
+                .server_url()
+                .unwrap_or(DEFAULT_SERVER_URL)
+                .to_owned(),
+            draft_key: draft_key.clone(),
+            thread_id: self.selected_thread_id.clone(),
+            project_id: self.selected_project_id.clone(),
+            prompt: prompt.clone(),
+            model_id: self.selected_model_request_id(),
+            verify: self.verify,
+            incognito: self.is_draft_incognito(),
+        };
+        self.last_submit_intent = Some(intent.clone());
+        self.submit_intents.push(intent);
+        self.pending_submissions
+            .retain(|_, pending| pending.draft_key != draft_key);
+        self.pending_submissions.insert(
+            submit_id,
+            PendingSubmission {
+                submit_id,
+                draft_key,
+                prompt,
+            },
+        );
+        true
+    }
+
+    fn submit_steer(&mut self) -> bool {
+        let Some((thread_id, expected_turn_id)) = self.steer_target() else {
+            return false;
+        };
+        if self.steer_in_flight_for_selected()
+            || self.submission_busy_for_selected()
+            || self.is_reconcile_blocked_for_selected()
+        {
+            return false;
+        }
+        let prompt = self.draft.text.trim().to_owned();
+        self.record_active_draft();
+        self.sync_draft_persistence();
+        self.next_submit_id = self.next_submit_id.saturating_add(1);
+        let submit_id = self.next_submit_id;
+        let draft_key = self.draft_key();
+        let intent = SteerIntent {
+            submit_id,
+            server_origin: self
+                .runtime
+                .server_url()
+                .unwrap_or(DEFAULT_SERVER_URL)
+                .to_owned(),
+            draft_key: draft_key.clone(),
+            thread_id,
+            expected_turn_id,
+            project_id: self.selected_project_id.clone(),
+            prompt: prompt.clone(),
+            model_id: self.selected_model_request_id(),
+            verify: self.verify,
+            incognito: self.is_draft_incognito(),
+        };
+        self.last_steer_intent = Some(intent.clone());
+        self.steer_intents.push(intent);
+        self.pending_submissions
+            .retain(|_, pending| pending.draft_key != draft_key);
+        self.pending_submissions.insert(
+            submit_id,
+            PendingSubmission {
+                submit_id,
+                draft_key,
+                prompt,
+            },
+        );
+        true
+    }
+
+    /// Requests a targeted stop for the selected conversation's actual active turn ID.
+    /// Repeat presses while the request is in flight or already accepted are ignored.
+    pub fn request_stop_selected(&mut self) -> bool {
+        let Some((thread_id, turn_id)) = self.stop_target_for_selected() else {
+            return false;
+        };
+        if self.is_stopping_selected() {
+            return false;
+        }
+        let request = InterruptTurnRequest {
+            turn_id: Some(turn_id.clone()),
+        };
+        let scope = self.thread_scope_key(&thread_id);
+        let mut changed = if self.stop_errors.remove(&scope).is_some() {
+            self.sync_visible_diagnostics() || true
+        } else {
+            false
+        };
+        match self.runtime.request_interrupt_turn(&thread_id, request) {
+            Ok(request_id) => {
+                self.pending_interrupts.insert(
+                    request_id,
+                    InterruptTarget {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                    },
+                );
+                self.requested_interrupts.insert(thread_id, turn_id);
+                changed = true;
+            }
+            Err(error) => {
+                let message = BackendError::from(error).message;
+                changed |= self.report_stop_error(
+                    &InterruptTarget {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                    },
+                    &message,
+                );
+            }
+        }
+        changed
+    }
+
+    fn apply_interrupt_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_interrupts.remove(&request_id) else {
+            return false;
+        };
+        self.runtime.take_request(request_id);
+        self.runtime.record_applied();
+        let mut changed = false;
+        let live_matches = self
+            .turn_state
+            .turn(&target.thread_id)
+            .is_some_and(|live| live.turn_id == target.turn_id);
+        let clear_requested = |this: &mut Self| {
+            if this
+                .requested_interrupts
+                .get(&target.thread_id)
+                .is_some_and(|requested| *requested == target.turn_id)
+            {
+                this.requested_interrupts.remove(&target.thread_id);
+                return true;
+            }
+            false
+        };
+        match result {
+            Ok(BackendReply::TurnInterrupted {
+                thread_id,
+                interrupted,
+            }) if thread_id == target.thread_id => {
+                if interrupted {
+                    let scope = self.thread_scope_key(&target.thread_id);
+                    if self.stop_errors.remove(&scope).is_some() {
+                        changed = true;
+                    }
+                    if live_matches {
+                        if self.requested_interrupts.get(&target.thread_id) != Some(&target.turn_id)
+                        {
+                            self.requested_interrupts
+                                .insert(target.thread_id.clone(), target.turn_id.clone());
+                            changed = true;
+                        }
+                    } else {
+                        changed |= clear_requested(self);
+                    }
+                } else {
+                    changed |= clear_requested(self);
+                    if live_matches {
+                        let still_running =
+                            self.turn_state.turn(&target.thread_id).is_some_and(|live| {
+                                live.turn_id == target.turn_id
+                                    && !live.completion_received()
+                                    && !live.final_status_applied()
+                            });
+                        if still_running {
+                            changed |= self.dispatch_snapshot_refresh(
+                                &target.thread_id,
+                                &target.turn_id,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(_) => {
+                changed |= clear_requested(self);
+                if live_matches {
+                    changed |= self
+                        .report_stop_error(&target, "Unexpected reply while stopping the turn.");
+                }
+            }
+            Err(error) => {
+                changed |= clear_requested(self);
+                if live_matches
+                    && !self
+                        .turn_state
+                        .turn(&target.thread_id)
+                        .is_some_and(|live| live.final_status_applied())
+                {
+                    changed |= self.report_stop_error(&target, &error.message);
+                }
+            }
+        }
+        changed
+    }
+
+    fn report_stop_error(&mut self, target: &InterruptTarget, message: &str) -> bool {
+        let scope = self.thread_scope_key(&target.thread_id);
+        let diagnostic = ScopedDiagnostic {
+            message: message.to_owned(),
+            turn_id: Some(target.turn_id.clone()),
+        };
+        let map_changed = self.stop_errors.get(&scope) != Some(&diagnostic);
+        if map_changed {
+            self.stop_errors.insert(scope, diagnostic);
+        }
+        self.sync_visible_diagnostics() || map_changed
+    }
+
+    /// True while a decision for this thread/approval has an active worker request.
+    pub fn approval_decision_in_flight(&self, thread_id: &str, approval_id: &str) -> bool {
+        self.pending_approval_decisions
+            .values()
+            .any(|target| target.thread_id == thread_id && target.approval_id == approval_id)
+    }
+
+    /// Retires tracked in-flight decision requests once the live approval resolved, expired or
+    /// ended. Late worker replies are then ignored by the active-request guard.
+    fn prune_settled_approval_decisions(&mut self) -> bool {
+        let stale: Vec<RequestId> = self
+            .pending_approval_decisions
+            .iter()
+            .filter(
+                |(_, target)| match self.turn_state.turn(&target.thread_id) {
+                    Some(live) => {
+                        !live.has_pending_approval(&target.approval_id)
+                            && !live.is_approval_resolving(&target.approval_id)
+                    }
+                    None => true,
+                },
+            )
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        let changed = !stale.is_empty();
+        for request_id in stale {
+            self.pending_approval_decisions.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        changed
+    }
+
+    /// Sends one pending approval's decision to the existing approval endpoint on the worker.
+    /// Repeat or stale decisions are ignored while the approval is resolving or no longer pending.
+    pub fn resolve_approval(
+        &mut self,
+        thread_id: &str,
+        approval_id: &str,
+        decision: ToolApprovalDecision,
+    ) -> bool {
+        let Some(live) = self.turn_state.turn(thread_id) else {
+            return false;
+        };
+        if !live.has_pending_approval(approval_id)
+            || live.is_approval_resolving(approval_id)
+            || self.approval_decision_in_flight(thread_id, approval_id)
+        {
+            return false;
+        }
+        let request = ResolveToolApprovalRequest { decision };
+        match self
+            .runtime
+            .request_resolve_tool_approval(thread_id, approval_id, request)
+        {
+            Ok(request_id) => {
+                self.pending_approval_decisions.insert(
+                    request_id,
+                    ApprovalDecisionTarget {
+                        thread_id: thread_id.to_owned(),
+                        approval_id: approval_id.to_owned(),
+                        decision,
+                    },
+                );
+                let changed = self
+                    .turn_state
+                    .begin_approval_resolution(thread_id, approval_id);
+                self.sync_turn_thread_flags();
+                changed
+            }
+            Err(error) => {
+                let message = BackendError::from(error).message;
+                let changed = self.turn_state.fail_approval_resolution(
+                    thread_id,
+                    approval_id,
+                    message,
+                    false,
+                );
+                self.sync_turn_thread_flags();
+                changed
+            }
+        }
+    }
+
+    fn apply_approval_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_approval_decisions.remove(&request_id) else {
+            return false;
+        };
+        self.runtime.take_request(request_id);
+        self.runtime.record_applied();
+        let changed = match result {
+            Ok(BackendReply::ToolApprovalResolved {
+                thread_id,
+                approval_id,
+                resolved,
+            }) if thread_id == target.thread_id && approval_id == target.approval_id => {
+                if resolved {
+                    self.turn_state
+                        .complete_approval_resolution(&target.thread_id, &target.approval_id)
+                } else {
+                    self.turn_state.fail_approval_resolution(
+                        &target.thread_id,
+                        &target.approval_id,
+                        "The approval is no longer pending on the server.".to_owned(),
+                        true,
+                    )
+                }
+            }
+            Ok(BackendReply::ToolApprovalResolved { .. }) => {
+                self.turn_state.fail_approval_resolution(
+                    &target.thread_id,
+                    &target.approval_id,
+                    "The server resolved a different approval request.".to_owned(),
+                    false,
+                )
+            }
+            Ok(_) => self.turn_state.fail_approval_resolution(
+                &target.thread_id,
+                &target.approval_id,
+                "Unexpected reply while resolving a tool approval.".to_owned(),
+                false,
+            ),
+            Err(error) => {
+                let expired = error.is_http_status(404);
+                self.turn_state.fail_approval_resolution(
+                    &target.thread_id,
+                    &target.approval_id,
+                    error.message,
+                    expired,
+                )
+            }
+        };
+        if changed {
+            self.sync_turn_thread_flags();
+        }
+        changed
+    }
+
+    /// Restores a submitted prompt after a stream fails before its first turn event binds,
+    /// only when the draft scope has no newer edit.
+    fn restore_submitted_prompt(&mut self, binding: &StreamBinding) -> bool {
+        let active_key = self.draft_key();
+        let current = if active_key == binding.draft_key {
+            self.draft.text.trim().to_owned()
+        } else {
+            self.scoped_drafts
+                .get(&binding.draft_key)
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_default()
+        };
+        if !current.is_empty() {
+            return false;
+        }
+        if active_key == binding.draft_key {
+            self.draft.replace_text(binding.prompt.clone());
+            self.record_active_draft();
+        } else {
+            self.scoped_drafts
+                .insert(binding.draft_key.clone(), binding.prompt.clone());
+            self.session_draft_scopes.insert(binding.draft_key.clone());
+        }
+        self.sync_draft_persistence();
+        true
+    }
+
+    /// Acknowledges an accepted submission by its ID. Only a matching pending submission whose
+    /// draft scope still holds the sent prompt is cleared; newer edits and stale acks are kept.
+    pub fn acknowledge_submission(&mut self, submit_id: u64) -> bool {
+        let Some(pending) = self.pending_submissions.remove(&submit_id) else {
+            return false;
+        };
+        let active_key = self.draft_key();
+        let current = if active_key == pending.draft_key {
+            Some(self.draft.text.clone())
+        } else {
+            self.scoped_drafts.get(&pending.draft_key).cloned()
+        };
+        let matches = current
+            .as_deref()
+            .is_some_and(|text| !text.is_empty() && text.trim() == pending.prompt.trim());
+        if !matches {
+            return false;
+        }
+        if active_key == pending.draft_key {
+            self.draft.replace_text("");
+        }
+        self.scoped_drafts.remove(&pending.draft_key);
+        self.session_draft_scopes.remove(&pending.draft_key);
+        self.sync_draft_persistence();
+        true
+    }
+
+    /// Applies a direct draft-save acknowledgement (the poll hook applies queued ones).
+    pub fn apply_draft_ack(&mut self, ack: DraftAck) -> bool {
+        self.draft_store.apply_ack(ack)
+    }
+
+    fn apply_draft_acks(&mut self) -> bool {
+        let acks = self.draft_store.take_acks();
+        let mut changed = false;
+        for ack in acks {
+            if self.draft_store.apply_ack(ack) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Filters the sidebar by project (`None` shows all threads) without mutating any thread.
     pub fn select_project(&mut self, project_id: Option<String>) -> bool {
         let old_scope = self.draft_key();
-        let changed = self.selected_project_id != project_id;
+        self.navigation_seq = self.navigation_seq.wrapping_add(1);
+        let mut changed = self.selected_project_id != project_id;
         self.selected_project_id = project_id;
         if changed {
             let new_scope = self.draft_key();
             self.transition_scope(old_scope, new_scope);
         }
+        changed |= self.sync_visible_diagnostics();
         changed
     }
 
     /// Starts a local empty chat. No server thread is created until the first send.
     pub fn start_new_chat(&mut self) -> bool {
         let old_scope = self.draft_key();
-        let changed = self.selected_thread_id.is_some()
+        self.navigation_seq = self.navigation_seq.wrapping_add(1);
+        let mut changed = self.selected_thread_id.is_some()
             || self.selected_snapshot.is_some()
             || self.snapshot_status != LoadState::Idle;
         self.selected_thread_id = None;
         self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
         self.selected_snapshot = None;
+        self.selected_snapshot_order = 0;
         self.snapshot_status = LoadState::Idle;
         let new_scope = self.draft_key();
         self.transition_scope(old_scope, new_scope);
+        changed |= self.sync_visible_diagnostics();
         changed
     }
 
@@ -653,25 +3479,49 @@ impl AppState {
     /// snapshot fetch while preserving the current project filter and draft scope.
     pub fn select_thread(&mut self, thread_id: &str) -> bool {
         let old_scope = self.draft_key();
+        self.navigation_seq = self.navigation_seq.wrapping_add(1);
         let same_thread = self.selected_thread_id.as_deref() == Some(thread_id);
+        // The editor still belongs to old_scope. Clean the destination's stored
+        // incognito copy before changing the identity of the active editor.
+        let known_thread = self
+            .threads
+            .as_ref()
+            .and_then(|threads| threads.iter().find(|thread| thread.id == thread_id))
+            .cloned()
+            .or_else(|| {
+                self.selected_snapshot
+                    .as_ref()
+                    .filter(|snapshot| snapshot.thread.id == thread_id)
+                    .map(|snapshot| snapshot.thread.clone())
+            });
+        if let Some(summary) = known_thread {
+            let order = self.thread_orders.get(thread_id).copied().unwrap_or(0);
+            let _ =
+                self.apply_thread_incognito_metadata(std::slice::from_ref(&summary), order, false);
+        }
         self.selected_thread_id = Some(thread_id.to_owned());
         self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
         if !same_thread {
             self.selected_snapshot = None;
+            self.selected_snapshot_order = 0;
         }
-        self.dispatch_thread_snapshot(thread_id);
         let new_scope = self.draft_key();
+        self.unresolved_thread_scopes.insert(new_scope.clone());
+        self.dispatch_thread_snapshot(thread_id);
         self.transition_scope(old_scope, new_scope);
+        let _ = self.sync_visible_diagnostics();
         true
     }
 
     fn dispatch_thread_snapshot(&mut self, thread_id: &str) {
+        let dispatch_order = self.next_order();
         self.snapshot_status = LoadState::Loading;
         let pending = PendingRequest {
             kind: ResourceKind::ThreadSnapshot,
             selection_seq: self.selection_seq,
             thread_id: Some(thread_id.to_owned()),
             snapshot_token: self.thread_selection_seq,
+            dispatch_order,
         };
         match self.runtime.request_thread_snapshot(thread_id) {
             Ok(request_id) => {
@@ -726,17 +3576,164 @@ impl AppState {
         true
     }
 
-    /// Advances the connection generation, retires previous pending work and re-issues the four
-    /// startup requests independently.
+    /// The old worker wakes us after its write returns. Only reads dispatched
+    /// beyond this point can resolve that scope, including on repeated reconnects.
+    fn resume_retired_writes(&mut self) -> bool {
+        let mut ready = Vec::new();
+        self.retiring_writes.retain(|scope, id| {
+            if self.runtime.write_executing(*id) {
+                true
+            } else {
+                ready.push(scope.clone());
+                false
+            }
+        });
+        let changed = !ready.is_empty();
+        for scope in ready {
+            if let Some(kind) = self.reconcile_kinds.get(&scope).cloned() {
+                self.schedule_reconciliation(&scope, kind);
+            }
+        }
+        changed
+    }
+
+    /// Advances the connection generation, retires abandoned stream/turn state, resets
+    /// server-specific caches when the origin changes and re-issues startup requests.
     pub fn reconnect(&mut self, origin: &str) -> Result<ConnectionGen, RuntimeError> {
+        let old_scope = self.draft_key();
+        let old_origin = self.runtime.server_url().map(str::to_owned);
         let generation = self.runtime.connect(origin)?;
+        let origin_changed = old_origin.as_deref() != self.runtime.server_url();
+        if origin_changed {
+            self.reconcile_blocked_scopes.clear();
+            self.reconcile_kinds.clear();
+            self.reconcile_min_orders.clear();
+            self.retiring_writes.clear();
+        } else {
+            let sends = self.active_sends.iter().map(|(&id, send)| {
+                (
+                    id,
+                    self.recovery_scope_for_send(send),
+                    Self::reconcile_kind_for_send(send),
+                )
+            });
+            let steers = self.active_steers.iter().map(|(&id, steer)| {
+                (
+                    id,
+                    self.recovery_scope_for_steer(steer),
+                    ReconcileKind::ThreadSnapshot(steer.thread_id.clone()),
+                )
+            });
+            let readers = self
+                .active_streams
+                .iter()
+                .filter(|(_, binding)| {
+                    binding.turn_id.is_none()
+                        || self
+                            .turn_state
+                            .turn(&binding.thread_id)
+                            .is_some_and(|live| !live.completion_received())
+                })
+                .map(|(&id, binding)| {
+                    (
+                        id,
+                        self.thread_scope_key(&binding.thread_id),
+                        ReconcileKind::ThreadSnapshot(binding.thread_id.clone()),
+                    )
+                });
+            let uncertain: Vec<_> = sends.chain(steers).chain(readers).collect();
+            for (id, scope, kind) in uncertain {
+                if self.runtime.write_executing(id) {
+                    self.retiring_writes.entry(scope.clone()).or_insert(id);
+                }
+                if self.reconcile_blocked_scopes.insert(scope.clone()) {
+                    self.reconcile_kinds.insert(scope.clone(), kind);
+                    let order = self.next_order();
+                    self.reconcile_min_orders.insert(scope.clone(), order);
+                    self.set_send_error(
+                        &scope,
+                        "Connection restarted before the request outcome was known. Refreshing server state without resending the write.".to_owned(),
+                        None,
+                    );
+                }
+            }
+        }
+        let mut changed = self.turn_state.retire_all_live();
+        self.turn_state.cancel_approval_resolutions();
         self.pending_requests.clear();
+        self.active_sends.clear();
+        self.active_steers.clear();
+        self.active_streams.clear();
+        self.pending_interrupts.clear();
+        self.requested_interrupts.clear();
+        self.pending_approval_decisions.clear();
+        self.pending_snapshot_refreshes.clear();
+        self.pending_reconciliations.clear();
+        self.pending_submissions.clear();
+        self.submit_intents.clear();
+        self.steer_intents.clear();
+        if origin_changed {
+            self.authoritative_running_turns.clear();
+            self.stream_accept_orders.clear();
+            self.running_recovery_notices.clear();
+            self.health = None;
+            self.catalog = None;
+            self.projects = None;
+            self.threads = None;
+            self.health_status = LoadState::Idle;
+            self.catalog_status = LoadState::Idle;
+            self.projects_status = LoadState::Idle;
+            self.threads_status = LoadState::Idle;
+            self.selected_thread_id = None;
+            self.selected_project_id = None;
+            self.selected_snapshot = None;
+            self.selected_snapshot_order = 0;
+            self.snapshot_status = LoadState::Idle;
+            self.selected_model = None;
+            self.selection_seq = 0;
+            self.model_picker_open = false;
+            self.model_filter = rune::TextEdit::default();
+            self.model_fallback_notice = None;
+            self.thread_refresh_serial.clear();
+            self.completed_refresh_turns.clear();
+            self.turn_terminal_orders.clear();
+            self.thread_snapshot_watermarks.clear();
+            self.thread_list_watermark = 0;
+            self.thread_orders.clear();
+            self.thread_memory_modes.clear();
+            self.unresolved_thread_scopes.clear();
+            self.unreconciled_terminal_turns.clear();
+            self.server_incognito_scopes.clear();
+            self.incognito_scopes = self.local_incognito_scopes.clone();
+        } else {
+            self.selected_snapshot = None;
+            self.selected_snapshot_order = 0;
+            self.snapshot_status = LoadState::Idle;
+        }
         self.startup_started = true;
         self.dispatch_startup_requests();
         if let Some(thread_id) = self.selected_thread_id.clone() {
             self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
-            self.dispatch_thread_snapshot(&thread_id);
+            let scope = self.thread_scope_key(&thread_id);
+            self.unresolved_thread_scopes.insert(scope.clone());
+            if !self.reconcile_blocked_scopes.contains(&scope)
+                || self.retiring_writes.contains_key(&scope)
+            {
+                self.dispatch_thread_snapshot(&thread_id);
+            }
         }
+        for (scope, kind) in self.reconcile_kinds.clone() {
+            if !self.retiring_writes.contains_key(&scope) {
+                self.dispatch_reconciliation_read(&scope, kind);
+            }
+        }
+        let new_scope = self.draft_key();
+        if old_scope != new_scope {
+            self.transition_scope(old_scope, new_scope);
+        }
+        self.sync_turn_thread_flags();
+        changed |= self.sync_visible_diagnostics();
+        let _ = changed;
         Ok(generation)
     }
 
@@ -774,12 +3771,14 @@ impl AppState {
     }
 
     fn dispatch_resource(&mut self, kind: ResourceKind) {
+        let dispatch_order = self.next_order();
         self.set_resource_status(kind, LoadState::Loading);
         let pending = PendingRequest {
             kind,
             selection_seq: self.selection_seq,
             thread_id: None,
             snapshot_token: 0,
+            dispatch_order,
         };
         let result = match kind {
             ResourceKind::Health => self.runtime.request_health(),
@@ -1035,6 +4034,7 @@ fn shell_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
 /// Wires both the math worker waker and the backend worker runtime into Rune's frame loop.
 pub fn setup(state: &mut AppState, wake: Waker) {
     state.math.0.set_waker(wake.clone());
+    state.draft_store.set_waker(wake.clone());
     state.runtime.setup(wake);
 }
 
@@ -1047,9 +4047,20 @@ pub fn setup_math_waker(state: &mut AppState, wake: Waker) {
 /// earliest remaining deadline. Returns true only when visible state changed.
 pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = state.math.0.changed();
+    if state.apply_draft_acks() {
+        changed = true;
+    }
+    if state.dispatch_pending_sends() {
+        changed = true;
+    }
+    if state.dispatch_pending_steers() {
+        changed = true;
+    }
+    state.turn_state.set_clock(state.runtime.clock());
     if state.drain_inbox(t, tx) {
         changed = true;
     }
+    changed |= state.resume_retired_writes();
     let now = state.runtime.now();
     if state.run_due_work(now) {
         changed = true;
@@ -1058,8 +4069,21 @@ pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         changed = true;
         state.sync_turn_thread_flags();
     }
-    let due_at = match (state.runtime.next_deadline(), state.turn_state.next_deadline()) {
-        (Some(runtime), Some(turn)) => Some(runtime.min(turn)),
+    state.record_turn_terminals();
+    if state.prune_settled_approval_decisions() {
+        changed = true;
+    }
+    if state.sync_visible_diagnostics() {
+        changed = true;
+    }
+    if state.maybe_dispatch_completion_refreshes() {
+        changed = true;
+    }
+    let due_at = match (
+        state.runtime.next_deadline(),
+        state.turn_state.next_deadline(),
+    ) {
+        (Some(runtime), Some(turn)) => Some(if runtime <= turn { runtime } else { turn }),
         (runtime, turn) => runtime.or(turn),
     };
     if let Some(due_at) = due_at {
@@ -1094,7 +4118,11 @@ pub fn app_spec() -> AppSpec<AppState> {
 
 /// Builds the Rune `App` configured for keyboard-accessible shell navigation.
 pub fn app() -> App<AppState> {
-    let app = App::new(app_spec()).tab_visits_controls(true);
+    let app = App::new(app_spec())
+        .tab_visits_controls(true)
+        .on_visibility(|state, visible, _tx| {
+            state.set_window_visible(visible);
+        });
     let handle = app.handle();
     app.on_ready(move |_| {
         handle.update(|state, _tx| {
@@ -1129,6 +4157,9 @@ pub fn run() {
         if let Err(error) = state.runtime.connect(&config.server_url) {
             eprintln!("anvil-desktop: {error}");
             std::process::exit(2);
+        }
+        if let Some(path) = crate::drafts::default_drafts_path() {
+            state.attach_draft_repository(Arc::new(crate::drafts::FileDraftRepository::new(path)));
         }
     }
     app().args(config.rune_args).with_state(state).run();

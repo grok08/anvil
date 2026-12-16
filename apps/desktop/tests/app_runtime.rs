@@ -778,7 +778,10 @@ fn loopback_handler_and_hangup_record_requests() {
         TestResponse::hang_up(),
     ]);
     let client = Client::new(&server.base_url()).expect("loopback client");
-    assert_eq!(client.health().expect("handler response").version, "handler");
+    assert_eq!(
+        client.health().expect("handler response").version,
+        "handler"
+    );
     assert!(client.health().is_err());
     assert_eq!(server.requests().len(), 2);
 }

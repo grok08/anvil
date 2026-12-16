@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anvil_client::protocol::api::{
     ModelCatalog, ThreadSnapshot, ThreadSummary, TurnItemContent, TurnItemRecord, TurnRecord,
@@ -10,9 +11,10 @@ use anvil_client::protocol::models::{
     ModelCalibration, ModelCapabilities, ModelProfile, ModelSelection, ModelTier, VerbosityBias,
 };
 
-use crate::app::{AppState, ConnectionStatus, LoadState, SceneMode};
-use crate::views::sidebar::LocalDate;
-use crate::worker::BackendError;
+use crate::app::{AppState, ConnectionStatus, LoadState, SceneMode, ScopedDiagnostic};
+use crate::turn::TurnState;
+use crate::views::sidebar::{LocalDate, draft_key_for};
+use crate::worker::{BackendError, DEFAULT_SERVER_URL, FakeClock};
 
 /// Deterministic offline catalog used by the `offline` scene.
 fn offline_catalog() -> ModelCatalog {
@@ -532,6 +534,525 @@ pub fn timeline(state: &mut AppState) {
     };
 }
 
+/// Deterministic composer scene with a multiline scoped draft, Verify enabled, an enabled Send
+/// intent control, two projects, a selected model and no network or persistent storage.
+pub fn composer(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let server_origin = runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    let thread = sidebar_thread(
+        "thread-composer",
+        "Composer draft review",
+        Some("project-1"),
+        Some("turn-composer-1"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let turn = timeline_turn(
+        "turn-composer-1",
+        "thread-composer",
+        None,
+        "How are scoped drafts kept?",
+        "Each draft is keyed by server and conversation or new-chat project, then saved off-thread in app data unless the scope is incognito.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![turn],
+        active_path_turn_ids: vec!["turn-composer-1".to_owned()],
+    };
+    let draft_text = "Review the scoped draft before sending.\nSecond line stays on its own row.";
+    let draft_key = draft_key_for(&server_origin, Some("thread-composer"), None);
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![
+            sidebar_project("project-1", "Anvil"),
+            sidebar_project("project-2", "Recall"),
+        ]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![
+            thread,
+            sidebar_thread(
+                "thread-draft",
+                "Draft starter ideas",
+                Some("project-2"),
+                None,
+                "2026-12-16T08:00:00.000Z",
+            ),
+        ]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-composer".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        scoped_drafts: HashMap::from([(draft_key, draft_text.to_owned())]),
+        draft: rune::TextEdit::new(draft_text),
+        verify: true,
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic streaming scene: an existing conversation plus one live turn whose accepted
+/// prompt and partial answer are visible while the turn is still running. Makes zero network
+/// requests and preserves the registered runtime/math handles.
+pub fn streaming(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-streaming",
+        "Streaming answer review",
+        Some("project-1"),
+        Some("turn-streaming-1"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let completed = timeline_turn(
+        "turn-streaming-1",
+        "thread-streaming",
+        None,
+        "How does a completed answer appear after reload?",
+        "The saved snapshot renders the completed turn once after reconciliation.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![completed],
+        active_path_turn_ids: vec!["turn-streaming-1".to_owned()],
+    };
+
+    let live_clock = Arc::new(FakeClock::new(0.0));
+    let mut turns = TurnState::with_clock(live_clock.clone());
+    turns.accept_turn(
+        "thread-streaming",
+        "Show the first streaming answer in the timeline.",
+        "opencode-go/deepseek-v4.1-flash",
+    );
+    // Include a terminator so the shared SSE reader accepts the fixture, then apply only the
+    // pre-completion events to keep the deterministic scene visibly streaming.
+    let events = b"data: {\"type\":\"turn/started\",\"threadId\":\"thread-streaming\",\"turnId\":\"turn-streaming-live\",\"clientMessageId\":\"msg-streaming-live\",\"route\":{\"taskType\":\"quick_fact\",\"effort\":\"instant\",\"answerShape\":\"concise_direct\",\"needsWebSearch\":false,\"searchQueries\":[],\"needsCodeSandbox\":false,\"memoryDepth\":\"none\",\"candidateSkillNames\":[],\"shouldClarify\":false}}\n\ndata: {\"type\":\"item/started\",\"threadId\":\"thread-streaming\",\"turnId\":\"turn-streaming-live\",\"itemId\":\"itm-streaming-answer\",\"role\":\"bubble\",\"itemKind\":\"agentMessage\"}\n\ndata: {\"type\":\"item/agentMessage/delta\",\"threadId\":\"thread-streaming\",\"turnId\":\"turn-streaming-live\",\"itemId\":\"itm-streaming-answer\",\"delta\":\"The first part of the answer is already visible in the timeline while the rest is still streaming.\"}\n\ndata: {\"type\":\"turn/completed\",\"threadId\":\"thread-streaming\",\"turnId\":\"turn-streaming-live\",\"status\":\"completed\"}\n\n";
+    let mut decoded = Vec::new();
+    anvil_client::read_events(&events[..], |event| decoded.push(event))
+        .expect("streaming scene fixture must parse");
+    let mut seq = 0u64;
+    for event in decoded.into_iter().take(3) {
+        seq = seq.saturating_add(1);
+        turns.apply_event("thread-streaming", seq, &event);
+    }
+    for _ in 0..16 {
+        if turns.next_deadline().is_none() {
+            break;
+        }
+        live_clock.advance(crate::scheduler::DEFAULT_FRAME_DURATION_SECS);
+        turns.step();
+    }
+
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![
+            thread,
+            sidebar_thread(
+                "thread-draft",
+                "Draft starter ideas",
+                Some("project-1"),
+                None,
+                "2026-12-16T08:00:00.000Z",
+            ),
+        ]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-streaming".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        turn_state: turns,
+        running_thread_ids: HashSet::from(["thread-streaming".to_owned()]),
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic steer/stop scene: an accepted steering continuation is live with an actual
+/// server turn ID and partial answer, while the composer holds the next steering draft so Stop
+/// and Steer controls are both enabled with zero network activity.
+pub fn steer(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let server_origin = runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    let thread = sidebar_thread(
+        "thread-steer",
+        "Steer and stop review",
+        Some("project-1"),
+        Some("turn-steer-1"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let completed = timeline_turn(
+        "turn-steer-1",
+        "thread-steer",
+        None,
+        "Compare SQLite and Postgres for a local-first desktop app.",
+        "SQLite keeps local setup simple, while Postgres offers richer concurrency.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![completed],
+        active_path_turn_ids: vec!["turn-steer-1".to_owned()],
+    };
+
+    let live_clock = Arc::new(FakeClock::new(0.0));
+    let mut turns = TurnState::with_clock(live_clock.clone());
+    turns.accept_turn(
+        "thread-steer",
+        "Use bun:sqlite and focus the comparison on Windows.",
+        "opencode-go/deepseek-v4.1-flash",
+    );
+    // Apply only the pre-completion events of a steering continuation so the live server turn ID
+    // and partial answer stay visible while Stop and Steer remain actionable.
+    let events = b"data: {\"type\":\"turn/started\",\"threadId\":\"thread-steer\",\"turnId\":\"turn-steer-live\",\"clientMessageId\":\"msg-steer-live\",\"route\":{\"taskType\":\"quick_fact\",\"effort\":\"instant\",\"answerShape\":\"concise_direct\",\"needsWebSearch\":false,\"searchQueries\":[],\"needsCodeSandbox\":false,\"memoryDepth\":\"none\",\"candidateSkillNames\":[],\"shouldClarify\":false}}\n\ndata: {\"type\":\"item/started\",\"threadId\":\"thread-steer\",\"turnId\":\"turn-steer-live\",\"itemId\":\"itm-steer-answer\",\"role\":\"bubble\",\"itemKind\":\"agentMessage\"}\n\ndata: {\"type\":\"item/agentMessage/delta\",\"threadId\":\"thread-steer\",\"turnId\":\"turn-steer-live\",\"itemId\":\"itm-steer-answer\",\"delta\":\"With bun:sqlite, the comparison now focuses on Windows backup and WAL behavior.\"}\n\ndata: {\"type\":\"turn/completed\",\"threadId\":\"thread-steer\",\"turnId\":\"turn-steer-live\",\"status\":\"completed\"}\n\n";
+    let mut decoded = Vec::new();
+    anvil_client::read_events(&events[..], |event| decoded.push(event))
+        .expect("steer scene fixture must parse");
+    let mut seq = 0u64;
+    for event in decoded.into_iter().take(3) {
+        seq = seq.saturating_add(1);
+        turns.apply_event("thread-steer", seq, &event);
+    }
+    for _ in 0..16 {
+        if turns.next_deadline().is_none() {
+            break;
+        }
+        live_clock.advance(crate::scheduler::DEFAULT_FRAME_DURATION_SECS);
+        turns.step();
+    }
+
+    let draft_text = "Mention WAL mode and backup safety.";
+    let draft_key = draft_key_for(&server_origin, Some("thread-steer"), None);
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![
+            thread,
+            sidebar_thread(
+                "thread-draft",
+                "Draft starter ideas",
+                Some("project-1"),
+                None,
+                "2026-12-16T08:00:00.000Z",
+            ),
+        ]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-steer".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        turn_state: turns,
+        scoped_drafts: HashMap::from([(draft_key, draft_text.to_owned())]),
+        draft: rune::TextEdit::new(draft_text),
+        running_thread_ids: HashSet::from(["thread-steer".to_owned()]),
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic tool-approval scene: a live turn waiting on one approval card with all three
+/// decision buttons, plus a background waiting thread so the rail surfaces awaiting approvals.
+/// Makes zero network requests and preserves the registered runtime/math handles.
+pub fn approval(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-approval",
+        "Tool approval review",
+        Some("project-1"),
+        Some("turn-approval-1"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let waiting = sidebar_thread(
+        "thread-approval-waiting",
+        "Background approval queue",
+        Some("project-1"),
+        Some("turn-approval-background"),
+        "2026-12-16T09:55:00.000Z",
+    );
+    let completed = timeline_turn(
+        "turn-approval-1",
+        "thread-approval",
+        None,
+        "Prepare the release checklist from notes.md.",
+        "I will update notes.md once you confirm the file access.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![completed],
+        active_path_turn_ids: vec!["turn-approval-1".to_owned()],
+    };
+
+    let live_clock = Arc::new(FakeClock::new(0.0));
+    let mut turns = TurnState::with_clock(live_clock.clone());
+    let selected_events = br#"data: {"type":"turn/started","threadId":"thread-approval","turnId":"turn-approval-live","clientMessageId":"msg-approval-live","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+data: {"type":"item/started","threadId":"thread-approval","turnId":"turn-approval-live","itemId":"itm-approval-answer","role":"bubble","itemKind":"agentMessage"}
+
+data: {"type":"item/agentMessage/delta","threadId":"thread-approval","turnId":"turn-approval-live","itemId":"itm-approval-answer","delta":"I need approval before updating notes.md."}
+
+data: {"type":"tool/approvalRequired","threadId":"thread-approval","turnId":"turn-approval-live","itemId":"itm-approval-tool","approvalId":"apr_scene_write","server":"filesystem","toolName":"write_file","argsPreview":"{\"path\":\"notes.md\",\"note\":\"<draft> & \\\"quoted\\\"\"}","reason":"Writes outside the workspace"}
+
+data: {"type":"turn/completed","threadId":"thread-approval","turnId":"turn-approval-live","status":"completed"}
+
+"#;
+    let mut selected_decoded = Vec::new();
+    anvil_client::read_events(&selected_events[..], |event| selected_decoded.push(event))
+        .expect("approval scene selected events must parse");
+    let mut seq = 0u64;
+    for event in selected_decoded.into_iter().take(4) {
+        seq = seq.saturating_add(1);
+        turns.apply_event("thread-approval", seq, &event);
+    }
+    for _ in 0..16 {
+        if turns.next_deadline().is_none() {
+            break;
+        }
+        live_clock.advance(crate::scheduler::DEFAULT_FRAME_DURATION_SECS);
+        turns.step();
+    }
+
+    let waiting_events = br#"data: {"type":"turn/started","threadId":"thread-approval-waiting","turnId":"turn-approval-background","clientMessageId":"msg-approval-background","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+data: {"type":"tool/approvalRequired","threadId":"thread-approval-waiting","turnId":"turn-approval-background","itemId":"itm-approval-background","approvalId":"apr_scene_background","server":"shell","toolName":"run","argsPreview":"{\"cmd\":\"ls\"}","reason":"Runs a command"}
+
+data: {"type":"turn/completed","threadId":"thread-approval-waiting","turnId":"turn-approval-background","status":"completed"}
+
+"#;
+    let mut waiting_decoded = Vec::new();
+    anvil_client::read_events(&waiting_events[..], |event| waiting_decoded.push(event))
+        .expect("approval scene background events must parse");
+    seq = 0;
+    for event in waiting_decoded.into_iter().take(2) {
+        seq = seq.saturating_add(1);
+        turns.apply_event("thread-approval-waiting", seq, &event);
+    }
+
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![
+            thread,
+            waiting,
+            sidebar_thread(
+                "thread-draft",
+                "Draft starter ideas",
+                Some("project-1"),
+                None,
+                "2026-12-16T08:00:00.000Z",
+            ),
+        ]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-approval".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        turn_state: turns,
+        running_thread_ids: HashSet::from([
+            "thread-approval".to_owned(),
+            "thread-approval-waiting".to_owned(),
+        ]),
+        awaiting_approval_thread_ids: HashSet::from([
+            "thread-approval".to_owned(),
+            "thread-approval-waiting".to_owned(),
+        ]),
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic chat recovery scene: the saved active branch (an interrupted root turn and its
+/// completed steered continuation), the truncated-stream error, the newer draft that survived the
+/// EOF, and an unlocked composer with zero network activity.
+pub fn chat_recovery(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let server_origin = runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    let thread = sidebar_thread(
+        "thread-recovery",
+        "Chat recovery review",
+        Some("project-1"),
+        Some("turn-recovery-steered"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let root_answer = "Initial partial answer before steering was interrupted.";
+    let steered_answer = "The saved steering branch is reconciled after recovery, the newer draft stays in the composer, and Send is enabled after the truncated stream ended.";
+    let root_turn = TurnRecord {
+        id: "turn-recovery-root".to_owned(),
+        thread_id: "thread-recovery".to_owned(),
+        parent_turn_id: None,
+        client_message_id: "client-turn-recovery-root".to_owned(),
+        user_text: "Prepare the chat recovery checklist for a running stream.".to_owned(),
+        status: TurnStatus::Interrupted,
+        route: None,
+        model_id: "opencode-go/deepseek-v4.1-flash".to_owned(),
+        usage: None,
+        error: None,
+        created_at: "2026-12-16T10:00:00.000Z".to_owned(),
+        completed_at: Some("2026-12-16T10:00:01.000Z".to_owned()),
+        items: vec![
+            sidebar_item(
+                "item-turn-recovery-root-user",
+                "turn-recovery-root",
+                1,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::UserMessage,
+                "Prepare the chat recovery checklist for a running stream.",
+            ),
+            sidebar_item(
+                "item-turn-recovery-root-answer",
+                "turn-recovery-root",
+                2,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::AgentMessage,
+                root_answer,
+            ),
+        ],
+        sources: Vec::new(),
+        memory_citations: Vec::new(),
+        attachments: Vec::new(),
+    };
+    let steered_turn = TurnRecord {
+        id: "turn-recovery-steered".to_owned(),
+        thread_id: "thread-recovery".to_owned(),
+        parent_turn_id: Some("turn-recovery-root".to_owned()),
+        client_message_id: "client-turn-recovery-steered".to_owned(),
+        user_text: "Keep the saved branch and newer draft after the truncated response.".to_owned(),
+        status: TurnStatus::Completed,
+        route: None,
+        model_id: "opencode-go/deepseek-v4.1-flash".to_owned(),
+        usage: None,
+        error: None,
+        created_at: "2026-12-16T10:00:01.000Z".to_owned(),
+        completed_at: Some("2026-12-16T10:00:02.000Z".to_owned()),
+        items: vec![
+            sidebar_item(
+                "item-turn-recovery-steered-user",
+                "turn-recovery-steered",
+                1,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::UserMessage,
+                "Keep the saved branch and newer draft after the truncated response.",
+            ),
+            sidebar_item(
+                "item-turn-recovery-steered-answer",
+                "turn-recovery-steered",
+                2,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::AgentMessage,
+                steered_answer,
+            ),
+        ],
+        sources: Vec::new(),
+        memory_citations: Vec::new(),
+        attachments: Vec::new(),
+    };
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![root_turn, steered_turn],
+        active_path_turn_ids: vec![
+            "turn-recovery-root".to_owned(),
+            "turn-recovery-steered".to_owned(),
+        ],
+    };
+    let draft_text = "Newer draft kept after the truncated response.";
+    let draft_key = draft_key_for(&server_origin, Some("thread-recovery"), None);
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![
+            thread,
+            sidebar_thread(
+                "thread-recovery-draft",
+                "Recovery notes draft",
+                Some("project-1"),
+                None,
+                "2026-12-16T09:45:00.000Z",
+            ),
+        ]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-recovery".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        scoped_drafts: HashMap::from([(draft_key.clone(), draft_text.to_owned())]),
+        draft: rune::TextEdit::new(draft_text),
+        send_error: Some("event stream ended before `turn/completed` after 3 event(s)".to_owned()),
+        send_errors: HashMap::from([(
+            draft_key,
+            ScopedDiagnostic {
+                message: "event stream ended before `turn/completed` after 3 event(s)".to_owned(),
+                turn_id: None,
+            },
+        )]),
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
 /// Named scene entry (`(scene_name, setup_fn)`).
 pub type SceneEntry = (&'static str, fn(&mut AppState));
 
@@ -544,4 +1065,9 @@ pub const SCENES: &[SceneEntry] = &[
     ("sidebar", sidebar),
     ("models", models),
     ("timeline", timeline),
+    ("composer", composer),
+    ("streaming", streaming),
+    ("steer", steer),
+    ("approval", approval),
+    ("chat-recovery", chat_recovery),
 ];

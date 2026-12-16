@@ -72,6 +72,19 @@ impl StreamRegistry {
         )
     }
 
+    pub(crate) fn cancel(&self, request_id: RequestId) -> bool {
+        let controls = self
+            .controls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(control) = controls.get(&request_id) {
+            control.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn cancel_all(&self) {
         let controls = self
             .controls
@@ -1396,6 +1409,18 @@ impl RuntimeState {
     pub fn set_transport(&mut self, transport: Arc<dyn Transport>) {
         self.transport = Some(transport);
         self.transport_injected = true;
+    }
+
+    pub(crate) fn write_executing(&self, request_id: RequestId) -> bool {
+        self.streams
+            .executing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&request_id)
+    }
+
+    pub(crate) fn cancel_stream(&self, request_id: RequestId) {
+        self.streams.cancel(request_id);
     }
 
     pub fn now(&self) -> f64 {

@@ -3,13 +3,14 @@
 
 use std::collections::HashMap;
 
-use anvil_client::protocol::api::{ThreadSnapshot, TurnRecord};
+use anvil_client::protocol::api::{ThreadSnapshot, TurnRecord, TurnStatus};
 use rune::tok::type_;
 use rune::{Cx, El, ScrollPos, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::app::{AppState, CONTENT_MAX_WIDTH, LoadState};
 use crate::theme::{AnvilKit, AnvilTokens};
+use crate::turn::{LiveTurn, PendingTurn};
 use crate::views::{answer, composer};
 
 /// Result of resolving `active_path_turn_ids` against the snapshot's turn map.
@@ -49,6 +50,8 @@ fn sanitize_scope(scope: &str) -> String {
     safe.trim_matches('-').to_owned()
 }
 
+/// Stable element key for the read-only reconciliation retry action.
+pub const RECONCILE_RETRY_KEY: &str = "timeline-reconcile-retry";
 /// Stable element key for the active conversation/scope transcript scroll viewport.
 pub fn scroll_key_for_scope(scope: &str) -> String {
     let safe = sanitize_scope(scope);
@@ -237,6 +240,8 @@ fn not_loaded_view(thread_id: &str, scope: &str, kit: &Kit) -> El {
 fn snapshot_view(
     state: &AppState,
     snapshot: &ThreadSnapshot,
+    live_turn: Option<&LiveTurn>,
+    pending_turn: Option<&PendingTurn>,
     kit: &Kit,
     tokens: &AnvilTokens,
 ) -> El {
@@ -279,7 +284,40 @@ fn snapshot_view(
             .w_full(),
         );
     }
-    if resolution.turns.is_empty() {
+    let has_live = live_turn.is_some() || pending_turn.is_some();
+    let archived: Vec<&LiveTurn> = state
+        .unreconciled_terminal_turns
+        .get(&snapshot.thread.id)
+        .map(|turns| {
+            turns
+                .iter()
+                .filter(|turn| {
+                    live_turn.is_none_or(|live| live.turn_id != turn.turn_id)
+                        && !snapshot.turns.iter().any(|saved| {
+                            saved.id == turn.turn_id && saved.status != TurnStatus::Running
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let archived_ids: Vec<&str> = archived.iter().map(|turn| turn.turn_id.as_str()).collect();
+    let persisted: Vec<_> = resolution
+        .turns
+        .into_iter()
+        .filter(|turn| {
+            live_turn.is_none_or(|live| live.turn_id != turn.id)
+                && !archived_ids.contains(&turn.id.as_str())
+        })
+        .collect();
+    let pending_turn = pending_turn.filter(|_| {
+        !state.active_streams.values().any(|binding| {
+            binding.thread_id == snapshot.thread.id
+                && persisted
+                    .iter()
+                    .any(|turn| turn.client_message_id == binding.client_message_id)
+        })
+    });
+    if persisted.is_empty() && archived.is_empty() && !has_live {
         content = content.child(empty_conversation(
             state,
             kit,
@@ -287,9 +325,68 @@ fn snapshot_view(
             Some("No turns in the active conversation yet."),
         ));
     } else {
-        for turn in resolution.turns {
+        for turn in persisted {
             content = content.child(answer::view(turn, kit, tokens));
         }
+        for turn in archived {
+            content = content.child(answer::live_view(turn, kit, tokens));
+        }
+        if let Some(live) = live_turn {
+            content = content.child(answer::live_view(live, kit, tokens));
+        }
+        if let Some(pending) = pending_turn {
+            content = content.child(answer::pending_view(pending, kit, tokens));
+        }
+    }
+    content
+}
+
+fn live_only_view(
+    state: &AppState,
+    thread_id: &str,
+    live_turn: Option<&LiveTurn>,
+    pending_turn: Option<&PendingTurn>,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let title = state
+        .threads
+        .as_deref()
+        .and_then(|threads| threads.iter().find(|thread| thread.id == thread_id))
+        .map(|thread| thread.title.clone())
+        .unwrap_or_else(|| format!("Conversation {thread_id}"));
+    let mut content = col()
+        .w_full()
+        .max_w(CONTENT_MAX_WIDTH)
+        .min_w(0.0)
+        .gap(12.0)
+        .child(
+            text(title)
+                .key("snapshot-title")
+                .role("heading")
+                .font(type_::TITLE)
+                .color(kit.c.text_base)
+                .wrap()
+                .w_full(),
+        );
+    let archived: Vec<&LiveTurn> = state
+        .unreconciled_terminal_turns
+        .get(thread_id)
+        .map(|turns| {
+            turns
+                .iter()
+                .filter(|turn| live_turn.is_none_or(|live| live.turn_id != turn.turn_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    for turn in archived {
+        content = content.child(answer::live_view(turn, kit, tokens));
+    }
+    if let Some(live) = live_turn {
+        content = content.child(answer::live_view(live, kit, tokens));
+    }
+    if let Some(pending) = pending_turn {
+        content = content.child(answer::pending_view(pending, kit, tokens));
     }
     content
 }
@@ -311,14 +408,108 @@ pub fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
             .filter(|snapshot| snapshot.thread.id == thread_id)
     });
 
+    let live_turn = selected_thread.and_then(|thread_id| state.turn_state.turn(thread_id));
+    let pending_turn =
+        selected_thread.and_then(|thread_id| state.turn_state.pending_turn(thread_id));
+
     let content = match (selected_thread, active_snapshot) {
         (None, _) => empty_conversation(state, &kit, &tokens, None),
-        (Some(_thread_id), Some(snapshot)) => snapshot_view(state, snapshot, &kit, &tokens),
+        (Some(_thread_id), Some(snapshot)) => {
+            snapshot_view(state, snapshot, live_turn, pending_turn, &kit, &tokens)
+        }
+        (Some(thread_id), None) if live_turn.is_some() || pending_turn.is_some() => {
+            live_only_view(state, thread_id, live_turn, pending_turn, &kit, &tokens)
+        }
         (Some(thread_id), None) => match &state.snapshot_status {
             LoadState::Loading => loading_view(thread_id, &scope, &kit),
             LoadState::Failed(error) => error_view(thread_id, &scope, &error.message, &kit),
             LoadState::Idle | LoadState::Ready => not_loaded_view(thread_id, &scope, &kit),
         },
+    };
+    let mut content = content;
+    if let Some(error) = state.stop_error.as_deref() {
+        content = col()
+            .key(format!("timeline-stop-error-wrap-{scope}"))
+            .w_full()
+            .max_w(CONTENT_MAX_WIDTH)
+            .min_w(0.0)
+            .gap(8.0)
+            .items_center()
+            .child(
+                text(format!("Stop failed: {error}"))
+                    .key("timeline-stop-error")
+                    .role("status")
+                    .font(kit.ty.ui)
+                    .color(kit.c.danger.fg)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(content);
+    }
+    let reconcile_blocked = state.is_reconcile_blocked_for_selected();
+    let content = if let Some(error) = state.send_error.as_deref() {
+        let mut error_block = col().w_full().min_w(0.0).gap(6.0).child(
+            text(format!("Send failed: {error}"))
+                .key("timeline-send-error")
+                .role("status")
+                .font(kit.ty.ui)
+                .color(kit.c.danger.fg)
+                .wrap()
+                .w_full(),
+        );
+        if reconcile_blocked {
+            let reconcile_pending = state.retiring_writes.contains_key(&state.draft_key())
+                || state
+                    .pending_reconciliations
+                    .values()
+                    .any(|request| request.scope_key == state.draft_key());
+            let description = if reconcile_pending {
+                "Waiting for the server state check to finish"
+            } else {
+                "Re-read server state without resending the message"
+            };
+            let mut retry = el()
+                .key(RECONCILE_RETRY_KEY)
+                .role("button")
+                .label("Retry server check")
+                .description(description)
+                .px(10.0)
+                .py(5.0)
+                .radius(kit.radius.md)
+                .fill(kit.c.bg_button_neutral)
+                .border(1.0, kit.c.border_strong);
+            if reconcile_pending {
+                retry = retry.disabled(true).focusable(false);
+            } else {
+                retry = retry
+                    .focusable(true)
+                    .tab_always(true)
+                    .press_on_return()
+                    .focus_ring(2.0, 2.0, kit.c.border_focus)
+                    .on_press(|state: &mut AppState, _tx: &mut Tx| {
+                        state.retry_reconciliation_for_selected();
+                    });
+            }
+            error_block = error_block.child(
+                retry.child(
+                    text("Retry server check")
+                        .font(kit.ty.small_medium)
+                        .color(tokens.foreground)
+                        .truncate(),
+                ),
+            );
+        }
+        col()
+            .key(format!("timeline-error-wrap-{scope}"))
+            .w_full()
+            .max_w(CONTENT_MAX_WIDTH)
+            .min_w(0.0)
+            .gap(8.0)
+            .items_center()
+            .child(error_block)
+            .child(content)
+    } else {
+        content
     };
 
     let restore_store = state.timeline_scroll.clone();
