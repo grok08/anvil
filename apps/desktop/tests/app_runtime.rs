@@ -5,13 +5,19 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use anvil_client::protocol::api::{
+    CreateThreadRequest, NullableField, ParentTurnId, StartTurnRequest, SteerTurnRequest,
+    ThreadSummary,
+};
 use anvil_client::protocol::events::{AgentMessageDeltaEvent, ItemEnvelope, TurnEvent};
-use anvil_client::{Client, Health};
+use anvil_client::protocol::memory::ThreadMemoryMode;
+use anvil_client::{Client, ClientError, Health};
 use anvil_desktop::app::{DEFAULT_WINDOW_SIZE, SceneMode};
 use anvil_desktop::worker::{
     BackendError, BackendMsg, BackendPayload, BackendReply, Command, ConnectionGen,
     DEFAULT_SERVER_URL, FakeClock, HttpTransport, RuntimeState, ScheduledWork, StartupError,
-    StreamPacket, WakerHandle, WorkerHandle, parse_server_args, resolve_startup,
+    StreamPacket, Transport, WORKER_CONCURRENCY, WakerHandle, WorkerHandle, parse_server_args,
+    resolve_startup,
 };
 use anvil_desktop::{AppState, app, app_spec, poll, scenes};
 use rune::{Env, Tx, Waker};
@@ -323,9 +329,18 @@ fn burst_of_replies_is_drained_in_order_wakes_ui_and_updates_state() {
 
     let changed = poll(&mut state, 0.0, &mut Tx::default());
     assert!(changed, "draining replies changed visible state");
-    assert_eq!(
-        state.health.as_ref().map(|item| item.version.as_str()),
-        Some(format!("v{}", count - 1).as_str())
+    let applied_version = state
+        .health
+        .as_ref()
+        .map(|item| item.version.as_str())
+        .expect("a drained health reply is visible");
+    let applied_index = applied_version
+        .strip_prefix('v')
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("unexpected health version {applied_version}"));
+    assert!(
+        applied_index < count,
+        "health result {applied_version} must come from the scripted burst"
     );
     assert_eq!(state.runtime.applied_messages(), count);
     assert_eq!(state.runtime.active_request_count(), 0);
@@ -488,7 +503,8 @@ fn dropped_receivers_exit_cleanly_without_panics_or_wakes() {
     });
 
     // Worker -> UI receiver dropped before the worker sends its reply.
-    let (inbox_tx, inbox_rx) = mpsc::channel::<BackendMsg>();
+    let (inbox_tx, inbox_rx) =
+        mpsc::sync_channel::<BackendMsg>(anvil_desktop::worker::MAX_INBOX_MESSAGES);
     drop(inbox_rx);
     let waker_handle = WakerHandle::new();
     waker_handle.set(waker.clone());
@@ -505,7 +521,8 @@ fn dropped_receivers_exit_cleanly_without_panics_or_wakes() {
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
     // UI -> worker command channel disconnected without any commands.
-    let (inbox_tx, inbox_rx) = mpsc::channel::<BackendMsg>();
+    let (inbox_tx, inbox_rx) =
+        mpsc::sync_channel::<BackendMsg>(anvil_desktop::worker::MAX_INBOX_MESSAGES);
     let waker_handle = WakerHandle::new();
     waker_handle.set(waker);
     let mut worker = WorkerHandle::spawn(
@@ -745,4 +762,232 @@ fn loopback_http_transport_worker_round_trip() {
     assert_eq!(requests[0].target, "/api/health");
     assert_eq!(requests[0].header("Accept"), Some("application/json"));
     drop(state);
+}
+
+struct GenerationGateTransport {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    started: AtomicUsize,
+    finished: AtomicUsize,
+    health_calls: AtomicUsize,
+    create_calls: AtomicUsize,
+    open_calls: AtomicUsize,
+    steer_calls: AtomicUsize,
+}
+
+impl Default for GenerationGateTransport {
+    fn default() -> Self {
+        Self {
+            gate: Arc::new((Mutex::new(false), Condvar::new())),
+            started: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            health_calls: AtomicUsize::new(0),
+            create_calls: AtomicUsize::new(0),
+            open_calls: AtomicUsize::new(0),
+            steer_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl std::fmt::Debug for GenerationGateTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GenerationGateTransport")
+            .field("started", &self.started.load(Ordering::SeqCst))
+            .field("health_calls", &self.health_calls.load(Ordering::SeqCst))
+            .field("create_calls", &self.create_calls.load(Ordering::SeqCst))
+            .field("open_calls", &self.open_calls.load(Ordering::SeqCst))
+            .field("steer_calls", &self.steer_calls.load(Ordering::SeqCst))
+            .finish()
+    }
+}
+
+impl Transport for GenerationGateTransport {
+    fn health(&self) -> Result<Health, ClientError> {
+        self.health_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(health("gate-ok"))
+    }
+
+    fn create_thread(&self, _request: &CreateThreadRequest) -> Result<ThreadSummary, ClientError> {
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ThreadSummary {
+            id: "thread-from-obsolete-write".to_owned(),
+            user_id: "local".to_owned(),
+            project_id: None,
+            title: "Obsolete write".to_owned(),
+            memory_mode: ThreadMemoryMode::Full,
+            active_leaf_turn_id: None,
+            created_at: "2026-12-16T10:00:00.000Z".to_owned(),
+            updated_at: "2026-12-16T10:00:00.000Z".to_owned(),
+        })
+    }
+
+    fn get_thread_snapshot(
+        &self,
+        _thread_id: &str,
+    ) -> Result<anvil_client::protocol::api::ThreadSnapshot, ClientError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let (lock, ready) = &*self.gate;
+        let guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        let _guard = ready
+            .wait_while(guard, |open| !*open)
+            .unwrap_or_else(|error| error.into_inner());
+        self.finished.fetch_add(1, Ordering::SeqCst);
+        Err(ClientError::InvalidRequest {
+            parameter: "get_thread_snapshot",
+            reason: "gated snapshot released",
+        })
+    }
+
+    fn open_turn(
+        &self,
+        _thread_id: &str,
+        _request: &StartTurnRequest,
+    ) -> Result<anvil_desktop::worker::TurnStream, ClientError> {
+        self.open_calls.fetch_add(1, Ordering::SeqCst);
+        Err(ClientError::InvalidRequest {
+            parameter: "open_turn",
+            reason: "obsolete queued open reached transport",
+        })
+    }
+
+    fn open_steer(
+        &self,
+        _thread_id: &str,
+        _request: &SteerTurnRequest,
+    ) -> Result<anvil_desktop::worker::TurnStream, ClientError> {
+        self.steer_calls.fetch_add(1, Ordering::SeqCst);
+        Err(ClientError::InvalidRequest {
+            parameter: "open_steer",
+            reason: "obsolete queued steer reached transport",
+        })
+    }
+}
+
+#[test]
+fn reconnect_invalidates_queued_writes_while_in_flight_commands_finish() {
+    let transport = Arc::new(GenerationGateTransport::default());
+    let clock = Arc::new(FakeClock::new(0.0));
+    let mut runtime = RuntimeState::with_transport_and_clock(transport.clone(), clock);
+    assert_eq!(runtime.connect("http://127.0.0.1:3001").unwrap(), 1);
+    let wake: Waker = Arc::new(|| {});
+    runtime.setup(wake);
+    let start_request = StartTurnRequest {
+        input: "queued obsolete prompt".to_owned(),
+        parent_turn_id: ParentTurnId::Omitted,
+        client_message_id: None,
+        model_id: None,
+        read_only_memory: None,
+        flags: None,
+        attachment_ids: None,
+    };
+    let steer_request = SteerTurnRequest {
+        expected_turn_id: "turn-queued".to_owned(),
+        input: "queued obsolete steer".to_owned(),
+        client_message_id: None,
+        model_id: None,
+        flags: None,
+        attachment_ids: None,
+    };
+
+    for round in 0..3 {
+        let outstanding_health = runtime.active_request_count();
+        assert_eq!(
+            outstanding_health,
+            usize::from(round > 0),
+            "only the previous health sentinel remains active before a new round"
+        );
+        assert_eq!(runtime.stream_registration_count(), 0);
+        {
+            let (lock, _ready) = &*transport.gate;
+            *lock.lock().unwrap_or_else(|error| error.into_inner()) = false;
+        }
+        let expected_started = (round + 1) * WORKER_CONCURRENCY;
+        for _ in 0..WORKER_CONCURRENCY {
+            runtime
+                .request_thread_snapshot("thread-gated")
+                .expect("occupy worker slot with in-flight command");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while transport.started.load(Ordering::SeqCst) < expected_started {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "all workers must be gated"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        runtime
+            .request_create_thread(CreateThreadRequest {
+                title: None,
+                memory_mode: Some(ThreadMemoryMode::Full),
+                project_id: NullableField::Null,
+            })
+            .expect("queue write behind gated workers");
+        runtime
+            .request_open_turn("thread-queued", 1, start_request.clone())
+            .expect("queue obsolete turn open behind gated workers");
+        runtime
+            .request_open_steer("thread-queued", 2, steer_request.clone())
+            .expect("queue obsolete steer open behind gated workers");
+        assert_eq!(
+            runtime.active_request_count(),
+            WORKER_CONCURRENCY + 3 + outstanding_health
+        );
+        assert_eq!(
+            runtime.stream_registration_count(),
+            2,
+            "queued stream commands register cancellation controls before dispatch"
+        );
+        assert_eq!(transport.create_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.open_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.steer_calls.load(Ordering::SeqCst), 0);
+
+        // Reconnect advances the generation while the old commands are still in flight/queued.
+        assert_eq!(
+            runtime.connect("http://127.0.0.1:3001").unwrap(),
+            round as u64 + 2
+        );
+        assert_eq!(runtime.active_request_count(), 0);
+        runtime
+            .request_health()
+            .expect("queue generation-2 health sentinel");
+        {
+            let (lock, ready) = &*transport.gate;
+            *lock.lock().unwrap_or_else(|error| error.into_inner()) = true;
+            ready.notify_all();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while transport.health_calls.load(Ordering::SeqCst) < round + 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "generation-2 sentinel must run after in-flight commands"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        while runtime.stream_registration_count() != 0
+            || transport.finished.load(Ordering::SeqCst) < expected_started
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "obsolete queued stream registrations must be reclaimed and in-flight workers released"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            transport.create_calls.load(Ordering::SeqCst),
+            0,
+            "queued obsolete write must never reach the transport after reconnect"
+        );
+        assert_eq!(
+            transport.open_calls.load(Ordering::SeqCst),
+            0,
+            "queued obsolete open must never reach the transport after reconnect"
+        );
+        assert_eq!(
+            transport.steer_calls.load(Ordering::SeqCst),
+            0,
+            "queued obsolete steer must never reach the transport after reconnect"
+        );
+        assert_eq!(transport.health_calls.load(Ordering::SeqCst), round + 1);
+    }
+    drop(runtime);
 }

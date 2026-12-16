@@ -748,23 +748,19 @@ fn delayed_snapshot_a_after_selecting_b_keeps_b_selected_and_visible() {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    // Select B while A's snapshot is still in flight.
+    // Select B while A's snapshot is still in flight. Blocking requests execute independently,
+    // so B dispatches without waiting for A while its own response remains gated.
     click_key(&mut rt, &thread_row_key("thread-b"));
     rt.settle_all();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.selected_thread_id.as_deref(), Some("thread-b"));
     assert_eq!(rt.state.selected_snapshot, None);
     assert_eq!(rt.state.snapshot_status, LoadState::Loading);
-    let calls = fake.snapshot_calls();
-    assert_eq!(calls, vec!["thread-a".to_owned()], "B is queued behind A");
-
-    // Release delayed A first; it is applied as a request but ignored by the selection guard.
-    gate_a.open();
     let deadline = Instant::now() + Duration::from_secs(5);
     while fake.snapshot_calls().len() < 2 {
         assert!(
             Instant::now() < deadline,
-            "B snapshot request never reached worker after A released"
+            "B snapshot request must reach the worker while A is gated"
         );
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -772,6 +768,9 @@ fn delayed_snapshot_a_after_selecting_b_keeps_b_selected_and_visible() {
         fake.snapshot_calls(),
         vec!["thread-a".to_owned(), "thread-b".to_owned()]
     );
+
+    // Release delayed A first; it is applied as a request but ignored by the selection guard.
+    gate_a.open();
     let deadline = Instant::now() + Duration::from_secs(5);
     while rt.state.runtime.applied_messages() < 1 {
         rt.frame(1.0 / 60.0);

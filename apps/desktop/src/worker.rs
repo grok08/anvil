@@ -2,22 +2,124 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use anvil_client::protocol::api::{ModelCatalog, ThreadSnapshot, ThreadSummary};
+use anvil_client::protocol::api::{
+    CreateThreadRequest, InterruptTurnRequest, ModelCatalog, ResolveToolApprovalRequest,
+    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary,
+};
 use anvil_client::protocol::events::TurnEvent;
 use anvil_client::protocol::memory::Project;
-use anvil_client::{Client, ClientError, Health};
+use anvil_client::{AcceptedTurnStream, Client, ClientError, Health};
 use rune::Waker;
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:3001";
 pub const SERVER_ENV_VAR: &str = "ANVIL_SERVER_URL";
 /// Upper bound for queued UI-to-worker commands.
 pub const COMMAND_QUEUE_CAPACITY: usize = 64;
+/// Upper bound for backend-to-UI messages. Stream readers block instead of growing memory.
+pub const MAX_INBOX_MESSAGES: usize = 1024;
+/// Upper bound for concurrent blocking worker commands.
+pub const WORKER_CONCURRENCY: usize = 8;
 /// Upper bound for backend messages drained during one `poll` call.
 pub const MAX_MESSAGES_PER_POLL: usize = 64;
+
+/// Shared cancellation token for one accepted or opening stream request.
+#[derive(Debug)]
+struct StreamControl {
+    cancelled: AtomicBool,
+}
+
+impl StreamControl {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Request-scoped cancellation registry shared by the UI state, worker and readers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamRegistry {
+    controls: Arc<Mutex<HashMap<RequestId, Arc<StreamControl>>>>,
+    // Shared across worker generations. Never hold this lock during transport I/O.
+    executing: Arc<Mutex<HashSet<RequestId>>>,
+}
+
+impl StreamRegistry {
+    fn register(&self, request_id: RequestId) -> Arc<StreamControl> {
+        let mut controls = self
+            .controls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Arc::clone(
+            controls
+                .entry(request_id)
+                .or_insert_with(|| Arc::new(StreamControl::new())),
+        )
+    }
+
+    pub(crate) fn cancel_all(&self) {
+        let controls = self
+            .controls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for control in controls.values() {
+            control.cancel();
+        }
+    }
+
+    fn remove(&self, request_id: RequestId) {
+        self.controls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&request_id);
+    }
+
+    fn len(&self) -> usize {
+        self.controls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
+}
+
+struct CancellableStream {
+    inner: TurnStream,
+    control: Arc<StreamControl>,
+}
+
+impl CancellableStream {
+    fn new(inner: TurnStream, control: Arc<StreamControl>) -> Self {
+        Self { inner, control }
+    }
+}
+
+impl Read for CancellableStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.control.is_cancelled() {
+            return Ok(0);
+        }
+        let count = self.inner.read(buf)?;
+        if self.control.is_cancelled() {
+            return Ok(0);
+        }
+        Ok(count)
+    }
+}
 
 pub type ConnectionGen = u64;
 pub type RequestId = u64;
@@ -93,6 +195,38 @@ impl Clock for FakeClock {
     }
 }
 
+/// Owned, movable byte stream for an accepted turn response.
+pub struct TurnStream {
+    reader: Box<dyn Read + Send>,
+}
+
+impl TurnStream {
+    pub fn new<R>(reader: R) -> Self
+    where
+        R: Read + Send + 'static,
+    {
+        Self {
+            reader: Box::new(reader),
+        }
+    }
+
+    pub fn from_accepted(stream: AcceptedTurnStream) -> Self {
+        Self::new(stream)
+    }
+}
+
+impl fmt::Debug for TurnStream {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("TurnStream").finish_non_exhaustive()
+    }
+}
+
+impl Read for TurnStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(buf)
+    }
+}
+
 /// Blocking backend operations available to the worker.
 pub trait Transport: Send + Sync + fmt::Debug {
     fn health(&self) -> Result<Health, ClientError>;
@@ -119,6 +253,58 @@ pub trait Transport: Send + Sync + fmt::Debug {
     }
 
     fn get_thread_snapshot(&self, _thread_id: &str) -> Result<ThreadSnapshot, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn create_thread(&self, _request: &CreateThreadRequest) -> Result<ThreadSummary, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn open_turn(
+        &self,
+        _thread_id: &str,
+        _request: &StartTurnRequest,
+    ) -> Result<TurnStream, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn open_steer(
+        &self,
+        _thread_id: &str,
+        _request: &SteerTurnRequest,
+    ) -> Result<TurnStream, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn interrupt_turn(
+        &self,
+        _thread_id: &str,
+        _request: &InterruptTurnRequest,
+    ) -> Result<bool, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn resolve_tool_approval(
+        &self,
+        _thread_id: &str,
+        _approval_id: &str,
+        _request: &ResolveToolApprovalRequest,
+    ) -> Result<bool, ClientError> {
         Err(ClientError::InvalidRequest {
             parameter: "transport",
             reason: "unsupported in transport",
@@ -166,6 +352,48 @@ impl Transport for HttpTransport {
     fn get_thread_snapshot(&self, thread_id: &str) -> Result<ThreadSnapshot, ClientError> {
         self.client.get_thread_snapshot(thread_id)
     }
+
+    fn create_thread(&self, request: &CreateThreadRequest) -> Result<ThreadSummary, ClientError> {
+        self.client.create_thread(request)
+    }
+
+    fn open_turn(
+        &self,
+        thread_id: &str,
+        request: &StartTurnRequest,
+    ) -> Result<TurnStream, ClientError> {
+        self.client
+            .open_turn(thread_id, request)
+            .map(TurnStream::from_accepted)
+    }
+
+    fn open_steer(
+        &self,
+        thread_id: &str,
+        request: &SteerTurnRequest,
+    ) -> Result<TurnStream, ClientError> {
+        self.client
+            .open_steer(thread_id, request)
+            .map(TurnStream::from_accepted)
+    }
+
+    fn interrupt_turn(
+        &self,
+        thread_id: &str,
+        request: &InterruptTurnRequest,
+    ) -> Result<bool, ClientError> {
+        self.client.interrupt_turn(thread_id, request)
+    }
+
+    fn resolve_tool_approval(
+        &self,
+        thread_id: &str,
+        approval_id: &str,
+        request: &ResolveToolApprovalRequest,
+    ) -> Result<bool, ClientError> {
+        self.client
+            .resolve_tool_approval(thread_id, approval_id, request)
+    }
 }
 
 /// Typed backend reply payloads.
@@ -176,18 +404,95 @@ pub enum BackendReply {
     Projects(Vec<Project>),
     Threads(Vec<ThreadSummary>),
     ThreadSnapshot(ThreadSnapshot),
+    ThreadCreated(ThreadSummary),
+    TurnAccepted {
+        thread_id: String,
+    },
+    TurnSteered {
+        thread_id: String,
+    },
+    TurnInterrupted {
+        thread_id: String,
+        interrupted: bool,
+    },
+    ToolApprovalResolved {
+        thread_id: String,
+        approval_id: String,
+        resolved: bool,
+    },
 }
 
-/// URL-free backend or worker error.
+/// Structured category attached to a backend or worker failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendFailureKind {
+    InvalidRequest,
+    Http,
+    Transport,
+    Protocol,
+    Schema,
+    Runtime,
+    Other,
+}
+
+/// URL-free backend or worker error with a structured category and optional HTTP status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackendError {
     pub message: String,
+    pub kind: BackendFailureKind,
+    pub http_status: Option<u16>,
 }
 
 impl BackendError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            kind: BackendFailureKind::Other,
+            http_status: None,
+        }
+    }
+
+    pub fn with_kind(
+        message: impl Into<String>,
+        kind: BackendFailureKind,
+        http_status: Option<u16>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            kind,
+            http_status,
+        }
+    }
+
+    /// True when the failure records an HTTP response with exactly `status`.
+    pub fn is_http_status(&self, status: u16) -> bool {
+        self.kind == BackendFailureKind::Http && self.http_status == Some(status)
+    }
+
+    /// True when the server definitely rejected the write before accepting it.
+    pub fn is_definite_rejection(&self) -> bool {
+        match self.kind {
+            BackendFailureKind::InvalidRequest | BackendFailureKind::Runtime => true,
+            BackendFailureKind::Http => self
+                .http_status
+                .is_some_and(|status| (400..500).contains(&status) && status != 408),
+            BackendFailureKind::Transport
+            | BackendFailureKind::Protocol
+            | BackendFailureKind::Schema
+            | BackendFailureKind::Other => false,
+        }
+    }
+
+    /// True when a write may have reached the server even though no usable response arrived.
+    pub fn is_ambiguous_write(&self) -> bool {
+        match self.kind {
+            BackendFailureKind::InvalidRequest | BackendFailureKind::Runtime => false,
+            BackendFailureKind::Http => self
+                .http_status
+                .is_none_or(|status| status == 408 || status >= 500),
+            BackendFailureKind::Transport
+            | BackendFailureKind::Protocol
+            | BackendFailureKind::Schema => true,
+            BackendFailureKind::Other => false,
         }
     }
 }
@@ -202,13 +507,31 @@ impl std::error::Error for BackendError {}
 
 impl From<ClientError> for BackendError {
     fn from(error: ClientError) -> Self {
-        Self::new(error.to_string())
+        match &error {
+            ClientError::InvalidEndpoint(_) | ClientError::InvalidRequest { .. } => {
+                Self::with_kind(error.to_string(), BackendFailureKind::InvalidRequest, None)
+            }
+            ClientError::Http(http) => Self::with_kind(
+                error.to_string(),
+                BackendFailureKind::Http,
+                Some(http.status),
+            ),
+            ClientError::Transport(_) => {
+                Self::with_kind(error.to_string(), BackendFailureKind::Transport, None)
+            }
+            ClientError::ExpectedEventStream | ClientError::ResponseTooLarge { .. } => {
+                Self::with_kind(error.to_string(), BackendFailureKind::Protocol, None)
+            }
+            ClientError::Schema(_) => {
+                Self::with_kind(error.to_string(), BackendFailureKind::Schema, None)
+            }
+        }
     }
 }
 
 impl From<RuntimeError> for BackendError {
     fn from(error: RuntimeError) -> Self {
-        Self::new(error.to_string())
+        Self::with_kind(error.to_string(), BackendFailureKind::Runtime, None)
     }
 }
 
@@ -259,7 +582,7 @@ impl fmt::Display for StartupError {
 impl std::error::Error for StartupError {}
 
 /// Command sent to the worker thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Health {
         generation: ConnectionGen,
@@ -282,6 +605,38 @@ pub enum Command {
         request_id: RequestId,
         thread_id: String,
     },
+    CreateThread {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        request: CreateThreadRequest,
+    },
+    OpenTurn {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        thread_id: String,
+        start_seq: StreamSeq,
+        request: StartTurnRequest,
+    },
+    OpenSteer {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        thread_id: String,
+        start_seq: StreamSeq,
+        request: SteerTurnRequest,
+    },
+    InterruptTurn {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        thread_id: String,
+        request: InterruptTurnRequest,
+    },
+    ResolveToolApproval {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        thread_id: String,
+        approval_id: String,
+        request: ResolveToolApprovalRequest,
+    },
 }
 
 impl Command {
@@ -291,7 +646,12 @@ impl Command {
             | Self::Catalog { generation, .. }
             | Self::Projects { generation, .. }
             | Self::Threads { generation, .. }
-            | Self::ThreadSnapshot { generation, .. } => *generation,
+            | Self::ThreadSnapshot { generation, .. }
+            | Self::CreateThread { generation, .. }
+            | Self::OpenTurn { generation, .. }
+            | Self::OpenSteer { generation, .. }
+            | Self::InterruptTurn { generation, .. }
+            | Self::ResolveToolApproval { generation, .. } => *generation,
         }
     }
 
@@ -301,7 +661,12 @@ impl Command {
             | Self::Catalog { request_id, .. }
             | Self::Projects { request_id, .. }
             | Self::Threads { request_id, .. }
-            | Self::ThreadSnapshot { request_id, .. } => *request_id,
+            | Self::ThreadSnapshot { request_id, .. }
+            | Self::CreateThread { request_id, .. }
+            | Self::OpenTurn { request_id, .. }
+            | Self::OpenSteer { request_id, .. }
+            | Self::InterruptTurn { request_id, .. }
+            | Self::ResolveToolApproval { request_id, .. } => *request_id,
         }
     }
 
@@ -328,6 +693,35 @@ impl Command {
                 .get_thread_snapshot(thread_id)
                 .map(BackendReply::ThreadSnapshot)
                 .map_err(BackendError::from),
+            Self::CreateThread { request, .. } => transport
+                .create_thread(request)
+                .map(BackendReply::ThreadCreated)
+                .map_err(BackendError::from),
+            Self::InterruptTurn {
+                thread_id, request, ..
+            } => transport
+                .interrupt_turn(thread_id, request)
+                .map(|interrupted| BackendReply::TurnInterrupted {
+                    thread_id: thread_id.clone(),
+                    interrupted,
+                })
+                .map_err(BackendError::from),
+            Self::ResolveToolApproval {
+                thread_id,
+                approval_id,
+                request,
+                ..
+            } => transport
+                .resolve_tool_approval(thread_id, approval_id, request)
+                .map(|resolved| BackendReply::ToolApprovalResolved {
+                    thread_id: thread_id.clone(),
+                    approval_id: approval_id.clone(),
+                    resolved,
+                })
+                .map_err(BackendError::from),
+            Self::OpenTurn { .. } | Self::OpenSteer { .. } => {
+                unreachable!("streaming opens are dispatched by worker_loop")
+            }
         };
         BackendMsg {
             generation,
@@ -431,10 +825,10 @@ impl WakerHandle {
     }
 }
 
-/// Handle to the bounded worker command channel and its thread.
+/// Handle to the bounded worker command channel and its bounded execution threads.
 pub struct WorkerHandle {
     commands: Option<SyncSender<Command>>,
-    join: Option<JoinHandle<()>>,
+    joins: Vec<JoinHandle<()>>,
 }
 
 impl fmt::Debug for WorkerHandle {
@@ -442,6 +836,7 @@ impl fmt::Debug for WorkerHandle {
         formatter
             .debug_struct("WorkerHandle")
             .field("connected", &self.commands.is_some())
+            .field("threads", &self.joins.len())
             .finish()
     }
 }
@@ -449,17 +844,44 @@ impl fmt::Debug for WorkerHandle {
 impl WorkerHandle {
     pub fn spawn(
         transport: Arc<dyn Transport>,
-        inbox: Sender<BackendMsg>,
+        inbox: SyncSender<BackendMsg>,
         waker: WakerHandle,
     ) -> Self {
+        Self::spawn_with_registry(transport, inbox, waker, StreamRegistry::default(), None)
+    }
+
+    pub(crate) fn spawn_with_registry(
+        transport: Arc<dyn Transport>,
+        inbox: SyncSender<BackendMsg>,
+        waker: WakerHandle,
+        streams: StreamRegistry,
+        generation: Option<Arc<AtomicU64>>,
+    ) -> Self {
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
-        let join = thread::Builder::new()
-            .name("anvil-worker".to_owned())
-            .spawn(move || worker_loop(transport, command_rx, inbox, waker))
-            .expect("spawn anvil worker thread");
+        let shared_rx = Arc::new(Mutex::new(command_rx));
+        let mut joins = Vec::with_capacity(WORKER_CONCURRENCY);
+        for index in 0..WORKER_CONCURRENCY {
+            let transport = Arc::clone(&transport);
+            let receiver = Arc::clone(&shared_rx);
+            let inbox = inbox.clone();
+            let waker = waker.clone();
+            let streams = streams.clone();
+            let generation = generation.as_ref().map(Arc::clone);
+            match thread::Builder::new()
+                .name(format!("anvil-worker-{index}"))
+                .spawn(move || worker_loop(transport, receiver, inbox, waker, streams, generation))
+            {
+                Ok(join) => joins.push(join),
+                Err(error) => {
+                    if index == 0 {
+                        panic!("spawn anvil worker thread: {error}");
+                    }
+                }
+            }
+        }
         Self {
             commands: Some(command_tx),
-            join: Some(join),
+            joins,
         }
     }
 
@@ -474,34 +896,364 @@ impl WorkerHandle {
         }
     }
 
-    /// Closes the UI-to-worker command channel without waiting for the worker.
+    /// Closes the UI-to-worker command channel without waiting for the worker threads.
     pub fn disconnect(&mut self) {
         self.commands.take();
     }
 
-    /// Closes the command channel and waits for the worker thread to exit.
+    /// Closes the command channel and waits for every worker thread to exit.
     pub fn join(mut self) -> thread::Result<()> {
         self.commands.take();
-        match self.join.take() {
-            Some(join) => join.join(),
-            None => Ok(()),
+        for join in self.joins.drain(..) {
+            join.join()?;
         }
+        Ok(())
     }
 }
 
 fn worker_loop(
     transport: Arc<dyn Transport>,
-    commands: Receiver<Command>,
-    inbox: Sender<BackendMsg>,
+    commands: Arc<Mutex<Receiver<Command>>>,
+    inbox: SyncSender<BackendMsg>,
     waker: WakerHandle,
+    streams: StreamRegistry,
+    generation: Option<Arc<AtomicU64>>,
 ) {
-    while let Ok(command) = commands.recv() {
-        let message = command.execute(transport.as_ref());
-        if inbox.send(message).is_err() {
-            // The UI receiver was dropped: exit without waking or panicking.
+    loop {
+        let command = {
+            let receiver = commands.lock().unwrap_or_else(|error| error.into_inner());
+            match receiver.recv() {
+                Ok(command) => command,
+                Err(_) => return,
+            }
+        };
+        let request_id = command.request_id();
+        let command_generation = command.generation();
+        let is_write = matches!(
+            command,
+            Command::CreateThread { .. } | Command::OpenTurn { .. } | Command::OpenSteer { .. }
+        );
+        let retired = || {
+            generation
+                .as_ref()
+                .is_some_and(|current| current.load(Ordering::SeqCst) != command_generation)
+        };
+        // Serialize entry with reconnect's inspection of the executing set. An old
+        // command is either already visible there or will observe the new generation.
+        let obsolete = if is_write {
+            let mut executing = streams.executing.lock().unwrap_or_else(|e| e.into_inner());
+            let obsolete = retired();
+            if !obsolete {
+                executing.insert(request_id);
+            }
+            obsolete
+        } else {
+            retired()
+        };
+        if obsolete {
+            // Reconnect retired this generation while the command waited in the queue; never
+            // execute a queued write against the old transport or retain its stream control.
+            if matches!(
+                &command,
+                Command::OpenTurn { .. } | Command::OpenSteer { .. }
+            ) {
+                streams.remove(command.request_id());
+            }
+            continue;
+        }
+        let keep_running = match command {
+            Command::OpenTurn {
+                generation,
+                request_id,
+                thread_id,
+                start_seq,
+                request,
+            } => execute_open_turn(
+                transport.as_ref(),
+                &inbox,
+                &waker,
+                &streams,
+                generation,
+                request_id,
+                thread_id,
+                start_seq,
+                request,
+            ),
+            Command::OpenSteer {
+                generation,
+                request_id,
+                thread_id,
+                start_seq,
+                request,
+            } => execute_open_steer(
+                transport.as_ref(),
+                &inbox,
+                &waker,
+                &streams,
+                generation,
+                request_id,
+                thread_id,
+                start_seq,
+                request,
+            ),
+            other => {
+                let message = other.execute(transport.as_ref());
+                send_backend_message(&inbox, &waker, None, message)
+            }
+        };
+        if is_write {
+            streams
+                .executing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
+            if retired() {
+                waker.wake();
+            }
+        }
+        if !keep_running {
             return;
         }
+    }
+}
+
+fn send_backend_message(
+    inbox: &SyncSender<BackendMsg>,
+    waker: &WakerHandle,
+    control: Option<&StreamControl>,
+    message: BackendMsg,
+) -> bool {
+    let Some(control) = control else {
+        return send_blocking_message(inbox, waker, message);
+    };
+    let mut message = message;
+    loop {
+        if control.is_cancelled() {
+            return false;
+        }
+        match inbox.try_send(message) {
+            Ok(()) => {
+                waker.wake();
+                return true;
+            }
+            Err(TrySendError::Full(returned)) => {
+                message = returned;
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+fn send_blocking_message(
+    inbox: &SyncSender<BackendMsg>,
+    waker: &WakerHandle,
+    message: BackendMsg,
+) -> bool {
+    if inbox.send(message).is_ok() {
         waker.wake();
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_open_turn(
+    transport: &dyn Transport,
+    inbox: &SyncSender<BackendMsg>,
+    waker: &WakerHandle,
+    registry: &StreamRegistry,
+    generation: ConnectionGen,
+    request_id: RequestId,
+    thread_id: String,
+    start_seq: StreamSeq,
+    request: StartTurnRequest,
+) -> bool {
+    let control = registry.register(request_id);
+    if control.is_cancelled() {
+        registry.remove(request_id);
+        return true;
+    }
+    match transport.open_turn(&thread_id, &request) {
+        Ok(stream) => {
+            if control.is_cancelled() {
+                registry.remove(request_id);
+                return true;
+            }
+            // Acceptance is enqueued before the dedicated reader starts so packets are always
+            // applied after the matching open was accepted, even if the stream is already buffered.
+            let accepted = BackendMsg {
+                generation,
+                request_id,
+                payload: BackendPayload::Reply(Ok(BackendReply::TurnAccepted {
+                    thread_id: thread_id.clone(),
+                })),
+            };
+            if send_backend_message(inbox, waker, Some(&control), accepted) {
+                spawn_stream_reader(
+                    inbox, waker, registry, control, generation, request_id, thread_id, start_seq,
+                    stream,
+                );
+                true
+            } else {
+                registry.remove(request_id);
+                false
+            }
+        }
+        Err(error) => {
+            registry.remove(request_id);
+            let message = BackendMsg {
+                generation,
+                request_id,
+                payload: BackendPayload::Reply(Err(BackendError::from(error))),
+            };
+            send_blocking_message(inbox, waker, message)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_open_steer(
+    transport: &dyn Transport,
+    inbox: &SyncSender<BackendMsg>,
+    waker: &WakerHandle,
+    registry: &StreamRegistry,
+    generation: ConnectionGen,
+    request_id: RequestId,
+    thread_id: String,
+    start_seq: StreamSeq,
+    request: SteerTurnRequest,
+) -> bool {
+    let control = registry.register(request_id);
+    if control.is_cancelled() {
+        registry.remove(request_id);
+        return true;
+    }
+    match transport.open_steer(&thread_id, &request) {
+        Ok(stream) => {
+            if control.is_cancelled() {
+                registry.remove(request_id);
+                return true;
+            }
+            // Acceptance is enqueued before any steer packet so the new sequence is installed
+            // first and the prior reader can be retired without racing the new stream.
+            let accepted = BackendMsg {
+                generation,
+                request_id,
+                payload: BackendPayload::Reply(Ok(BackendReply::TurnSteered {
+                    thread_id: thread_id.clone(),
+                })),
+            };
+            if send_backend_message(inbox, waker, Some(&control), accepted) {
+                spawn_stream_reader(
+                    inbox, waker, registry, control, generation, request_id, thread_id, start_seq,
+                    stream,
+                );
+                true
+            } else {
+                registry.remove(request_id);
+                false
+            }
+        }
+        Err(error) => {
+            registry.remove(request_id);
+            let message = BackendMsg {
+                generation,
+                request_id,
+                payload: BackendPayload::Reply(Err(BackendError::from(error))),
+            };
+            send_blocking_message(inbox, waker, message)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_stream_reader(
+    inbox: &SyncSender<BackendMsg>,
+    waker: &WakerHandle,
+    registry: &StreamRegistry,
+    control: Arc<StreamControl>,
+    generation: ConnectionGen,
+    request_id: RequestId,
+    thread_id: String,
+    start_seq: StreamSeq,
+    stream: TurnStream,
+) {
+    if control.is_cancelled() {
+        registry.remove(request_id);
+        return;
+    }
+    let reader_inbox = inbox.clone();
+    let reader_waker = waker.clone();
+    let reader_registry = registry.clone();
+    let reader_control = Arc::clone(&control);
+    let reader_thread = thread_id.clone();
+    let spawn = thread::Builder::new()
+        .name("anvil-turn-reader".to_owned())
+        .spawn(move || {
+            let reader_control_for_events = Arc::clone(&reader_control);
+            let reader_control_for_close = Arc::clone(&reader_control);
+            let mut cancellable = CancellableStream::new(stream, reader_control_for_events);
+            let mut seq = start_seq.saturating_sub(1);
+            let emit_thread = reader_thread.clone();
+            let result = anvil_client::read_events(&mut cancellable, |event| {
+                if reader_control_for_close.is_cancelled() {
+                    return;
+                }
+                seq = seq.saturating_add(1);
+                let message = BackendMsg {
+                    generation,
+                    request_id,
+                    payload: BackendPayload::StreamPacket(StreamPacket {
+                        thread_id: emit_thread.clone(),
+                        seq,
+                        event,
+                    }),
+                };
+                if !send_backend_message(
+                    &reader_inbox,
+                    &reader_waker,
+                    Some(&reader_control_for_close),
+                    message,
+                ) {
+                    // Receiver dropped or traffic was cancelled: stop consuming the stream.
+                    reader_control_for_close.cancel();
+                }
+            });
+            if !reader_control.is_cancelled() {
+                let closed = BackendMsg {
+                    generation,
+                    request_id,
+                    payload: BackendPayload::StreamClosed {
+                        thread_id: reader_thread,
+                        error: result
+                            .err()
+                            .map(|error| BackendError::new(error.to_string())),
+                    },
+                };
+                let _ = send_backend_message(
+                    &reader_inbox,
+                    &reader_waker,
+                    Some(&reader_control),
+                    closed,
+                );
+            }
+            reader_registry.remove(request_id);
+        });
+    if let Err(error) = spawn {
+        registry.remove(request_id);
+        let closed = BackendMsg {
+            generation,
+            request_id,
+            payload: BackendPayload::StreamClosed {
+                thread_id,
+                error: Some(BackendError::new(format!(
+                    "failed to start turn reader: {error}"
+                ))),
+            },
+        };
+        let _ = send_blocking_message(inbox, waker, closed);
     }
 }
 
@@ -515,12 +1267,15 @@ pub(crate) enum InboxPoll {
 pub struct RuntimeState {
     clock: Arc<dyn Clock>,
     transport: Option<Arc<dyn Transport>>,
+    transport_injected: bool,
     generation: ConnectionGen,
     server_url: Option<String>,
-    inbox_tx: Option<Sender<BackendMsg>>,
+    inbox_tx: Option<SyncSender<BackendMsg>>,
     inbox_rx: Option<Receiver<BackendMsg>>,
     waker: WakerHandle,
     worker: Option<WorkerHandle>,
+    worker_generation: Arc<AtomicU64>,
+    streams: StreamRegistry,
     next_request_id: RequestId,
     active_requests: HashSet<RequestId>,
     stream_sequences: HashMap<String, StreamSeq>,
@@ -544,16 +1299,19 @@ impl fmt::Debug for RuntimeState {
 
 impl Default for RuntimeState {
     fn default() -> Self {
-        let (inbox_tx, inbox_rx) = mpsc::channel();
+        let (inbox_tx, inbox_rx) = mpsc::sync_channel(MAX_INBOX_MESSAGES);
         Self {
             clock: Arc::new(SystemClock::new()),
             transport: None,
+            transport_injected: false,
             generation: 0,
             server_url: None,
             inbox_tx: Some(inbox_tx),
             inbox_rx: Some(inbox_rx),
             waker: WakerHandle::new(),
             worker: None,
+            worker_generation: Arc::new(AtomicU64::new(0)),
+            streams: StreamRegistry::default(),
             next_request_id: 0,
             active_requests: HashSet::new(),
             stream_sequences: HashMap::new(),
@@ -566,16 +1324,19 @@ impl Default for RuntimeState {
 
 impl Clone for RuntimeState {
     fn clone(&self) -> Self {
-        let (inbox_tx, inbox_rx) = mpsc::channel();
+        let (inbox_tx, inbox_rx) = mpsc::sync_channel(MAX_INBOX_MESSAGES);
         Self {
             clock: Arc::clone(&self.clock),
             transport: self.transport.clone(),
+            transport_injected: self.transport_injected,
             generation: self.generation,
             server_url: self.server_url.clone(),
             inbox_tx: Some(inbox_tx),
             inbox_rx: Some(inbox_rx),
             waker: self.waker.clone(),
             worker: None,
+            worker_generation: Arc::new(AtomicU64::new(self.generation)),
+            streams: self.streams.clone(),
             next_request_id: self.next_request_id,
             active_requests: self.active_requests.clone(),
             stream_sequences: self.stream_sequences.clone(),
@@ -614,6 +1375,7 @@ impl RuntimeState {
     pub fn with_transport(transport: Arc<dyn Transport>) -> Self {
         Self {
             transport: Some(transport),
+            transport_injected: true,
             ..Self::default()
         }
     }
@@ -621,6 +1383,7 @@ impl RuntimeState {
     pub fn with_transport_and_clock(transport: Arc<dyn Transport>, clock: Arc<dyn Clock>) -> Self {
         Self {
             transport: Some(transport),
+            transport_injected: true,
             clock,
             ..Self::default()
         }
@@ -632,6 +1395,7 @@ impl RuntimeState {
 
     pub fn set_transport(&mut self, transport: Arc<dyn Transport>) {
         self.transport = Some(transport);
+        self.transport_injected = true;
     }
 
     pub fn now(&self) -> f64 {
@@ -658,6 +1422,11 @@ impl RuntimeState {
         self.active_requests.len()
     }
 
+    /// Number of live stream cancellation registrations currently owned by the runtime.
+    pub fn stream_registration_count(&self) -> usize {
+        self.streams.len()
+    }
+
     pub fn is_worker_running(&self) -> bool {
         self.worker.is_some()
     }
@@ -676,18 +1445,45 @@ impl RuntimeState {
 
     /// Validates a new endpoint, increments the connection generation and retires pending requests.
     /// Stream sequence watermarks are retained across reconnects. Invalid endpoints leave the
-    /// generation and configuration unchanged.
+    /// generation and configuration unchanged. Injected transports are preserved for tests;
+    /// production HTTP transports are rebuilt and the worker restarted when the endpoint changes.
     pub fn connect(&mut self, url: &str) -> Result<ConnectionGen, RuntimeError> {
         let client =
             Client::new(url).map_err(|error| RuntimeError::InvalidEndpoint(error.to_string()))?;
         let origin = client.origin().to_owned();
+        let replace_transport = !self.transport_injected;
         self.generation = self.generation.checked_add(1).unwrap_or(ConnectionGen::MAX);
+        self.worker_generation
+            .store(self.generation, Ordering::SeqCst);
         self.server_url = Some(origin);
-        if self.transport.is_none() {
+        if replace_transport {
             self.transport = Some(Arc::new(HttpTransport::new(client)));
         }
         self.active_requests.clear();
+        self.streams.cancel_all();
+        if replace_transport && self.worker.is_some() {
+            self.restart_worker();
+        }
         Ok(self.generation)
+    }
+
+    fn restart_worker(&mut self) {
+        if let Some(mut previous) = self.worker.take() {
+            previous.disconnect();
+        }
+        let Some(transport) = self.transport.clone() else {
+            return;
+        };
+        let Some(inbox) = self.inbox_tx.clone() else {
+            return;
+        };
+        self.worker = Some(WorkerHandle::spawn_with_registry(
+            transport,
+            inbox,
+            self.waker.clone(),
+            self.streams.clone(),
+            Some(Arc::clone(&self.worker_generation)),
+        ));
     }
 
     /// Stores the Rune waker and starts the worker only when a transport is configured.
@@ -702,19 +1498,26 @@ impl RuntimeState {
         let Some(inbox) = self.inbox_tx.clone() else {
             return;
         };
-        self.worker = Some(WorkerHandle::spawn(transport, inbox, self.waker.clone()));
+        self.worker = Some(WorkerHandle::spawn_with_registry(
+            transport,
+            inbox,
+            self.waker.clone(),
+            self.streams.clone(),
+            Some(Arc::clone(&self.worker_generation)),
+        ));
     }
 
     /// Injects a backend message into the UI inbox, used by reply-queue tests.
     pub fn inject_backend(&self, message: BackendMsg) -> bool {
         self.inbox_tx
             .as_ref()
-            .is_some_and(|sender| sender.send(message).is_ok())
+            .is_some_and(|sender| sender.try_send(message).is_ok())
     }
 
     /// Drops the runtime's sender handle to simulate a closed inbox channel.
     pub fn close_inbox_sender(&mut self) {
         self.inbox_tx.take();
+        self.streams.cancel_all();
     }
 
     /// Allocates an active request ID without sending work, used for state-level tests.
@@ -765,14 +1568,98 @@ impl RuntimeState {
         })
     }
 
+    pub fn request_create_thread(
+        &mut self,
+        request: CreateThreadRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        self.request_with(move |generation, request_id| Command::CreateThread {
+            generation,
+            request_id,
+            request,
+        })
+    }
+
+    pub fn request_open_turn(
+        &mut self,
+        thread_id: &str,
+        start_seq: StreamSeq,
+        request: StartTurnRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let thread_id = thread_id.to_owned();
+        self.request_with(move |generation, request_id| Command::OpenTurn {
+            generation,
+            request_id,
+            thread_id,
+            start_seq,
+            request,
+        })
+    }
+
+    pub fn request_open_steer(
+        &mut self,
+        thread_id: &str,
+        start_seq: StreamSeq,
+        request: SteerTurnRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let thread_id = thread_id.to_owned();
+        self.request_with(move |generation, request_id| Command::OpenSteer {
+            generation,
+            request_id,
+            thread_id,
+            start_seq,
+            request,
+        })
+    }
+
+    pub fn request_interrupt_turn(
+        &mut self,
+        thread_id: &str,
+        request: InterruptTurnRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let thread_id = thread_id.to_owned();
+        self.request_with(move |generation, request_id| Command::InterruptTurn {
+            generation,
+            request_id,
+            thread_id,
+            request,
+        })
+    }
+
+    pub fn request_resolve_tool_approval(
+        &mut self,
+        thread_id: &str,
+        approval_id: &str,
+        request: ResolveToolApprovalRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let thread_id = thread_id.to_owned();
+        let approval_id = approval_id.to_owned();
+        self.request_with(move |generation, request_id| Command::ResolveToolApproval {
+            generation,
+            request_id,
+            thread_id,
+            approval_id,
+            request,
+        })
+    }
+
     fn request_with(
         &mut self,
         build: impl FnOnce(ConnectionGen, RequestId) -> Command,
     ) -> Result<RequestId, RuntimeError> {
         let request_id = self.reserve_request()?;
         let command = build(self.generation, request_id);
+        let is_stream = matches!(
+            command,
+            Command::OpenTurn { .. } | Command::OpenSteer { .. }
+        );
+        if is_stream {
+            self.streams.register(request_id);
+        }
         if let Err(error) = self.try_send(command) {
             self.active_requests.remove(&request_id);
+            if is_stream {
+                self.streams.remove(request_id);
+            }
             return Err(error);
         }
         Ok(request_id)

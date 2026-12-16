@@ -420,6 +420,11 @@ impl AppState {
                     Ok(BackendReply::ThreadSnapshot(snapshot)) => {
                         self.apply_thread_snapshot(pending.as_ref(), snapshot)
                     }
+                    Ok(BackendReply::ThreadCreated(_))
+                    | Ok(BackendReply::TurnAccepted { .. })
+                    | Ok(BackendReply::TurnSteered { .. })
+                    | Ok(BackendReply::TurnInterrupted { .. })
+                    | Ok(BackendReply::ToolApprovalResolved { .. }) => false,
                     Err(error) => {
                         if pending
                             .as_ref()
