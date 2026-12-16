@@ -8,6 +8,9 @@ use anvil_client::protocol::api::{
     CopilotDeviceFlowStatus, McpServerStatus, McpTransport, McpTrust, MemoryInspectorSnapshot,
     ProviderAuthStatus, ThreadSnapshot, ThreadSummary, TurnItemContent, TurnStatus,
 };
+use anvil_client::protocol::artifacts::{
+    ChartArtifactSpec, ChartColumnSpec, ChartRowValue, ChartSeriesSpec, ChartType,
+};
 use anvil_client::protocol::events::{ItemDisplayRole, TurnEvent, TurnItemKind};
 
 use anvil_client::protocol::memory::{
@@ -372,6 +375,72 @@ fn all_snapshot_success_fixtures_decode_and_invalid_fixtures_fail() {
         let error = serde_json::from_value::<ThreadSnapshot>(value)
             .expect_err("invalid snapshot must fail");
         assert!(!error.to_string().is_empty(), "{relative}");
+    }
+}
+
+#[test]
+fn chart_success_fixtures_round_trip_and_invalid_charts_fail() {
+    let success_files = fixture_files("charts/success");
+    assert!(success_files.len() >= 5);
+    assert_fixture_round_trip::<ChartArtifactSpec>("charts/success");
+
+    let bar: ChartArtifactSpec =
+        serde_json::from_value(fixture_json("charts/success/bar-data.json"))
+            .expect("decode bar chart");
+    assert_eq!(bar.chart_type, ChartType::Bar);
+    assert_eq!(bar.title.as_deref(), Some("Quarterly Spend"));
+    let columns = bar.columns.as_ref().expect("columns");
+    assert_eq!(columns.len(), 3);
+    assert!(matches!(&columns[0], ChartColumnSpec::Name(name) if name == "quarter"));
+    assert!(matches!(&columns[1], ChartColumnSpec::Column(column) if column.key == "compute"));
+    let series = bar.series.as_ref().expect("series");
+    assert_eq!(series.len(), 2);
+    assert!(matches!(&series[0], ChartSeriesSpec::Name(name) if name == "compute"));
+    let data = bar.data.as_ref().expect("data");
+    assert_eq!(data.len(), 2);
+    assert!(matches!(
+        data[0].get("active"),
+        Some(ChartRowValue::Bool(true))
+    ));
+    assert!(matches!(data[0].get("note"), Some(ChartRowValue::Null)));
+    assert!(matches!(
+        data[0].get("compute"),
+        Some(ChartRowValue::Number(_))
+    ));
+
+    let invalid_files = fixture_files("charts/invalid");
+    assert!(invalid_files.len() >= 7);
+    for (relative, value) in invalid_files {
+        let error = serde_json::from_value::<ChartArtifactSpec>(value)
+            .expect_err("invalid chart fixture must fail");
+        assert!(!error.to_string().is_empty(), "{relative}");
+    }
+
+    let defaulted: ChartArtifactSpec =
+        serde_json::from_value(json!({ "data": [{ "label": "Only", "value": 1 }] }))
+            .expect("type defaults to bar");
+    assert_eq!(defaulted.chart_type, ChartType::Bar);
+    let encoded = serde_json::to_value(&defaulted).expect("serialize chart");
+    assert_eq!(encoded["type"], "bar");
+
+    for invalid in [
+        json!({ "type": "bar" }),
+        json!({ "type": "bar", "data": null }),
+        json!({ "type": "bar", "rows": null }),
+        json!({ "type": "bar", "data": [] }),
+        json!({ "type": "bar", "rows": [] }),
+        json!({ "type": "radar", "data": [{ "x": 1 }] }),
+        json!({ "type": "bar", "title": "   ", "data": [{ "x": 1 }] }),
+        json!({ "type": "bar", "title": "x".repeat(161), "data": [{ "x": 1 }] }),
+        json!({ "type": "bar", "columns": [""], "data": [{ "x": 1 }] }),
+        json!({ "type": "bar", "series": [""], "data": [{ "x": 1 }] }),
+        json!({ "type": "bar", "data": [{ "x": [1] }] }),
+        json!({ "type": "bar", "sortable": null, "data": [{ "x": 1 }] }),
+    ] {
+        assert!(
+            serde_json::from_value::<ChartArtifactSpec>(invalid.clone()).is_err(),
+            "invalid chart must fail: {invalid}"
+        );
     }
 }
 

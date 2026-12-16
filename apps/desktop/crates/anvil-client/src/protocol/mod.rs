@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer};
 use self::route::RouteDecision;
 
 pub mod api;
+pub mod artifacts;
 pub mod events;
 pub mod flags;
 pub mod memory;

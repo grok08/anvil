@@ -1,0 +1,15 @@
+{
+  "type": "area",
+  "title": "Storage",
+  "xKey": "day",
+  "data": [
+    {
+      "day": "Mon",
+      "used": 12
+    },
+    {
+      "day": "Tue",
+      "used": 18
+    }
+  ]
+}

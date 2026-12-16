@@ -1,0 +1,14 @@
+{
+  "type": "bar",
+  "columns": [
+    {
+      "key": "x",
+      "type": "bogus"
+    }
+  ],
+  "data": [
+    {
+      "x": 1
+    }
+  ]
+}

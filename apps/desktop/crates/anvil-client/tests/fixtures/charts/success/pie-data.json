@@ -1,0 +1,14 @@
+{
+  "type": "pie",
+  "title": "Share",
+  "data": [
+    {
+      "name": "A",
+      "value": 40
+    },
+    {
+      "name": "B",
+      "value": 60
+    }
+  ]
+}

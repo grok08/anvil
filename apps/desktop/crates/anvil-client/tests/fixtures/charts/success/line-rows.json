@@ -1,0 +1,35 @@
+{
+  "type": "line",
+  "title": "Latency",
+  "xKey": "month",
+  "columns": [
+    {
+      "key": "month",
+      "type": "date"
+    },
+    {
+      "key": "latency",
+      "label": "Latency",
+      "type": "number"
+    }
+  ],
+  "series": [
+    {
+      "key": "latency",
+      "label": "Latency"
+    }
+  ],
+  "rows": [
+    {
+      "month": "2026-01",
+      "latency": 120.5
+    },
+    {
+      "month": "2026-02",
+      "latency": 98
+    }
+  ],
+  "sortable": false,
+  "showTable": false,
+  "exportCsv": false
+}

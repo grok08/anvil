@@ -1,0 +1,18 @@
+{
+  "type": "table",
+  "title": "Items",
+  "columns": [
+    "name",
+    "value"
+  ],
+  "rows": [
+    {
+      "name": "Alpha",
+      "value": 1
+    },
+    {
+      "name": "Beta",
+      "value": 2
+    }
+  ]
+}
