@@ -1,0 +1,342 @@
+//! Request and response DTOs from `packages/protocol/src/api.ts`.
+
+use serde::de;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use super::flags::PartialExperimentFlags;
+use super::memory::ThreadMemoryMode;
+use super::models::{ModelProfile, ModelSelection};
+use super::{
+    nonempty, nonempty_string_items, nullable_nonempty, optional_non_null, optional_nonempty,
+    trimmed_length,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderUsageMeterStatus {
+    Ok,
+    RateLimited,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUsageMeter {
+    pub status: ProviderUsageMeterStatus,
+    pub percent: f64,
+    pub resets_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderQuotaSummary {
+    pub provider: String,
+    pub rolling: ProviderUsageMeter,
+    pub weekly: ProviderUsageMeter,
+    pub monthly: ProviderUsageMeter,
+}
+
+/// Response body from `GET /api/models`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalog {
+    pub default_model_id: String,
+    pub models: Vec<ModelProfile>,
+    pub skills: Vec<SkillSummary>,
+    pub quota: Option<ProviderQuotaSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSummary {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub user_id: String,
+    #[serde(default, deserialize_with = "nullable_nonempty")]
+    pub project_id: Option<String>,
+    #[serde(deserialize_with = "nonempty")]
+    pub title: String,
+    pub memory_mode: ThreadMemoryMode,
+    #[serde(deserialize_with = "nullable_nonempty")]
+    pub active_leaf_turn_id: Option<String>,
+    #[serde(deserialize_with = "nonempty")]
+    pub created_at: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub updated_at: String,
+}
+
+/// Request-side parent choice for a new turn.
+///
+/// The wire contract has three distinct forms for `parentTurnId`:
+/// omitted follows the thread's current leaf, JSON `null` creates a root turn,
+/// and a string selects an explicit parent turn.
+/// [`ParentTurnId::Omitted`] serializes by omitting the field from the request.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ParentTurnId {
+    #[default]
+    Omitted,
+    Root,
+    Turn(String),
+}
+
+impl ParentTurnId {
+    pub fn turn(id: impl Into<String>) -> Self {
+        Self::Turn(id.into())
+    }
+
+    pub fn is_omitted(&self) -> bool {
+        matches!(self, Self::Omitted)
+    }
+}
+
+impl Serialize for ParentTurnId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Omitted => Err(serde::ser::Error::custom(
+                "omitted parentTurnId has no standalone JSON value",
+            )),
+            Self::Root => serializer.serialize_none(),
+            Self::Turn(id) => serializer.serialize_some(id),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ParentTurnId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Option::<String>::deserialize(deserializer)? {
+            None => Ok(Self::Root),
+            Some(id) if id.is_empty() => {
+                Err(serde::de::Error::custom("parentTurnId must not be empty"))
+            }
+            Some(id) => Ok(Self::Turn(id)),
+        }
+    }
+}
+
+/// A request field that distinguishes omitted, JSON `null` and an explicit value.
+///
+/// [`NullableField::Omitted`] serializes by omitting the field from the request.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NullableField<T> {
+    #[default]
+    Omitted,
+    Null,
+    Value(T),
+}
+
+impl<T> NullableField<T> {
+    pub fn is_omitted(&self) -> bool {
+        matches!(self, Self::Omitted)
+    }
+}
+
+impl<T: Serialize> Serialize for NullableField<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Omitted => Err(serde::ser::Error::custom(
+                "omitted field has no standalone JSON value",
+            )),
+            Self::Null => serializer.serialize_none(),
+            Self::Value(value) => serializer.serialize_some(value),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NullableField<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Option::<T>::deserialize(deserializer)? {
+            None => Ok(Self::Null),
+            Some(value) => Ok(Self::Value(value)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartTurnRequest {
+    #[serde(deserialize_with = "turn_input")]
+    pub input: String,
+    #[serde(default, skip_serializing_if = "ParentTurnId::is_omitted")]
+    pub parent_turn_id: ParentTurnId,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_nonempty"
+    )]
+    pub client_message_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub model_id: Option<ModelSelection>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub read_only_memory: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub flags: Option<PartialExperimentFlags>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "attachment_ids"
+    )]
+    pub attachment_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerTurnRequest {
+    #[serde(deserialize_with = "nonempty")]
+    pub expected_turn_id: String,
+    #[serde(deserialize_with = "turn_input")]
+    pub input: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_nonempty"
+    )]
+    pub client_message_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub model_id: Option<ModelSelection>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub flags: Option<PartialExperimentFlags>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "attachment_ids"
+    )]
+    pub attachment_ids: Option<Vec<String>>,
+}
+
+fn turn_input<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let input = String::deserialize(d)?;
+    if input.trim().is_empty() {
+        return Err(de::Error::custom("turn input must not be blank"));
+    }
+    Ok(input.trim().to_owned())
+}
+
+fn attachment_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let ids = nonempty_string_items(d)?;
+    if ids.len() > 10 {
+        return Err(de::Error::custom("expected at most ten attachment IDs"));
+    }
+    Ok(Some(ids))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptTurnRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_nonempty"
+    )]
+    pub turn_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateThreadRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_title"
+    )]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub memory_mode: Option<ThreadMemoryMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "NullableField::is_omitted",
+        deserialize_with = "nullable_field_nonempty"
+    )]
+    pub project_id: NullableField<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateThreadRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_title"
+    )]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub memory_mode: Option<ThreadMemoryMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "NullableField::is_omitted",
+        deserialize_with = "nullable_field_nonempty"
+    )]
+    pub project_id: NullableField<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateThreadMemoryModeRequest {
+    pub memory_mode: ThreadMemoryMode,
+}
+
+fn validate_trimmed(name: &str, value: &str, min: usize, max: usize) -> Result<(), String> {
+    trimmed_length(value, name, min, max)
+}
+
+fn optional_title<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(d)?;
+    validate_trimmed("title", &value, 1, 160).map_err(de::Error::custom)?;
+    Ok(Some(value))
+}
+
+fn nullable_field_nonempty<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<NullableField<String>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        None => Ok(NullableField::Null),
+        Some(value) if value.is_empty() => Err(de::Error::custom("expected a nonempty string")),
+        Some(value) => Ok(NullableField::Value(value)),
+    }
+}
