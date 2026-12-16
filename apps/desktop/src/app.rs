@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use anvil_client::Health;
-use anvil_client::protocol::api::{ModelCatalog, ThreadSnapshot, ThreadSummary};
+use anvil_client::protocol::api::{ModelCatalog, ThreadSnapshot, ThreadSummary, TurnStatus};
 use anvil_client::protocol::memory::Project;
 use anvil_client::protocol::models::{AUTO_MODEL_ID, ModelSelection};
 use rune::tok::{TextStyle, type_};
@@ -14,6 +14,7 @@ use crate::views::sidebar::{LocalDate, SIDEBAR_WIDTH, draft_key_for};
 
 use crate::scenes;
 use crate::theme::{self, AnvilKit};
+use crate::turn::TurnState;
 use crate::worker::{
     BackendError, BackendMsg, BackendPayload, BackendReply, Clock, ConnectionGen,
     DEFAULT_SERVER_URL, InboxPoll, MAX_MESSAGES_PER_POLL, RequestId, RuntimeError, RuntimeState,
@@ -219,6 +220,7 @@ pub struct AppState {
     pub last_error: Option<BackendError>,
     pub last_stream: Option<StreamPacket>,
     pub runtime: RuntimeState,
+    pub turn_state: TurnState,
     pub connection_status: ConnectionStatus,
     pub health_status: LoadState,
     pub catalog_status: LoadState,
@@ -261,6 +263,7 @@ impl Default for AppState {
             last_error: None,
             last_stream: None,
             runtime: RuntimeState::default(),
+            turn_state: TurnState::default(),
             connection_status: ConnectionStatus::default(),
             health_status: LoadState::default(),
             catalog_status: LoadState::default(),
@@ -449,6 +452,9 @@ impl AppState {
                 }
                 self.runtime
                     .record_stream_sequence(packet.thread_id.clone(), packet.seq);
+                self.turn_state.set_clock(self.runtime.clock());
+                self.turn_state.apply_packet(&packet);
+                self.sync_turn_thread_flags();
                 self.last_stream = Some(packet);
                 self.runtime.record_applied();
                 true
@@ -469,6 +475,24 @@ impl AppState {
                 }
             }
         }
+    }
+
+    fn sync_turn_thread_flags(&mut self) {
+        let mut running = HashSet::new();
+        let mut awaiting = HashSet::new();
+        for (thread_id, turn) in self.turn_state.turns() {
+            if turn.status == TurnStatus::Running {
+                running.insert(thread_id.clone());
+            }
+            if turn.has_pending_approvals() {
+                awaiting.insert(thread_id.clone());
+            }
+        }
+        for thread_id in self.turn_state.pending_turns().keys() {
+            running.insert(thread_id.clone());
+        }
+        self.running_thread_ids = running;
+        self.awaiting_approval_thread_ids = awaiting;
     }
 
     fn apply_resource_error(&mut self, kind: ResourceKind, error: BackendError) -> bool {
@@ -1030,7 +1054,15 @@ pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     if state.run_due_work(now) {
         changed = true;
     }
-    if let Some(due_at) = state.runtime.next_deadline() {
+    if state.turn_state.step() {
+        changed = true;
+        state.sync_turn_thread_flags();
+    }
+    let due_at = match (state.runtime.next_deadline(), state.turn_state.next_deadline()) {
+        (Some(runtime), Some(turn)) => Some(runtime.min(turn)),
+        (runtime, turn) => runtime.or(turn),
+    };
+    if let Some(due_at) = due_at {
         let delay = (due_at - now).max(0.0);
         tx.wake_at(t + delay);
     }

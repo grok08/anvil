@@ -7,8 +7,11 @@ use anvil_client::protocol::events::{
     SourceKind, TurnEvent, TurnItemKind, TurnStage,
 };
 use anvil_client::protocol::route::{AnswerShape, EffortTier, MemoryDepth, TaskType};
-use anvil_desktop::worker::{FakeClock, StreamPacket};
-use anvil_desktop::{DEFAULT_FRAME_DURATION_SECS, DEFAULT_TOOL_BATCH_SECS, TurnState};
+use anvil_desktop::worker::{BackendMsg, BackendPayload, FakeClock, RuntimeState, StreamPacket};
+use anvil_desktop::{
+    AppState, DEFAULT_FRAME_DURATION_SECS, DEFAULT_TOOL_BATCH_SECS, TurnState, poll,
+};
+use rune::Tx;
 
 #[derive(Clone)]
 struct ScriptedPacket {
@@ -103,6 +106,14 @@ fn drain_frames(clock: &FakeClock, turns: &mut TurnState, thread_id: &str) -> us
         turns.step();
     }
     frames
+}
+
+fn message_for(state: &AppState, request_id: u64, packet: StreamPacket) -> BackendMsg {
+    BackendMsg {
+        generation: state.runtime.generation(),
+        request_id,
+        payload: BackendPayload::StreamPacket(packet),
+    }
 }
 
 #[test]
@@ -797,6 +808,103 @@ fn obsolete_packets_and_foreign_turns_are_ignored() {
             .map(|item| item.text.as_str()),
         Some("Alpha provisional")
     );
+}
+
+#[test]
+fn app_state_tracks_hidden_thread_approvals_and_poll_advances_live_turns() {
+    let fake = Arc::new(FakeClock::new(0.0));
+    let mut runtime = RuntimeState::with_clock(fake.clone());
+    assert_eq!(runtime.connect("http://127.0.0.1:3001").unwrap(), 1);
+    let mut state = AppState::with_runtime(runtime);
+    state.selected_thread_id = Some("thread-visible".to_owned());
+    let request = state
+        .runtime
+        .reserve_request()
+        .expect("reserve stream request");
+
+    let approval_packets = load_fixture("approval_resolution.sse");
+    for packet in &approval_packets[..6] {
+        let message = message_for(&state, request, packet.packet());
+        assert!(
+            state.apply(message),
+            "approval packet {} applied",
+            packet.seq
+        );
+    }
+    assert_eq!(
+        state.selected_thread_id.as_deref(),
+        Some("thread-visible"),
+        "background thread state does not change selection"
+    );
+    assert!(state.running_thread_ids.contains("thr_approval"));
+    assert!(state.awaiting_approval_thread_ids.contains("thr_approval"));
+    let live = state
+        .turn_state
+        .turn("thr_approval")
+        .expect("hidden thread live turn");
+    assert_eq!(live.pending_approvals.len(), 1);
+    assert_eq!(live.pending_approvals[0].approval_id, "apr_second");
+
+    let completion_message = message_for(&state, request, approval_packets[6].packet());
+    assert!(state.apply(completion_message));
+    let live = state
+        .turn_state
+        .turn("thr_approval")
+        .expect("hidden thread live turn");
+    assert_eq!(live.status, TurnStatus::Completed);
+    assert!(live.pending_approvals.is_empty());
+    assert!(!state.awaiting_approval_thread_ids.contains("thr_approval"));
+    assert!(!state.running_thread_ids.contains("thr_approval"));
+
+    let completion_packets = load_fixture("completion.sse");
+    for packet in &completion_packets[..5] {
+        let message = message_for(&state, request, packet.packet());
+        assert!(
+            state.apply(message),
+            "completion packet {} applied",
+            packet.seq
+        );
+    }
+    let live = state
+        .turn_state
+        .turn("thr_completion")
+        .expect("completion live turn");
+    assert_eq!(live.status, TurnStatus::Running);
+    assert!(state.running_thread_ids.contains("thr_completion"));
+    assert_eq!(
+        state.turn_state.next_deadline(),
+        Some(DEFAULT_FRAME_DURATION_SECS)
+    );
+
+    let mut frames = 0;
+    while !state
+        .turn_state
+        .turn("thr_completion")
+        .is_some_and(|live| live.final_status_applied())
+    {
+        frames += 1;
+        assert!(frames <= 12, "app poll must drain prose in bounded frames");
+        fake.advance(DEFAULT_FRAME_DURATION_SECS);
+        let mut tx = Tx::default();
+        assert!(poll(&mut state, fake.now(), &mut tx));
+    }
+    let live = state
+        .turn_state
+        .turn("thr_completion")
+        .expect("completion live turn");
+    assert_eq!(live.status, TurnStatus::Completed);
+    assert_eq!(
+        live.item("itm_completion_answer")
+            .map(|item| item.text.as_str()),
+        Some(
+            "Completion answer keeps draining prose across multiple frames so the final status waits before it is applied exactly once."
+        )
+    );
+    assert!(!state.running_thread_ids.contains("thr_completion"));
+    assert_eq!(state.turn_state.next_deadline(), None);
+    let mut tx = Tx::default();
+    assert!(!poll(&mut state, fake.now(), &mut tx));
+    assert!(!state.awaiting_approval_thread_ids.contains("thr_approval"));
 }
 
 #[test]
