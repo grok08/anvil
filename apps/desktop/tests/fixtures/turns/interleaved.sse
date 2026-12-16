@@ -1,0 +1,48 @@
+id: thr_alpha:1
+data: {"type":"turn/started","threadId":"thr_alpha","turnId":"trn_alpha","clientMessageId":"msg_alpha","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+id: thr_beta:1
+data: {"type":"turn/started","threadId":"thr_beta","turnId":"trn_beta","clientMessageId":"msg_beta","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+id: thr_alpha:2
+data: {"type":"item/started","threadId":"thr_alpha","turnId":"trn_alpha","itemId":"itm_alpha_answer","role":"bubble","itemKind":"agentMessage"}
+
+id: thr_beta:2
+data: {"type":"item/started","threadId":"thr_beta","turnId":"trn_beta","itemId":"itm_beta_answer","role":"bubble","itemKind":"agentMessage"}
+
+id: thr_alpha:3
+data: {"type":"item/agentMessage/delta","threadId":"thr_alpha","turnId":"trn_alpha","itemId":"itm_alpha_answer","delta":"Alpha provisional"}
+
+id: thr_beta:3
+data: {"type":"item/agentMessage/delta","threadId":"thr_beta","turnId":"trn_beta","itemId":"itm_beta_answer","delta":"Beta provisional"}
+
+id: thr_alpha:4
+data: {"type":"source/registered","threadId":"thr_alpha","turnId":"trn_alpha","source":{"id":1,"url":"https://alpha.example.com/source","title":"Alpha Source","domain":"alpha.example.com","snippet":"Alpha snippet.","extractedChars":120,"kind":"web"}}
+
+id: thr_beta:4
+data: {"type":"source/registered","threadId":"thr_beta","turnId":"trn_beta","source":{"id":1,"url":"https://beta.example.com/source","title":"Beta Source","domain":"beta.example.com","snippet":"Beta snippet.","extractedChars":240,"kind":"web"}}
+
+id: thr_alpha:5
+data: {"type":"item/agentMessage/replace","threadId":"thr_alpha","turnId":"trn_alpha","itemId":"itm_alpha_answer","text":"Alpha final"}
+
+id: thr_beta:5
+data: {"type":"item/agentMessage/delta","threadId":"thr_beta","turnId":"trn_beta","itemId":"itm_beta_answer","delta":" continues"}
+
+id: thr_alpha:6
+data: {"type":"item/agentMessage/delta","threadId":"thr_alpha","turnId":"trn_alpha","itemId":"itm_alpha_answer","delta":" line"}
+
+id: thr_beta:6
+data: {"type":"item/agentMessage/replace","threadId":"thr_beta","turnId":"trn_beta","itemId":"itm_beta_answer","text":"Beta final"}
+
+id: thr_alpha:7
+data: {"type":"turn/stage","threadId":"thr_alpha","turnId":"trn_alpha","stage":"drafting"}
+
+id: thr_beta:7
+data: {"type":"item/agentMessage/delta","threadId":"thr_beta","turnId":"trn_beta","itemId":"itm_beta_answer","delta":" line"}
+
+id: thr_alpha:8
+data: {"type":"turn/completed","threadId":"thr_alpha","turnId":"trn_alpha","status":"completed","usage":{"inputTokens":11,"outputTokens":22,"totalTokens":33}}
+
+id: thr_beta:8
+data: {"type":"turn/completed","threadId":"thr_beta","turnId":"trn_beta","status":"completed","usage":{"inputTokens":44,"outputTokens":55,"totalTokens":99}}
+

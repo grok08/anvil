@@ -1,0 +1,15 @@
+id: thr_sources:1
+data: {"type":"turn/started","threadId":"thr_sources","turnId":"trn_sources","clientMessageId":"msg_sources","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+id: thr_sources:2
+data: {"type":"source/registered","threadId":"thr_sources","turnId":"trn_sources","source":{"id":2,"url":"https://example.com/second","title":"Second source","domain":"example.com","snippet":"Second snippet.","extractedChars":20,"kind":"web"}}
+
+id: thr_sources:3
+data: {"type":"source/registered","threadId":"thr_sources","turnId":"trn_sources","source":{"id":1,"url":"https://example.com/first","title":"First source","domain":"example.com","snippet":"First snippet.","extractedChars":10,"kind":"web"}}
+
+id: thr_sources:4
+data: {"type":"source/registered","threadId":"thr_sources","turnId":"trn_sources","source":{"id":2,"url":"https://example.com/duplicate","title":"Duplicate second","domain":"example.com","snippet":"Duplicate snippet.","extractedChars":30,"kind":"web"}}
+
+id: thr_sources:5
+data: {"type":"turn/completed","threadId":"thr_sources","turnId":"trn_sources","status":"completed"}
+

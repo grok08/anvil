@@ -1,0 +1,12 @@
+id: thr_failure:1
+data: {"type":"turn/started","threadId":"thr_failure","turnId":"trn_failure","clientMessageId":"msg_failure","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+id: thr_failure:2
+data: {"type":"item/started","threadId":"thr_failure","turnId":"trn_failure","itemId":"itm_failure_answer","role":"bubble","itemKind":"agentMessage"}
+
+id: thr_failure:3
+data: {"type":"item/agentMessage/delta","threadId":"thr_failure","turnId":"trn_failure","itemId":"itm_failure_answer","delta":"Partial failure answer"}
+
+id: thr_failure:4
+data: {"type":"turn/completed","threadId":"thr_failure","turnId":"trn_failure","status":"failed","error":{"code":"provider_error","message":"The model provider returned an error.","retryable":true}}
+

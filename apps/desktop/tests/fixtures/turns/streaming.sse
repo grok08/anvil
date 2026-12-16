@@ -1,0 +1,30 @@
+id: thr_stream:1
+data: {"type":"turn/started","threadId":"thr_stream","turnId":"trn_stream","clientMessageId":"msg_stream","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+id: thr_stream:2
+data: {"type":"item/started","threadId":"thr_stream","turnId":"trn_stream","itemId":"itm_stream_reason","role":"work","itemKind":"reasoningSummary"}
+
+id: thr_stream:3
+data: {"type":"item/reasoningSummary/delta","threadId":"thr_stream","turnId":"trn_stream","itemId":"itm_stream_reason","summaryIndex":0,"delta":"Think"}
+
+id: thr_stream:4
+data: {"type":"item/started","threadId":"thr_stream","turnId":"trn_stream","itemId":"itm_stream_answer","role":"bubble","itemKind":"agentMessage"}
+
+id: thr_stream:5
+data: {"type":"item/agentMessage/delta","threadId":"thr_stream","turnId":"trn_stream","itemId":"itm_stream_answer","delta":"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST"}
+
+id: thr_stream:6
+data: {"type":"item/started","threadId":"thr_stream","turnId":"trn_stream","itemId":"itm_stream_tool","role":"work","itemKind":"toolCall"}
+
+id: thr_stream:7
+data: {"type":"item/toolOutput/delta","threadId":"thr_stream","turnId":"trn_stream","itemId":"itm_stream_tool","delta":"tool one\n"}
+
+id: thr_stream:8
+data: {"type":"item/toolOutput/delta","threadId":"thr_stream","turnId":"trn_stream","itemId":"itm_stream_tool","delta":"tool two\n"}
+
+id: thr_stream:9
+data: {"type":"item/agentMessage/delta","threadId":"thr_stream","turnId":"trn_stream","itemId":"itm_stream_answer","delta":" tail"}
+
+id: thr_stream:10
+data: {"type":"turn/completed","threadId":"thr_stream","turnId":"trn_stream","status":"completed"}
+

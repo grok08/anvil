@@ -2,6 +2,7 @@ pub mod app;
 pub mod scenes;
 pub mod scheduler;
 pub mod theme;
+pub mod turn;
 pub mod views;
 pub mod worker;
 
@@ -12,6 +13,7 @@ pub use scheduler::{
     StreamSchedulerCallbacks, StreamSchedulerOptions,
 };
 pub use theme::{AnvilKit, AnvilTokens};
+pub use turn::{LiveArtifact, LiveItem, LiveTurn, PendingApproval, TurnState};
 pub use worker::{
     BackendError, BackendMsg, BackendPayload, BackendReply, Clock, Command, ConnectionGen,
     DEFAULT_SERVER_URL, FakeClock, HttpTransport, RequestId, RuntimeError, RuntimeState,

@@ -1,0 +1,18 @@
+id: thr_correction:1
+data: {"type":"turn/started","threadId":"thr_correction","turnId":"trn_correction","clientMessageId":"msg_correction","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+id: thr_correction:2
+data: {"type":"item/started","threadId":"thr_correction","turnId":"trn_correction","itemId":"itm_correction_answer","role":"bubble","itemKind":"agentMessage"}
+
+id: thr_correction:3
+data: {"type":"item/agentMessage/delta","threadId":"thr_correction","turnId":"trn_correction","itemId":"itm_correction_answer","delta":"Provisional draft text that is long enough to require multiple frames"}
+
+id: thr_correction:4
+data: {"type":"item/agentMessage/replace","threadId":"thr_correction","turnId":"trn_correction","itemId":"itm_correction_answer","text":"Corrected answer"}
+
+id: thr_correction:5
+data: {"type":"item/agentMessage/delta","threadId":"thr_correction","turnId":"trn_correction","itemId":"itm_correction_answer","delta":" after correction"}
+
+id: thr_correction:6
+data: {"type":"turn/completed","threadId":"thr_correction","turnId":"trn_correction","status":"completed"}
+

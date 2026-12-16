@@ -1,0 +1,21 @@
+id: thr_completion:1
+data: {"type":"turn/started","threadId":"thr_completion","turnId":"trn_completion","clientMessageId":"msg_completion","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+id: thr_completion:2
+data: {"type":"item/started","threadId":"thr_completion","turnId":"trn_completion","itemId":"itm_completion_answer","role":"bubble","itemKind":"agentMessage"}
+
+id: thr_completion:3
+data: {"type":"item/agentMessage/delta","threadId":"thr_completion","turnId":"trn_completion","itemId":"itm_completion_answer","delta":"Completion answer keeps draining prose across multiple frames so the final status waits"}
+
+id: thr_completion:4
+data: {"type":"item/agentMessage/delta","threadId":"thr_completion","turnId":"trn_completion","itemId":"itm_completion_answer","delta":" before it is applied exactly once."}
+
+id: thr_completion:5
+data: {"type":"turn/completed","threadId":"thr_completion","turnId":"trn_completion","status":"completed","usage":{"inputTokens":120,"outputTokens":340,"reasoningTokens":40,"cachedInputTokens":10,"totalTokens":460,"costUsd":0.0125}}
+
+id: thr_completion:6
+data: {"type":"turn/completed","threadId":"thr_completion","turnId":"trn_completion","status":"failed","error":{"code":"duplicate_completion","message":"This duplicate completion must be ignored.","retryable":false}}
+
+id: thr_completion:7
+data: {"type":"item/agentMessage/delta","threadId":"thr_completion","turnId":"trn_completion","itemId":"itm_completion_answer","delta":" Late ignored text."}
+

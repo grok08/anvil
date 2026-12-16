@@ -1,0 +1,21 @@
+id: thr_approval:1
+data: {"type":"turn/started","threadId":"thr_approval","turnId":"trn_approval","clientMessageId":"msg_approval","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+id: thr_approval:2
+data: {"type":"item/started","threadId":"thr_approval","turnId":"trn_approval","itemId":"itm_approval_tool","role":"work","itemKind":"toolCall"}
+
+id: thr_approval:3
+data: {"type":"tool/approvalRequired","threadId":"thr_approval","turnId":"trn_approval","itemId":"itm_approval_tool","approvalId":"apr_first","server":"filesystem","toolName":"write_file","argsPreview":"{\"path\":\"notes.md\"}","reason":"Writes outside the workspace"}
+
+id: thr_approval:4
+data: {"type":"tool/approvalRequired","threadId":"thr_approval","turnId":"trn_approval","itemId":"itm_approval_tool","approvalId":"apr_first","server":"other","toolName":"duplicate_tool","argsPreview":"{}","reason":"Duplicate should be ignored"}
+
+id: thr_approval:5
+data: {"type":"tool/approvalRequired","threadId":"thr_approval","turnId":"trn_approval","itemId":"itm_approval_tool","approvalId":"apr_second","server":"shell","toolName":"run","argsPreview":"{\"cmd\":\"ls\"}","reason":"Runs a command"}
+
+id: thr_approval:6
+data: {"type":"tool/approvalResolved","threadId":"thr_approval","turnId":"trn_approval","itemId":"itm_approval_tool","approvalId":"apr_first","decision":"approve"}
+
+id: thr_approval:7
+data: {"type":"turn/completed","threadId":"thr_approval","turnId":"trn_approval","status":"completed"}
+

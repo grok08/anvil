@@ -1,0 +1,15 @@
+id: thr_unknown:1
+data: {"type":"turn/started","threadId":"thr_unknown","turnId":"trn_unknown","clientMessageId":"msg_unknown","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+id: thr_unknown:2
+data: {"type":"future/progress","threadId":"thr_unknown","turnId":"trn_unknown","percent":42,"detail":"Unrecognized progress"}
+
+id: thr_unknown:3
+data: {"type":"item/started","threadId":"thr_unknown","turnId":"trn_unknown","itemId":"itm_unknown_answer","role":"bubble","itemKind":"agentMessage"}
+
+id: thr_unknown:4
+data: {"type":"item/agentMessage/delta","threadId":"thr_unknown","turnId":"trn_unknown","itemId":"itm_unknown_answer","delta":"Known text"}
+
+id: thr_unknown:5
+data: {"type":"turn/completed","threadId":"thr_unknown","turnId":"trn_unknown","status":"completed"}
+

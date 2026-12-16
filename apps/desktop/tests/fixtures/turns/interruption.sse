@@ -1,0 +1,12 @@
+id: thr_interrupt:1
+data: {"type":"turn/started","threadId":"thr_interrupt","turnId":"trn_interrupt","clientMessageId":"msg_interrupt","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+id: thr_interrupt:2
+data: {"type":"item/started","threadId":"thr_interrupt","turnId":"trn_interrupt","itemId":"itm_interrupt_answer","role":"bubble","itemKind":"agentMessage"}
+
+id: thr_interrupt:3
+data: {"type":"item/agentMessage/delta","threadId":"thr_interrupt","turnId":"trn_interrupt","itemId":"itm_interrupt_answer","delta":"Interrupted answer"}
+
+id: thr_interrupt:4
+data: {"type":"turn/completed","threadId":"thr_interrupt","turnId":"trn_interrupt","status":"interrupted","usage":{"inputTokens":10,"outputTokens":4,"totalTokens":14}}
+

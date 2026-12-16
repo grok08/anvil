@@ -1,0 +1,81 @@
+id: thr_full:1
+data: {"type":"turn/started","threadId":"thr_full","turnId":"trn_full","clientMessageId":"msg_full","resolvedModelId":"opencode-go/deepseek-v4.1-flash","escalatedFromModelId":"opencode-go/glm-5.3","route":{"taskType":"deep_research","effort":"deep","answerShape":"structured_guide","needsWebSearch":true,"searchQueries":["anvil live state","rune turn events"],"needsCodeSandbox":false,"memoryDepth":"full_curated","candidateSkillNames":["research-brief"],"shouldClarify":false}}
+
+id: thr_full:2
+data: {"type":"turn/stage","threadId":"thr_full","turnId":"trn_full","stage":"searching","detail":"Looking up sources"}
+
+id: thr_full:3
+data: {"type":"item/started","threadId":"thr_full","turnId":"trn_full","itemId":"itm_reason","role":"work","itemKind":"reasoningSummary"}
+
+id: thr_full:4
+data: {"type":"item/started","threadId":"thr_full","turnId":"trn_full","itemId":"itm_answer","role":"bubble","itemKind":"agentMessage"}
+
+id: thr_full:5
+data: {"type":"item/reasoningSummary/delta","threadId":"thr_full","turnId":"trn_full","itemId":"itm_reason","summaryIndex":0,"delta":"First thought. "}
+
+id: thr_full:6
+data: {"type":"item/reasoningSummary/delta","threadId":"thr_full","turnId":"trn_full","itemId":"itm_reason","summaryIndex":1,"delta":"Second thought."}
+
+id: thr_full:7
+data: {"type":"item/reasoningSummary/delta","threadId":"thr_full","turnId":"trn_full","itemId":"itm_reason","summaryIndex":0,"delta":"More first."}
+
+id: thr_full:8
+data: {"type":"item/started","threadId":"thr_full","turnId":"trn_full","itemId":"itm_tool","role":"work","itemKind":"toolCall"}
+
+id: thr_full:9
+data: {"type":"item/toolOutput/delta","threadId":"thr_full","turnId":"trn_full","itemId":"itm_tool","delta":"line 1\n"}
+
+id: thr_full:10
+data: {"type":"item/toolOutput/delta","threadId":"thr_full","turnId":"trn_full","itemId":"itm_tool","delta":"line 2\n"}
+
+id: thr_full:11
+data: {"type":"item/started","threadId":"thr_full","turnId":"trn_full","itemId":"itm_artifact","role":"work","itemKind":"artifact"}
+
+id: thr_full:12
+data: {"type":"item/artifact/delta","threadId":"thr_full","turnId":"trn_full","itemId":"itm_artifact","artifactId":"art_1","mimeType":"text/html","title":"Report","delta":"\u003c!doctype html\u003e"}
+
+id: thr_full:13
+data: {"type":"item/artifact/delta","threadId":"thr_full","turnId":"trn_full","itemId":"itm_artifact","artifactId":"art_1","mimeType":"text/html","title":"Report","delta":"\u003cp\u003eok\u003c/p\u003e"}
+
+id: thr_full:14
+data: {"type":"item/completed","threadId":"thr_full","turnId":"trn_full","itemId":"itm_artifact"}
+
+id: thr_full:15
+data: {"type":"item/agentMessage/delta","threadId":"thr_full","turnId":"trn_full","itemId":"itm_answer","delta":"Draft answer"}
+
+id: thr_full:16
+data: {"type":"item/agentMessage/replace","threadId":"thr_full","turnId":"trn_full","itemId":"itm_answer","text":"Final answer"}
+
+id: thr_full:17
+data: {"type":"item/agentMessage/delta","threadId":"thr_full","turnId":"trn_full","itemId":"itm_answer","delta":" with detail."}
+
+id: thr_full:18
+data: {"type":"item/completed","threadId":"thr_full","turnId":"trn_full","itemId":"itm_answer"}
+
+id: thr_full:19
+data: {"type":"source/registered","threadId":"thr_full","turnId":"trn_full","source":{"id":1,"url":"https://example.com/report","title":"Example Report","domain":"example.com","publishedAt":"2026-12-15","snippet":"A short snippet.","extractedChars":4200,"kind":"web"}}
+
+id: thr_full:20
+data: {"type":"source/registered","threadId":"thr_full","turnId":"trn_full","source":{"id":2,"url":"https://docs.example.com/anvil","title":"Anvil Docs","domain":"docs.example.com","snippet":"Local documentation.","extractedChars":900,"kind":"doc"}}
+
+id: thr_full:21
+data: {"type":"memory/applied","threadId":"thr_full","turnId":"trn_full","citations":[{"memoryId":"fact_01","bucket":"SAVED_MEMORY","summary":"Prefers concise answers.","confidence":0.92}]}
+
+id: thr_full:22
+data: {"type":"attempt/recorded","threadId":"thr_full","turnId":"trn_full","attempt":{"subsystem":"memory","target":"memory:curator","outcome":"succeeded","reason":"Matched saved preference","durationMs":12.25}}
+
+id: thr_full:23
+data: {"type":"attempt/recorded","threadId":"thr_full","turnId":"trn_full","attempt":{"subsystem":"search","target":"web:anvil","outcome":"skipped","durationMs":0.5}}
+
+id: thr_full:24
+data: {"type":"turn/followups","threadId":"thr_full","turnId":"trn_full","suggestions":["Compare with SQLite","Show the sources"]}
+
+id: thr_full:25
+data: {"type":"tool/approvalRequired","threadId":"thr_full","turnId":"trn_full","itemId":"itm_tool","approvalId":"apr_all","server":"filesystem","toolName":"write_file","argsPreview":"{\"path\":\"notes.md\"}","reason":"Writes outside the workspace"}
+
+id: thr_full:26
+data: {"type":"tool/approvalResolved","threadId":"thr_full","turnId":"trn_full","itemId":"itm_tool","approvalId":"apr_all","decision":"approve"}
+
+id: thr_full:27
+data: {"type":"turn/completed","threadId":"thr_full","turnId":"trn_full","status":"completed","usage":{"inputTokens":120,"outputTokens":340,"reasoningTokens":40,"cachedInputTokens":10,"totalTokens":460,"costUsd":0.0125}}
+
