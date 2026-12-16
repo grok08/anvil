@@ -1,4 +1,5 @@
 pub mod app;
+pub mod drafts;
 pub mod scenes;
 pub mod scheduler;
 pub mod theme;
@@ -7,6 +8,11 @@ pub mod views;
 pub mod worker;
 
 pub use app::{AppState, SceneMode, app, app_spec, poll, run, setup, view};
+pub use drafts::{
+    DraftAck, DraftMap, DraftRepository, DraftStore, FileDraftRepository, clear_sent_draft,
+    compact_drafts, decode_drafts, default_drafts_path, drafts_path_for_dirs, encode_drafts,
+    load_drafts_file, save_drafts_file,
+};
 pub use scheduler::{
     DEFAULT_CHARS_PER_FRAME, DEFAULT_FRAME_DURATION_SECS, DEFAULT_MAX_DRAIN_FRAMES,
     DEFAULT_MAX_PROSE_BUFFER_CHARS, DEFAULT_TOOL_BATCH_SECS, StreamScheduler,
