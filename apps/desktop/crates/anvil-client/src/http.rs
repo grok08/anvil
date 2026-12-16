@@ -1,0 +1,441 @@
+//! Blocking REST client for a local Anvil server.
+//!
+//! The client only connects to loopback HTTP origins. It disables environment
+//! proxies and redirect following, never retries a request, bounds response
+//! bodies, and encodes every path segment and query value itself. Clones share
+//! the connection pool and every method takes `&self`, so REST calls are safe
+//! concurrently and a streaming reader can coexist with control calls.
+
+use std::fmt;
+use std::io::{self, Read};
+use std::net::IpAddr;
+use std::str::FromStr;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::from_slice;
+use ureq::http::Uri;
+
+use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
+use crate::protocol::api::{ModelCatalog, ThreadSnapshot, ThreadSummary};
+use crate::protocol::memory::Project;
+
+/// Maximum accepted success response body size.
+pub const MAX_RESPONSE_BODY_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum captured error response body preview size.
+pub const MAX_ERROR_BODY_BYTES: u64 = 4 * 1024;
+
+/// Response from `GET /api/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Health {
+    pub ok: bool,
+    pub version: String,
+}
+
+/// A blocking client bound to one validated loopback HTTP server origin.
+#[derive(Clone)]
+pub struct Client {
+    origin: String,
+    agent: ureq::Agent,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Client")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Client {
+    /// Create a client for a loopback HTTP origin such as `http://127.0.0.1:3001`.
+    ///
+    /// Rejects non-HTTP schemes, non-loopback hosts, credentials, query strings
+    /// and non-origin paths without echoing the supplied endpoint.
+    pub fn new(base_url: &str) -> Result<Self, ClientError> {
+        let origin = validate_endpoint(base_url)?;
+        // Explicitly clear any environment/system proxy, never follow redirects,
+        // and keep no idle sockets so a request cannot be retried on a stale
+        // pooled connection. Active streaming connections are unaffected.
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .max_redirects(0)
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
+            .user_agent(format!("anvil/{}", env!("CARGO_PKG_VERSION")))
+            .build();
+        let agent = ureq::Agent::new_with_config(config);
+        Ok(Self { origin, agent })
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// `GET /api/health`
+    pub fn health(&self) -> Result<Health, ClientError> {
+        let path = "/api/health";
+        self.send_json("GET", path, path, None)
+    }
+
+    /// `GET /api/models?includeQuota=false`
+    pub fn catalog(&self) -> Result<ModelCatalog, ClientError> {
+        let display_path = "/api/models";
+        let path = with_query(display_path, &[("includeQuota", "false")]);
+        self.send_json("GET", &path, display_path, None)
+    }
+
+    /// `GET /api/projects`
+    pub fn list_projects(&self) -> Result<Vec<Project>, ClientError> {
+        let path = "/api/projects";
+        let envelope: ProjectsEnvelope = self.send_json("GET", path, path, None)?;
+        Ok(envelope.projects)
+    }
+
+    /// `GET /api/threads`
+    pub fn list_threads(&self) -> Result<Vec<ThreadSummary>, ClientError> {
+        let path = "/api/threads";
+        let envelope: ThreadsEnvelope = self.send_json("GET", path, path, None)?;
+        Ok(envelope.threads)
+    }
+
+    /// `GET /api/threads/:id`
+    pub fn get_thread_snapshot(&self, thread_id: &str) -> Result<ThreadSnapshot, ClientError> {
+        let path = thread_path(thread_id, None)?;
+        self.send_json("GET", &path, &path, None)
+    }
+
+    fn send_json<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        path: &str,
+        display_path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<T, ClientError> {
+        let response = self.send(method, path, display_path, body)?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let error = read_http_error(response, method, display_path, status);
+            return Err(ClientError::Http(error));
+        }
+
+        let mut response = response;
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
+            .read_to_vec()
+            .map_err(|source| match source {
+                ureq::Error::BodyExceedsLimit(limit) => ClientError::ResponseTooLarge {
+                    method,
+                    path: display_path.to_owned(),
+                    limit,
+                },
+                source => transport_error(method, display_path, source),
+            })?;
+        from_slice(&bytes).map_err(|source| {
+            ClientError::Schema(SchemaError {
+                method,
+                path: display_path.to_owned(),
+                context: "decode response",
+                source,
+            })
+        })
+    }
+
+    fn send(
+        &self,
+        method: &'static str,
+        path: &str,
+        display_path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<ureq::http::Response<ureq::Body>, ClientError> {
+        let url = format!("{}{}", self.origin, path);
+        let result = match method {
+            "GET" => self
+                .agent
+                .get(&url)
+                .header("Accept", "application/json")
+                .call(),
+            "DELETE" => self
+                .agent
+                .delete(&url)
+                .header("Accept", "application/json")
+                .call(),
+            "POST" => self
+                .agent
+                .post(&url)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .send(body.unwrap_or_default()),
+            "PATCH" => self
+                .agent
+                .patch(&url)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .send(body.unwrap_or_default()),
+            _ => {
+                return Err(ClientError::InvalidRequest {
+                    parameter: "method",
+                    reason: "unsupported method",
+                });
+            }
+        };
+        result.map_err(|source| transport_error(method, display_path, source))
+    }
+}
+
+#[derive(Deserialize)]
+struct ThreadsEnvelope {
+    threads: Vec<ThreadSummary>,
+}
+
+#[derive(Deserialize)]
+struct ProjectsEnvelope {
+    projects: Vec<Project>,
+}
+
+#[derive(Deserialize)]
+struct ErrorEnvelope {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+fn validate_endpoint(base_url: &str) -> Result<String, EndpointError> {
+    let reject = |reason| Err(EndpointError { reason });
+    if base_url.is_empty() {
+        return reject("endpoint must not be empty");
+    }
+    if base_url
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return reject("endpoint must not contain whitespace or control characters");
+    }
+    if base_url.contains('#') {
+        return reject("endpoint must not include a fragment");
+    }
+    let uri = match Uri::from_str(base_url) {
+        Ok(uri) => uri,
+        Err(_) => return reject("endpoint is not a valid URL"),
+    };
+    let scheme = uri.scheme_str().unwrap_or_default();
+    if !scheme.eq_ignore_ascii_case("http") {
+        return reject("endpoint must use http:// on a loopback address");
+    }
+    let Some(authority) = uri.authority() else {
+        return reject("endpoint must include a host");
+    };
+    if authority.as_str().contains('@') {
+        return reject("endpoint must not include credentials");
+    }
+    if uri.query().is_some() || base_url.contains('?') {
+        return reject("endpoint must not include a query string");
+    }
+    let path = uri.path();
+    if !path.is_empty() && path != "/" {
+        return reject("endpoint must be an origin without a path");
+    }
+    let host = match uri.host() {
+        Some(host) => host,
+        None => return reject("endpoint must include a host"),
+    };
+    if !is_loopback_host(host) {
+        return reject("endpoint host must be a loopback address (127.0.0.1, ::1, or localhost)");
+    }
+    // An invalid explicit port can otherwise look like an omitted port.
+    if authority.as_str() != host && !matches!(authority.port_u16(), Some(1..)) {
+        return reject("endpoint port must be between 1 and 65535");
+    }
+    Ok(format!("http://{}", authority.as_str()))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host.strip_prefix('[').unwrap_or(host);
+    let bare = bare.strip_suffix(']').unwrap_or(bare);
+    match IpAddr::from_str(bare) {
+        Ok(address) => address.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn thread_path(thread_id: &str, suffix: Option<&str>) -> Result<String, ClientError> {
+    if thread_id.is_empty() {
+        return Err(ClientError::InvalidRequest {
+            parameter: "threadId",
+            reason: "must not be empty",
+        });
+    }
+    let segment = encode_path_segment(thread_id);
+    Ok(match suffix {
+        Some(suffix) => format!("/api/threads/{segment}{suffix}"),
+        None => format!("/api/threads/{segment}"),
+    })
+}
+
+/// Percent-encode one RFC 3986 path segment (unreserved characters stay as-is).
+fn encode_path_segment(value: &str) -> String {
+    encode_rfc3986_unreserved(value)
+}
+
+/// Percent-encode one query key or value (space becomes `%20`, not `+`).
+fn encode_query_value(value: &str) -> String {
+    encode_rfc3986_unreserved(value)
+}
+
+fn encode_rfc3986_unreserved(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
+}
+
+fn with_query(path: &str, pairs: &[(&str, &str)]) -> String {
+    let mut result = String::from(path);
+    for (index, (key, value)) in pairs.iter().enumerate() {
+        result.push(if index == 0 { '?' } else { '&' });
+        result.push_str(&encode_query_value(key));
+        result.push('=');
+        result.push_str(&encode_query_value(value));
+    }
+    result
+}
+
+fn transport_error(method: &'static str, path: &str, source: ureq::Error) -> ClientError {
+    ClientError::Transport(TransportError {
+        method,
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn read_http_error(
+    response: ureq::http::Response<ureq::Body>,
+    method: &'static str,
+    path: &str,
+    status: u16,
+) -> HttpError {
+    let body = response.into_body();
+    let mut reader = body.into_with_config().reader();
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 1024];
+    let mut truncated = false;
+    loop {
+        let remaining = MAX_ERROR_BODY_BYTES
+            .saturating_add(1)
+            .saturating_sub(bytes.len() as u64);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let space = remaining.min(buffer.len() as u64) as usize;
+        match reader.read(&mut buffer[..space]) {
+            Ok(0) => break,
+            Ok(count) => {
+                bytes.extend_from_slice(&buffer[..count]);
+                if bytes.len() as u64 > MAX_ERROR_BODY_BYTES {
+                    truncated = true;
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                // The status line and headers already arrived, so keep the
+                // typed HTTP failure even when the preview body was cut short
+                // by a reset, timeout or incomplete body framing.
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if bytes.len() as u64 > MAX_ERROR_BODY_BYTES {
+        truncated = true;
+        bytes.truncate(MAX_ERROR_BODY_BYTES as usize);
+    }
+    let (error, message) = if !truncated {
+        match from_slice::<ErrorEnvelope>(&bytes) {
+            Ok(envelope) => (envelope.error, envelope.message),
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    HttpError {
+        method,
+        path: path.to_owned(),
+        status,
+        error,
+        message,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+        body_truncated: truncated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_path_segments_and_query_values() {
+        assert_eq!(
+            encode_path_segment("a b/c?d#é%"),
+            "a%20b%2Fc%3Fd%23%C3%A9%25"
+        );
+        assert_eq!(encode_query_value("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+        assert_eq!(
+            with_query("/api/memory", &[("projectId", "proj / a"), ("wait", "1")]),
+            "/api/memory?projectId=proj%20%2F%20a&wait=1"
+        );
+    }
+
+    #[test]
+    fn accepts_loopback_origins_and_rejects_others_without_echoing_input() {
+        assert_eq!(
+            validate_endpoint("http://127.0.0.1:3001").unwrap(),
+            "http://127.0.0.1:3001"
+        );
+        assert_eq!(
+            validate_endpoint("http://127.0.0.1:3001/").unwrap(),
+            "http://127.0.0.1:3001"
+        );
+        assert_eq!(
+            validate_endpoint("http://localhost:3001").unwrap(),
+            "http://localhost:3001"
+        );
+        assert_eq!(
+            validate_endpoint("http://[::1]:3001").unwrap(),
+            "http://[::1]:3001"
+        );
+        for rejected in [
+            "https://127.0.0.1:3001",
+            "http://10.0.0.5:3001",
+            "http://example.com:3001",
+            "http://user:secret@127.0.0.1:3001",
+            "http://127.0.0.1:3001/api",
+            "http://127.0.0.1:3001/?x=1",
+            "http://127.0.0.1:3001/#frag",
+            "",
+        ] {
+            let error = validate_endpoint(rejected).unwrap_err();
+            assert!(!error.to_string().contains("secret"));
+            assert!(!error.to_string().contains("example.com"));
+        }
+    }
+}
