@@ -83,3 +83,14 @@ The temporary prototype ran outside this repository on Windows MSVC with Rust 1.
   1. Stored per-scope scroll state in `TimelineScrollStore` in `apps/desktop/src/app.rs`; attached `on_scroll_offset` through an `Arc` clone, `on_at_bottom` state updates with `restore_pending` suppression, and `on_mount` restore on `timeline-ready-{scope}` content roots.
   2. Keyed scroll viewport `timeline-scroll-{sanitized scope}` and used `ScrollSpec { stick_bottom: follow_bottom }`; detached scrolling keeps new turns from yanking the view and `Jump to latest` calls `tx.scroll_to_bottom_instant` after restoring follow intent.
 - **Affected reference, regression test & recheck:** [UI conventions](UI_SPEC.md), [02.05](phases/02-shell/05-timeline.md), `apps/desktop/src/views/timeline.rs`, `apps/desktop/src/views/composer.rs`, and `apps/desktop/tests/timeline.rs`.
+
+## 2026-12-16 · `03.01` · Rune `aa81e3a` · Composer Enter/IME semantics and off-thread draft acks
+
+- **Reproduction & observed result:**
+  1. A multiline `TextArea` with default `return_inserts_newline(false)` fires `on_submit` on plain Enter, inserts `\n` on `Shift+Enter`, and suppresses both during an active IME preedit (`rt.ime(Ime::Preedit(..))` then Enter leaves text/composing state unchanged); `Ime::Commit` updates text and fires `on_change`.
+  2. `on_change` fires only after user content-revision changes; programmatic `TextEdit::replace_text` (starter prompts, scope transitions, accept clears) does not fire it, so those paths must explicitly record/schedule draft persistence.
+  3. `rune::dirs::AppDirs::rooted(root, APP_DIR_ID)` places the drafts file at `<root>/data/<id>/drafts.v1` (and `AppDirs::new` honors `RUNE_DIRS_ROOT`), letting tests exercise real file relaunch without touching user app data.
+- **Verified fix or explicit limitation:**
+  1. Kept the default chat-composer `TextArea` semantics and guarded `submit_composer` on `draft.is_composing()` and trimmed non-empty text; `acknowledge_submission` clears only a matching pending submission's unchanged draft so newer edits and stale acks are preserved.
+  2. `DraftStore` uses a dedicated writer thread plus monotonic revisions, applied acks in `app::poll` after wiring the draft waker in `app::setup`; stale/duplicate acks and superseded failures are ignored, and incognito scopes are excluded before queueing.
+- **Affected reference, regression test & recheck:** [UI conventions](UI_SPEC.md), [03.01](phases/03-chat/01-composer.md), `apps/desktop/src/drafts.rs`, `apps/desktop/src/app.rs`, `apps/desktop/src/views/composer.rs`, and `apps/desktop/tests/composer.rs`.
