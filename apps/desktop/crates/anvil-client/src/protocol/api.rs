@@ -3,6 +3,7 @@
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::events::ToolApprovalDecision;
 use super::flags::PartialExperimentFlags;
 use super::memory::ThreadMemoryMode;
 use super::models::{ModelProfile, ModelSelection};
@@ -319,6 +320,12 @@ pub struct UpdateThreadRequest {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateThreadMemoryModeRequest {
     pub memory_mode: ThreadMemoryMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveToolApprovalRequest {
+    pub decision: ToolApprovalDecision,
 }
 
 fn validate_trimmed(name: &str, value: &str, min: usize, max: usize) -> Result<(), String> {

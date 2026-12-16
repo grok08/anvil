@@ -1,0 +1,7 @@
+{
+  "type": "turn/completed",
+  "threadId": "thr_01",
+  "turnId": "trn_01",
+  "status": "completed",
+  "usage": null
+}

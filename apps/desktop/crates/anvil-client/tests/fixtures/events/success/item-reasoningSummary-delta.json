@@ -1,0 +1,8 @@
+{
+  "type": "item/reasoningSummary/delta",
+  "threadId": "thr_01",
+  "turnId": "trn_01",
+  "itemId": "itm_reasoning",
+  "summaryIndex": 0,
+  "delta": "Checking sources"
+}

@@ -1,0 +1,10 @@
+{
+  "type": "item/artifact/delta",
+  "threadId": "thr_01",
+  "turnId": "trn_01",
+  "itemId": "itm_artifact",
+  "artifactId": "art_01",
+  "mimeType": "text/html",
+  "title": "Report",
+  "delta": "<!doctype html>"
+}

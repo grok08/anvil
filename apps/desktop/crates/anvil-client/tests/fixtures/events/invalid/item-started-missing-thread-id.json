@@ -1,0 +1,7 @@
+{
+  "type": "item/started",
+  "turnId": "trn_01",
+  "itemId": "itm_01",
+  "role": "bubble",
+  "itemKind": "agentMessage"
+}

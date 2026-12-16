@@ -1,0 +1,11 @@
+{
+  "type": "attempt/recorded",
+  "threadId": "thr_01",
+  "turnId": "trn_01",
+  "attempt": {
+    "subsystem": "network",
+    "target": "http:fetch",
+    "outcome": "failed",
+    "durationMs": 3.5
+  }
+}

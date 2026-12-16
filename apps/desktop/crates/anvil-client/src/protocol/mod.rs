@@ -7,7 +7,10 @@
 use serde::de;
 use serde::{Deserialize, Deserializer};
 
+use self::route::RouteDecision;
+
 pub mod api;
+pub mod events;
 pub mod flags;
 pub mod memory;
 pub mod models;
@@ -70,6 +73,16 @@ pub(crate) fn unit_interval<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::E
         return Err(de::Error::custom("expected a number between 0 and 1"));
     }
     Ok(value)
+}
+
+pub(crate) fn validate_route(route: RouteDecision) -> Result<RouteDecision, &'static str> {
+    if route.search_queries.len() > 4 || route.search_queries.iter().any(String::is_empty) {
+        return Err("expected at most four nonempty search queries");
+    }
+    if route.candidate_skill_names.iter().any(String::is_empty) {
+        return Err("empty candidate skill name");
+    }
+    Ok(route)
 }
 
 /// Validates that a trimmed string stays within the Zod trim/min/max bounds.

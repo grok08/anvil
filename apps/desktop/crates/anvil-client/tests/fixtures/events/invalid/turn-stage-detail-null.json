@@ -1,0 +1,7 @@
+{
+  "type": "turn/stage",
+  "threadId": "thr_01",
+  "turnId": "trn_01",
+  "stage": "routing",
+  "detail": null
+}

@@ -1,0 +1,15 @@
+{
+  "type": "source/registered",
+  "threadId": "thr_01",
+  "turnId": "trn_01",
+  "source": {
+    "id": 1,
+    "url": "https://example.com/report",
+    "title": "Example Report",
+    "domain": "example.com",
+    "publishedAt": "2026-12-15",
+    "snippet": "A short snippet.",
+    "extractedChars": 4200,
+    "kind": "web"
+  }
+}

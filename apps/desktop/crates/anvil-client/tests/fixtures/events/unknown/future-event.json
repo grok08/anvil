@@ -1,0 +1,10 @@
+{
+  "type": "tool/progress",
+  "threadId": "thr_01",
+  "turnId": "trn_01",
+  "itemId": "itm_02",
+  "progress": 0.5,
+  "nested": {
+    "kept": true
+  }
+}

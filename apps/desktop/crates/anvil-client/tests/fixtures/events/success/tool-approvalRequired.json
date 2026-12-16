@@ -1,0 +1,11 @@
+{
+  "type": "tool/approvalRequired",
+  "threadId": "thr_01",
+  "turnId": "trn_01",
+  "itemId": "itm_tool_01",
+  "approvalId": "apr_01",
+  "server": "filesystem",
+  "toolName": "write_file",
+  "argsPreview": "{\"path\":\"notes.md\"}",
+  "reason": "Writes outside the workspace"
+}

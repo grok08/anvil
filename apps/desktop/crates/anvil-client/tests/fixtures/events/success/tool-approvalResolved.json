@@ -1,0 +1,8 @@
+{
+  "type": "tool/approvalResolved",
+  "threadId": "thr_01",
+  "turnId": "trn_01",
+  "itemId": "itm_tool_01",
+  "approvalId": "apr_01",
+  "decision": "always_allow_session"
+}

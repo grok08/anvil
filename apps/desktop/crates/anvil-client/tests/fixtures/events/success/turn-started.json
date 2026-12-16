@@ -1,0 +1,19 @@
+{
+  "type": "turn/started",
+  "threadId": "thr_01",
+  "turnId": "trn_01",
+  "clientMessageId": "msg_01",
+  "resolvedModelId": "opencode-go/deepseek-v4.1-flash",
+  "escalatedFromModelId": "opencode-go/glm-5.3",
+  "route": {
+    "taskType": "quick_fact",
+    "effort": "instant",
+    "answerShape": "concise_direct",
+    "needsWebSearch": false,
+    "searchQueries": [],
+    "needsCodeSandbox": false,
+    "memoryDepth": "none",
+    "candidateSkillNames": [],
+    "shouldClarify": false
+  }
+}
