@@ -18,7 +18,8 @@ use ureq::http::Uri;
 
 use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
 use crate::protocol::api::{
-    CreateThreadRequest, ModelCatalog, ThreadSnapshot, ThreadSummary, UpdateThreadRequest,
+    CreateThreadRequest, ModelCatalog, StartTurnRequest, SteerTurnRequest, ThreadSnapshot,
+    ThreadSummary, UpdateThreadRequest,
 };
 use crate::protocol::memory::Project;
 
@@ -33,6 +34,30 @@ pub const MAX_ERROR_BODY_BYTES: u64 = 4 * 1024;
 pub struct Health {
     pub ok: bool,
     pub version: String,
+}
+
+/// An accepted SSE turn stream returned after HTTP 200 response headers.
+///
+/// The response body has not been consumed when this reader is returned. It
+/// owns the body, implements [`Read`] for [`crate::read_events`], and is
+/// `Send`, so a dedicated worker can read events while the same [`Client`]
+/// issues steer, interrupt, approval or snapshot requests.
+pub struct AcceptedTurnStream {
+    reader: ureq::BodyReader<'static>,
+}
+
+impl fmt::Debug for AcceptedTurnStream {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AcceptedTurnStream")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Read for AcceptedTurnStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(buf)
+    }
 }
 
 /// A blocking client bound to one validated loopback HTTP server origin.
@@ -138,6 +163,71 @@ impl Client {
         let path = thread_path(thread_id, None)?;
         let _: DeletedEnvelope = self.send_json("DELETE", &path, &path, None)?;
         Ok(())
+    }
+
+    /// `POST /api/threads/:id/turns`, returning immediately after HTTP 200 headers.
+    ///
+    /// Non-200 responses are typed HTTP errors; a refused open never touches an
+    /// existing accepted stream or reads a response body as SSE.
+    pub fn open_turn(
+        &self,
+        thread_id: &str,
+        request: &StartTurnRequest,
+    ) -> Result<AcceptedTurnStream, ClientError> {
+        let path = thread_path(thread_id, Some("/turns"))?;
+        self.open_stream(&path, request)
+    }
+
+    /// `POST /api/threads/:id/steer`, returning immediately after HTTP 200 headers.
+    ///
+    /// A refused steer (for example HTTP 409) is a typed HTTP error and leaves
+    /// any concurrent reader on `thread_id` untouched.
+    pub fn open_steer(
+        &self,
+        thread_id: &str,
+        request: &SteerTurnRequest,
+    ) -> Result<AcceptedTurnStream, ClientError> {
+        let path = thread_path(thread_id, Some("/steer"))?;
+        if request.expected_turn_id.is_empty() {
+            return Err(ClientError::InvalidRequest {
+                parameter: "expectedTurnId",
+                reason: "must not be empty",
+            });
+        }
+        self.open_stream(&path, request)
+    }
+
+    fn open_stream<T: Serialize>(
+        &self,
+        path: &str,
+        request: &T,
+    ) -> Result<AcceptedTurnStream, ClientError> {
+        let body = encode_json("POST", path, request)?;
+        let response = self
+            .agent
+            .post(format!("{}{}", self.origin, path))
+            .header("Accept", "text/event-stream")
+            .header("Content-Type", "application/json")
+            .send(body.as_slice())
+            .map_err(|source| transport_error("POST", path, source))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(ClientError::Http(read_http_error(
+                response, "POST", path, status,
+            )));
+        }
+        // Do not retire a working stream on the strength of a JSON or HTML
+        // success response. Only the headers are available at this boundary.
+        let content_type = response
+            .headers()
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        if !content_type.is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream")) {
+            return Err(ClientError::ExpectedEventStream);
+        }
+        let reader = response.into_body().into_with_config().reader();
+        Ok(AcceptedTurnStream { reader })
     }
 
     fn send_json<T: DeserializeOwned>(

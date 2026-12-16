@@ -167,6 +167,8 @@ pub enum ClientError {
     Transport(TransportError),
     /// A non-2xx response, including non-JSON failures and redirects.
     Http(HttpError),
+    /// The server returned HTTP 200 without an SSE media type.
+    ExpectedEventStream,
     /// The success body or request body failed JSON/schema decoding/encoding.
     Schema(SchemaError),
     /// A successful response exceeded the bounded response body size.
@@ -186,6 +188,9 @@ impl fmt::Display for ClientError {
             }
             Self::Transport(error) => error.fmt(formatter),
             Self::Http(error) => error.fmt(formatter),
+            Self::ExpectedEventStream => {
+                formatter.write_str("expected a text/event-stream response")
+            }
             Self::Schema(error) => error.fmt(formatter),
             Self::ResponseTooLarge {
                 method,
@@ -212,7 +217,9 @@ impl std::error::Error for ClientError {
             Self::Transport(error) => Some(error),
             Self::Http(error) => Some(error),
             Self::Schema(error) => Some(error),
-            Self::InvalidRequest { .. } | Self::ResponseTooLarge { .. } => None,
+            Self::InvalidRequest { .. }
+            | Self::ResponseTooLarge { .. }
+            | Self::ExpectedEventStream => None,
         }
     }
 }
