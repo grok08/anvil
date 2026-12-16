@@ -1,0 +1,73 @@
+{
+  "projectId": null,
+  "profile": {
+    "userId": "local",
+    "customInstructions": "Be concise.",
+    "expertiseMap": {
+      "rust": "expert",
+      "typescript": "intermediate"
+    },
+    "stylePreferences": {
+      "conciseness": "balanced",
+      "codeFirst": true,
+      "tone": "neutral",
+      "units": "metric"
+    },
+    "updatedAt": "2026-12-16T09:30:00.000Z"
+  },
+  "facts": [
+    {
+      "id": "fact_01",
+      "userId": "local",
+      "projectId": null,
+      "bucket": "SAVED_MEMORY",
+      "entity": "editor",
+      "statement": "Uses Zed",
+      "confidence": 0.9,
+      "validFrom": "2026-12-01T00:00:00.000Z",
+      "validTo": null,
+      "supersededById": null,
+      "sourceTurnId": "trn_root",
+      "pinned": true
+    },
+    {
+      "id": "fact_02",
+      "userId": "local",
+      "projectId": "proj_anvil",
+      "bucket": "GENERAL_MEMORY",
+      "entity": "city",
+      "statement": "Lives in Austin",
+      "confidence": 0.8,
+      "validFrom": "2026-11-01T00:00:00.000Z",
+      "validTo": "2026-12-10T00:00:00.000Z",
+      "supersededById": "fact_03",
+      "sourceTurnId": null,
+      "pinned": false
+    }
+  ],
+  "episodes": [
+    {
+      "id": "ep_01",
+      "userId": "local",
+      "projectId": null,
+      "threadId": "thr_branch",
+      "topicTags": [
+        "research",
+        "charts"
+      ],
+      "summary": "Discussed chart artifacts.",
+      "createdAt": "2026-12-16T09:20:00.000Z"
+    }
+  ],
+  "feedback": [
+    {
+      "id": "fb_01",
+      "userId": "local",
+      "memoryId": "fact_01",
+      "turnId": null,
+      "verdict": "helpful",
+      "note": null,
+      "createdAt": "2026-12-16T09:25:00.000Z"
+    }
+  ]
+}

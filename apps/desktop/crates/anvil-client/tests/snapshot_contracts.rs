@@ -1,17 +1,21 @@
-use std::collections::BTreeSet;
-
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
 use std::fs;
 use std::path::PathBuf;
 
 use anvil_client::protocol::api::{
-    AttachmentKind, ThreadSnapshot, ThreadSummary, TurnItemContent, TurnStatus,
+    AttachmentKind, AttachmentRecord, MemoryInspectorSnapshot, ThreadSnapshot, ThreadSummary,
+    TurnItemContent, TurnStatus,
 };
 use anvil_client::protocol::events::{ItemDisplayRole, TurnEvent, TurnItemKind};
 
-use anvil_client::protocol::memory::ThreadMemoryMode;
+use anvil_client::protocol::memory::{
+    Conciseness, ExpertiseLevel, MemoryFeedbackVerdict, MemoryProposal, Project, ThreadMemoryMode,
+};
 
 use anvil_client::protocol::route::EffortTier;
-
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 fn fixture_path(relative: &str) -> PathBuf {
@@ -48,6 +52,23 @@ fn fixture_files(directory: &str) -> Vec<(String, Value)> {
             (relative, value)
         })
         .collect()
+}
+
+fn assert_fixture_round_trip<T>(directory: &str)
+where
+    T: Serialize + DeserializeOwned + PartialEq + Debug,
+{
+    let files = fixture_files(directory);
+    assert!(
+        !files.is_empty(),
+        "{directory} must contain shared fixtures"
+    );
+    for (relative, value) in files {
+        let decoded: T = serde_json::from_value(value.clone())
+            .unwrap_or_else(|error| panic!("{relative}: {error}"));
+        let encoded = serde_json::to_value(&decoded).expect("serialize fixture DTO");
+        assert_eq!(encoded, value, "{relative} must round-trip exactly");
+    }
 }
 
 #[test]
@@ -351,4 +372,61 @@ fn all_snapshot_success_fixtures_decode_and_invalid_fixtures_fail() {
             .expect_err("invalid snapshot must fail");
         assert!(!error.to_string().is_empty(), "{relative}");
     }
+}
+
+#[test]
+fn project_attachment_and_memory_fixtures_round_trip() {
+    assert_fixture_round_trip::<Project>("projects/success");
+    assert_fixture_round_trip::<AttachmentRecord>("attachments/success");
+    assert_fixture_round_trip::<MemoryInspectorSnapshot>("memory/inspector/success");
+    assert_fixture_round_trip::<MemoryProposal>("memory/proposals/success");
+
+    let snapshot: MemoryInspectorSnapshot = serde_json::from_value(fixture_json(
+        "memory/inspector/success/memory-snapshot.json",
+    ))
+    .expect("decode inspector snapshot");
+    assert_eq!(snapshot.project_id, None);
+    assert_eq!(
+        snapshot.profile.expertise_map.get("rust"),
+        Some(&ExpertiseLevel::Expert)
+    );
+    assert_eq!(snapshot.facts.len(), 2);
+    assert_eq!(snapshot.facts[0].valid_to, None);
+    assert_eq!(
+        snapshot.facts[1].superseded_by_id.as_deref(),
+        Some("fact_03")
+    );
+    assert_eq!(snapshot.episodes.len(), 1);
+    assert_eq!(snapshot.feedback.len(), 1);
+    assert_eq!(snapshot.feedback[0].verdict, MemoryFeedbackVerdict::Helpful);
+    assert_eq!(snapshot.feedback[0].note, None);
+
+    let proposals: BTreeMap<String, MemoryProposal> = fixture_files("memory/proposals/success")
+        .into_iter()
+        .map(|(relative, value)| {
+            let proposal =
+                serde_json::from_value(value).unwrap_or_else(|error| panic!("{relative}: {error}"));
+            (relative, proposal)
+        })
+        .collect();
+    assert!(matches!(
+        proposals.get("memory/proposals/success/upsert-fact.json"),
+        Some(MemoryProposal::UpsertFact { entity, .. }) if entity == "editor"
+    ));
+    assert!(matches!(
+        proposals.get("memory/proposals/success/update-profile.json"),
+        Some(MemoryProposal::UpdateProfile { style_preferences: Some(pref), .. })
+            if pref.conciseness == Some(Conciseness::Terse)
+    ));
+    assert!(matches!(
+        proposals.get("memory/proposals/success/create-episode.json"),
+        Some(MemoryProposal::CreateEpisode { topic_tags, .. }) if topic_tags.len() == 2
+    ));
+
+    let unlinked: AttachmentRecord =
+        serde_json::from_value(fixture_json("attachments/success/attachment-unlinked.json"))
+            .expect("decode unlinked attachment");
+    assert_eq!(unlinked.thread_id, None);
+    assert_eq!(unlinked.turn_id, None);
+    assert_eq!(unlinked.kind, AttachmentKind::Csv);
 }

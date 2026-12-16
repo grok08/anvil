@@ -78,6 +78,17 @@ pub(crate) fn nonempty_string_items<'de, D: Deserializer<'de>>(
     Ok(values)
 }
 
+/// Matches `z.array(z.string().min(1)).min(1)`.
+pub(crate) fn nonempty_string_list<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<String>, D::Error> {
+    let values = nonempty_string_items(d)?;
+    if values.is_empty() {
+        return Err(de::Error::custom("expected at least one string"));
+    }
+    Ok(values)
+}
+
 /// Matches `z.number().min(0).max(1)`.
 pub(crate) fn unit_interval<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     let value = f64::deserialize(d)?;
@@ -85,6 +96,13 @@ pub(crate) fn unit_interval<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::E
         return Err(de::Error::custom("expected a number between 0 and 1"));
     }
     Ok(value)
+}
+
+/// Matches an optional `.min(0).max(1)` number.
+pub(crate) fn optional_unit_interval<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<f64>, D::Error> {
+    unit_interval(d).map(Some)
 }
 
 pub(crate) fn validate_route(route: RouteDecision) -> Result<RouteDecision, &'static str> {

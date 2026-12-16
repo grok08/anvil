@@ -1,0 +1,8 @@
+{
+  "kind": "upsert_fact",
+  "bucket": "SAVED_MEMORY",
+  "entity": "editor",
+  "statement": "Uses Zed",
+  "confidence": 0.9,
+  "pinned": true
+}

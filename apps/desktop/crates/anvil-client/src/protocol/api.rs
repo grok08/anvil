@@ -1,5 +1,7 @@
 //! Request and response DTOs from `packages/protocol/src/api.ts`.
 
+use std::collections::BTreeMap;
+
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -7,12 +9,15 @@ use super::events::{
     ItemDisplayRole, SourceRecord, TokenUsage, ToolApprovalDecision, TurnError, TurnItemKind,
 };
 use super::flags::PartialExperimentFlags;
-use super::memory::{MemoryCitation, ThreadMemoryMode};
+use super::memory::{
+    EpisodicSummaryMeta, ExpertiseLevel, FactBucket, MemoryCitation, MemoryFeedback,
+    MemoryFeedbackVerdict, PartialStylePreferences, TemporalFact, ThreadMemoryMode, UserProfile,
+};
 use super::models::{ModelProfile, ModelSelection};
 use super::route::RouteDecision;
 use super::{
     checked_route_nullable, nonempty, nonempty_string_items, nullable_nonempty, optional_non_null,
-    optional_nonempty, required_nullable, trimmed_length,
+    optional_nonempty, optional_unit_interval, required_nullable, trimmed_length, unit_interval,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +457,48 @@ pub struct UpdateThreadMemoryModeRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CreateProjectRequest {
+    #[serde(deserialize_with = "project_name")]
+    pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_project_description"
+    )]
+    pub description: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_project_instructions"
+    )]
+    pub custom_instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_project_name"
+    )]
+    pub name: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_project_description"
+    )]
+    pub description: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_project_instructions"
+    )]
+    pub custom_instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ForkThreadRequest {
     #[serde(deserialize_with = "nullable_nonempty")]
     pub from_turn_id: Option<String>,
@@ -470,6 +517,129 @@ pub struct RevertThreadRequest {
     pub to_turn_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateUserProfileRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_max_4000"
+    )]
+    pub custom_instructions: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub expertise_map: Option<BTreeMap<String, ExpertiseLevel>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub style_preferences: Option<PartialStylePreferences>,
+}
+
+fn default_fact_confidence() -> f64 {
+    0.95
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTemporalFactRequest {
+    #[serde(default)]
+    pub bucket: FactBucket,
+    #[serde(
+        default,
+        skip_serializing_if = "NullableField::is_omitted",
+        deserialize_with = "nullable_field_nonempty"
+    )]
+    pub project_id: NullableField<String>,
+    #[serde(deserialize_with = "fact_entity")]
+    pub entity: String,
+    #[serde(deserialize_with = "fact_statement")]
+    pub statement: String,
+    #[serde(
+        default = "default_fact_confidence",
+        deserialize_with = "unit_interval"
+    )]
+    pub confidence: f64,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTemporalFactRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub bucket: Option<FactBucket>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_fact_entity"
+    )]
+    pub entity: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_fact_statement"
+    )]
+    pub statement: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_unit_interval"
+    )]
+    pub confidence: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub pinned: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMemoryFeedbackRequest {
+    #[serde(deserialize_with = "nonempty")]
+    pub memory_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "NullableField::is_omitted",
+        deserialize_with = "nullable_field_nonempty"
+    )]
+    pub turn_id: NullableField<String>,
+    pub verdict: MemoryFeedbackVerdict,
+    #[serde(
+        default,
+        skip_serializing_if = "NullableField::is_omitted",
+        deserialize_with = "nullable_field_string"
+    )]
+    pub note: NullableField<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryInspectorSnapshot {
+    #[serde(default, deserialize_with = "nullable_nonempty")]
+    pub project_id: Option<String>,
+    pub profile: UserProfile,
+    pub facts: Vec<TemporalFact>,
+    pub episodes: Vec<EpisodicSummaryMeta>,
+    pub feedback: Vec<MemoryFeedback>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveToolApprovalRequest {
@@ -480,10 +650,66 @@ fn validate_trimmed(name: &str, value: &str, min: usize, max: usize) -> Result<(
     trimmed_length(value, name, min, max)
 }
 
+fn project_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = String::deserialize(d)?;
+    validate_trimmed("name", &value, 1, 120).map_err(de::Error::custom)?;
+    Ok(value)
+}
+
+fn optional_project_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    project_name(d).map(Some)
+}
+
+fn optional_project_description<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(d)?;
+    validate_trimmed("description", &value, 0, 1_000).map_err(de::Error::custom)?;
+    Ok(Some(value))
+}
+
+fn optional_project_instructions<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(d)?;
+    validate_trimmed("customInstructions", &value, 0, 4_000).map_err(de::Error::custom)?;
+    Ok(Some(value))
+}
+
+fn optional_max_4000<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(d)?;
+    if value.chars().count() > 4_000 {
+        return Err(de::Error::custom(
+            "customInstructions exceeds 4000 characters",
+        ));
+    }
+    Ok(Some(value))
+}
+
 fn optional_title<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let value = String::deserialize(d)?;
     validate_trimmed("title", &value, 1, 160).map_err(de::Error::custom)?;
     Ok(Some(value))
+}
+
+fn fact_entity<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = String::deserialize(d)?;
+    validate_trimmed("entity", &value, 1, 120).map_err(de::Error::custom)?;
+    Ok(value)
+}
+
+fn optional_fact_entity<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    fact_entity(d).map(Some)
+}
+
+fn fact_statement<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = String::deserialize(d)?;
+    validate_trimmed("statement", &value, 1, 1_000).map_err(de::Error::custom)?;
+    Ok(value)
+}
+
+fn optional_fact_statement<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    fact_statement(d).map(Some)
 }
 
 fn nullable_field_nonempty<'de, D: Deserializer<'de>>(
@@ -493,5 +719,17 @@ fn nullable_field_nonempty<'de, D: Deserializer<'de>>(
         None => Ok(NullableField::Null),
         Some(value) if value.is_empty() => Err(de::Error::custom("expected a nonempty string")),
         Some(value) => Ok(NullableField::Value(value)),
+    }
+}
+
+fn nullable_field_string<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<NullableField<String>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        None => Ok(NullableField::Null),
+        Some(value) => {
+            validate_trimmed("note", &value, 0, 500).map_err(de::Error::custom)?;
+            Ok(NullableField::Value(value))
+        }
     }
 }
