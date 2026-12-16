@@ -4,8 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use anvil_client::protocol::api::{
-    AttachmentKind, AttachmentRecord, MemoryInspectorSnapshot, ThreadSnapshot, ThreadSummary,
-    TurnItemContent, TurnStatus,
+    AttachmentKind, AttachmentRecord, McpServerStatus, McpTransport, McpTrust,
+    MemoryInspectorSnapshot, ThreadSnapshot, ThreadSummary, TurnItemContent, TurnStatus,
 };
 use anvil_client::protocol::events::{ItemDisplayRole, TurnEvent, TurnItemKind};
 
@@ -375,11 +375,12 @@ fn all_snapshot_success_fixtures_decode_and_invalid_fixtures_fail() {
 }
 
 #[test]
-fn project_attachment_and_memory_fixtures_round_trip() {
+fn project_attachment_memory_and_mcp_fixtures_round_trip() {
     assert_fixture_round_trip::<Project>("projects/success");
     assert_fixture_round_trip::<AttachmentRecord>("attachments/success");
     assert_fixture_round_trip::<MemoryInspectorSnapshot>("memory/inspector/success");
     assert_fixture_round_trip::<MemoryProposal>("memory/proposals/success");
+    assert_fixture_round_trip::<McpServerStatus>("mcp/success");
 
     let snapshot: MemoryInspectorSnapshot = serde_json::from_value(fixture_json(
         "memory/inspector/success/memory-snapshot.json",
@@ -422,6 +423,13 @@ fn project_attachment_and_memory_fixtures_round_trip() {
         proposals.get("memory/proposals/success/create-episode.json"),
         Some(MemoryProposal::CreateEpisode { topic_tags, .. }) if topic_tags.len() == 2
     ));
+
+    let mcp: McpServerStatus = serde_json::from_value(fixture_json("mcp/success/mcp-server.json"))
+        .expect("decode MCP server");
+    assert_eq!(mcp.transport, McpTransport::Stdio);
+    assert_eq!(mcp.trust, McpTrust::Ask);
+    assert_eq!(mcp.tool_count, 3);
+    assert_eq!(mcp.error, None);
 
     let unlinked: AttachmentRecord =
         serde_json::from_value(fixture_json("attachments/success/attachment-unlinked.json"))

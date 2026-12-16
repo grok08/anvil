@@ -1,0 +1,10 @@
+{
+  "name": "github",
+  "transport": "http",
+  "enabled": false,
+  "connected": false,
+  "trust": "auto",
+  "toolCount": 0,
+  "tools": [],
+  "error": "Not configured"
+}

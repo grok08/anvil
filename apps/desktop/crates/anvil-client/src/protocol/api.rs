@@ -646,6 +646,56 @@ pub struct ResolveToolApprovalRequest {
     pub decision: ToolApprovalDecision,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpTransport {
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpTrust {
+    Ask,
+    Auto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerStatus {
+    #[serde(deserialize_with = "nonempty")]
+    pub name: String,
+    pub transport: McpTransport,
+    pub enabled: bool,
+    pub connected: bool,
+    pub trust: McpTrust,
+    pub tool_count: u32,
+    pub tools: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMcpServerRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub trust: Option<McpTrust>,
+}
+
 fn validate_trimmed(name: &str, value: &str, min: usize, max: usize) -> Result<(), String> {
     trimmed_length(value, name, min, max)
 }
