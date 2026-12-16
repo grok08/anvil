@@ -18,6 +18,17 @@ The temporary prototype ran outside this repository on Windows MSVC with Rust 1.
 | Inline and fenced equations still showed source in both the initial and two-second captures | Keep readable source and require a documented math decision. A feature flag alone is insufficient evidence |
 | One text-only warm rebuild took 12.55 s, with an unoptimized executable of 103,152,128 bytes | These are single probe observations. Dependency downloads, a restarted build and lock waiting invalidate a clean cold-build estimate. Measure the actual workspace and release profile separately |
 
+## 2026-12-16 · `02.03` · Rune `aa81e3a` · Narrow `SplitView` suppression and accessible state assertions
+
+- **Reproduction & observed result:**
+  1. `SplitView::main_min_width` with a 264 px sidebar and `main_min_width(360)` suppresses the rail to a zero-width/a11y-hidden slot on a 480 px window while `PaneState::is_open()` stays `true` (non-destructive suppression). Asserting `state.sidebar_pane.is_open() == false` for narrow windows fails; tests must check the effective `sidebar-pane` rect width (`<= 0.5`) and the toggle's `expanded == Some(false)` / `"Show sidebar"` label.
+  2. Rune `ElementInfo` exposes `expanded`, `description` and `label` but has no `checked` field in this revision; button toggle/selection state is verifiable through `description` (`Selected filter`, `Selected conversation`), `expanded` and `a11y_json()`.
+  3. `SplitView`'s built-in toggle is keyed `sidebar-toggle` and its sidebar slot is `sidebar-pane` with role region label `Sidebar`; clicking it updates `PaneState` and rebuilds the rail when open state changes.
+- **Verified fix or explicit limitation:**
+  1. Sidebar view builds an empty hidden placeholder when `sidebar_pane.is_open()` is false and relies on `SplitView` width suppression for narrow windows; tests assert rect width and expanded labels, not destructively mutating `PaneState`.
+  2. Stable row keys `thread-row-{id}` and explicit visible/label/description text (`Selected`, `Running`, `Awaiting approval`, `Empty`) communicate state without color and test the actual button elements.
+- **Affected reference, regression test & recheck:** [UI conventions](UI_SPEC.md), [02.03](phases/02-shell/03-sidebar.md), `apps/desktop/src/views/sidebar.rs`, and `apps/desktop/tests/sidebar.rs`.
+
 ## Future entry format
 
 - Date, task ID and pin
@@ -61,3 +72,14 @@ The temporary prototype ran outside this repository on Windows MSVC with Rust 1.
   2. Configured `.link_targets(allows_probe_link)` (`anvil-cite:`, `https://`, `http://`) and pinned `probe-header` above the scrollable viewport in `apps/desktop/src/views/probe.rs`.
   3. Added a second series (`Target`) to `apps/desktop/tests/fixtures/rendering/charts.spec` so both series labels appear in `LineChart`'s legend.
 - **Affected reference, regression test & recheck:** [Rune reference](RUNE_REFERENCE.md), [00.04](phases/00-foundation/04-rendering-probe.md), `apps/desktop/src/views/probe.rs`, `apps/desktop/tests/rendering_probe.rs`, and `apps/desktop/target/rendering-delayed.json`.
+
+## 2026-12-16 · `02.05` · Rune `aa81e3a` · Scoped timeline scroll restore and composer key placement
+
+- **Reproduction & observed result:**
+  1. In pinned Rune `aa81e3a`, `El::on_scroll_offset` takes only `Fn(ScrollPos) + 'static` (no state access), while `El::on_at_bottom` and `El::on_mount` take `&mut S`; only `on_mount` also receives `&mut Tx`. Switching scope keys remounts the transcript scroll container, so a saved per-scope offset needs a shared `Arc<Mutex<HashMap<...>>>` for the view observer and an `on_mount` handler on the ready content root to issue `tx.scroll_to_y` or `tx.scroll_to_bottom_instant`.
+  2. On the first layout of a freshly mounted scope's small loading view, Rune reports `on_at_bottom(true)` and `on_scroll_offset(0)`; without guarding those reports with `restore_pending`, they overwrite a saved detached offset/follow state before the ready snapshot mounts. Guarded restore passed independent A/B offset tests within 2 pt, and detached append tests kept the offset within 1.5 pt.
+  3. `rune_kit::TextArea` exposes no builder `.key(...)`; key the built `El` (`TextArea::new(...).build(kit).key(KEY)`) and request focus on that key so the inner textbox receives focus.
+- **Verified fix or explicit limitation:**
+  1. Stored per-scope scroll state in `TimelineScrollStore` in `apps/desktop/src/app.rs`; attached `on_scroll_offset` through an `Arc` clone, `on_at_bottom` state updates with `restore_pending` suppression, and `on_mount` restore on `timeline-ready-{scope}` content roots.
+  2. Keyed scroll viewport `timeline-scroll-{sanitized scope}` and used `ScrollSpec { stick_bottom: follow_bottom }`; detached scrolling keeps new turns from yanking the view and `Jump to latest` calls `tx.scroll_to_bottom_instant` after restoring follow intent.
+- **Affected reference, regression test & recheck:** [UI conventions](UI_SPEC.md), [02.05](phases/02-shell/05-timeline.md), `apps/desktop/src/views/timeline.rs`, `apps/desktop/src/views/composer.rs`, and `apps/desktop/tests/timeline.rs`.
