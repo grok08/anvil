@@ -519,10 +519,10 @@ fn thread_row(
             text(meta_line)
                 .key("thread-row-meta")
                 .font(kit.ty.caption())
-                .color(if is_running {
-                    kit.c.text_accent
-                } else if is_awaiting {
+                .color(if is_awaiting {
                     kit.c.warning.fg
+                } else if is_running {
+                    kit.c.text_accent
                 } else {
                     kit.c.text_faint
                 })
