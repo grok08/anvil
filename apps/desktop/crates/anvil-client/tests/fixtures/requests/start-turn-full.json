@@ -1,0 +1,13 @@
+{
+  "input": "Summarize the release notes.",
+  "parentTurnId": "trn_01",
+  "clientMessageId": "msg_01",
+  "modelId": "opencode-go/deepseek-v4.1-flash",
+  "readOnlyMemory": true,
+  "flags": {
+    "selectiveVerify": true
+  },
+  "attachmentIds": [
+    "att_01"
+  ]
+}

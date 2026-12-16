@@ -1,0 +1,12 @@
+{
+  "expectedTurnId": "trn_01",
+  "input": "Focus on Windows.",
+  "clientMessageId": "msg_02",
+  "modelId": "auto",
+  "flags": {
+    "selectiveVerify": true
+  },
+  "attachmentIds": [
+    "att_01"
+  ]
+}

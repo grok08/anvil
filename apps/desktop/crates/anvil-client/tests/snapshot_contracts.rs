@@ -4,19 +4,28 @@ use std::fs;
 use std::path::PathBuf;
 
 use anvil_client::protocol::api::{
-    AttachmentKind, AttachmentRecord, CopilotDeviceFlowPoll, CopilotDeviceFlowStart,
-    CopilotDeviceFlowStatus, McpServerStatus, McpTransport, McpTrust, MemoryInspectorSnapshot,
-    ProviderAuthStatus, ThreadSnapshot, ThreadSummary, TurnItemContent, TurnStatus,
+    AttachmentKind, AttachmentRecord, CopilotDeviceFlowPoll, CopilotDeviceFlowPollRequest,
+    CopilotDeviceFlowStart, CopilotDeviceFlowStatus, CreateMemoryFeedbackRequest,
+    CreateProjectRequest, CreateTemporalFactRequest, CreateThreadRequest, ForkThreadRequest,
+    InterruptTurnRequest, McpServerStatus, McpTransport, McpTrust, MemoryInspectorSnapshot,
+    NullableField, ParentTurnId, ProviderAuthStatus, ResolveToolApprovalRequest,
+    RevertThreadRequest, StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary,
+    TurnItemContent, TurnStatus, UpdateMcpServerRequest, UpdateProjectRequest,
+    UpdateTemporalFactRequest, UpdateThreadMemoryModeRequest, UpdateThreadRequest,
+    UpdateUserProfileRequest,
 };
 use anvil_client::protocol::artifacts::{
     ChartArtifactSpec, ChartColumnSpec, ChartRowValue, ChartSeriesSpec, ChartType,
 };
-use anvil_client::protocol::events::{ItemDisplayRole, TurnEvent, TurnItemKind};
-
-use anvil_client::protocol::memory::{
-    Conciseness, ExpertiseLevel, MemoryFeedbackVerdict, MemoryProposal, Project, ThreadMemoryMode,
+use anvil_client::protocol::events::{
+    ItemDisplayRole, ToolApprovalDecision, TurnEvent, TurnItemKind,
 };
-
+use anvil_client::protocol::flags::PartialExperimentFlags;
+use anvil_client::protocol::memory::{
+    Conciseness, ExpertiseLevel, FactBucket, MemoryFeedbackVerdict, MemoryProposal, Project,
+    ThreadMemoryMode, UnitSystem,
+};
+use anvil_client::protocol::models::ModelSelection;
 use anvil_client::protocol::route::EffortTier;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -73,6 +82,30 @@ where
         let encoded = serde_json::to_value(&decoded).expect("serialize fixture DTO");
         assert_eq!(encoded, value, "{relative} must round-trip exactly");
     }
+}
+
+fn assert_fixture_request<T>(name: &str, request: &T)
+where
+    T: Serialize + DeserializeOwned + PartialEq + Debug,
+{
+    let relative = format!("requests/{name}");
+    let value = fixture_json(&relative);
+    assert_eq!(
+        serde_json::to_value(request).expect("serialize request"),
+        value,
+        "{relative} rust serialization"
+    );
+    let decoded: T =
+        serde_json::from_value(value).unwrap_or_else(|error| panic!("{relative}: {error}"));
+    assert_eq!(&decoded, request, "{relative} rust deserialization");
+}
+
+fn request_object<T: Serialize>(request: &T) -> serde_json::Map<String, Value> {
+    serde_json::to_value(request)
+        .expect("serialize request")
+        .as_object()
+        .expect("request object")
+        .clone()
 }
 
 #[test]
@@ -533,4 +566,285 @@ fn provider_auth_and_device_flow_fixtures_round_trip() {
     .expect("decode device poll");
     assert_eq!(authorized.status, CopilotDeviceFlowStatus::Authorized);
     assert_eq!(authorized.account_label.as_deref(), Some("octocat"));
+}
+
+#[test]
+fn request_fixtures_match_serialized_dtos_and_omit_unset_fields() {
+    let start_minimal = StartTurnRequest {
+        input: "Summarize the release notes.".to_owned(),
+        parent_turn_id: ParentTurnId::Omitted,
+        client_message_id: None,
+        model_id: None,
+        read_only_memory: None,
+        flags: None,
+        attachment_ids: None,
+    };
+    assert_fixture_request("start-turn-minimal.json", &start_minimal);
+    assert_eq!(
+        request_object(&start_minimal).keys().collect::<Vec<_>>(),
+        vec!["input"],
+        "unset optional start fields must be omitted"
+    );
+
+    let start_root = StartTurnRequest {
+        input: "Start fresh.".to_owned(),
+        parent_turn_id: ParentTurnId::Root,
+        ..start_minimal.clone()
+    };
+    assert_fixture_request("start-turn-root.json", &start_root);
+
+    let start_full = StartTurnRequest {
+        input: "Summarize the release notes.".to_owned(),
+        parent_turn_id: ParentTurnId::turn("trn_01"),
+        client_message_id: Some("msg_01".to_owned()),
+        model_id: Some(ModelSelection::provider("opencode-go/deepseek-v4.1-flash")),
+        read_only_memory: Some(true),
+        flags: Some(PartialExperimentFlags::selective_verify_only()),
+        attachment_ids: Some(vec!["att_01".to_owned()]),
+    };
+    assert_fixture_request("start-turn-full.json", &start_full);
+
+    let steer = SteerTurnRequest {
+        expected_turn_id: "trn_01".to_owned(),
+        input: "Focus on Windows.".to_owned(),
+        client_message_id: Some("msg_02".to_owned()),
+        model_id: Some(ModelSelection::Auto),
+        flags: Some(PartialExperimentFlags::selective_verify_only()),
+        attachment_ids: Some(vec!["att_01".to_owned()]),
+    };
+    assert_fixture_request("steer-turn.json", &steer);
+
+    assert_fixture_request("interrupt-turn.json", &InterruptTurnRequest::default());
+    assert_fixture_request(
+        "interrupt-turn-id.json",
+        &InterruptTurnRequest {
+            turn_id: Some("trn_01".to_owned()),
+        },
+    );
+
+    assert_fixture_request(
+        "create-thread.json",
+        &CreateThreadRequest {
+            title: Some("New chat".to_owned()),
+            memory_mode: Some(ThreadMemoryMode::Full),
+            project_id: NullableField::Null,
+        },
+    );
+    assert_fixture_request(
+        "update-thread-minimal.json",
+        &UpdateThreadRequest::default(),
+    );
+    assert_fixture_request(
+        "update-thread.json",
+        &UpdateThreadRequest {
+            title: Some("Renamed".to_owned()),
+            memory_mode: Some(ThreadMemoryMode::Incognito),
+            project_id: NullableField::Value("proj_anvil".to_owned()),
+        },
+    );
+    assert_fixture_request(
+        "update-thread-memory-mode.json",
+        &UpdateThreadMemoryModeRequest {
+            memory_mode: ThreadMemoryMode::ReadOnly,
+        },
+    );
+
+    let create_project = CreateProjectRequest {
+        name: "Anvil".to_owned(),
+        description: None,
+        custom_instructions: None,
+    };
+    assert_fixture_request("create-project.json", &create_project);
+    assert!(
+        !request_object(&create_project).contains_key("description"),
+        "unset optional project fields must be omitted"
+    );
+    assert_fixture_request(
+        "create-project-full.json",
+        &CreateProjectRequest {
+            name: "Anvil".to_owned(),
+            description: Some("Desktop client".to_owned()),
+            custom_instructions: Some("Prefer concise answers.".to_owned()),
+        },
+    );
+    let update_project = UpdateProjectRequest {
+        name: Some("Anvil Desktop".to_owned()),
+        description: Some("Updated".to_owned()),
+        custom_instructions: None,
+    };
+    assert_fixture_request("update-project.json", &update_project);
+    assert!(!request_object(&update_project).contains_key("customInstructions"));
+
+    assert_fixture_request(
+        "fork-thread.json",
+        &ForkThreadRequest {
+            from_turn_id: None,
+            title: Some("Forked chat".to_owned()),
+        },
+    );
+    assert_fixture_request(
+        "revert-thread.json",
+        &RevertThreadRequest {
+            to_turn_id: Some("trn_01".to_owned()),
+        },
+    );
+
+    let mut expertise_map = BTreeMap::new();
+    expertise_map.insert("rust".to_owned(), ExpertiseLevel::Expert);
+    assert_fixture_request(
+        "update-user-profile.json",
+        &UpdateUserProfileRequest {
+            custom_instructions: Some("Prefer tables.".to_owned()),
+            expertise_map: Some(expertise_map),
+            style_preferences: Some(anvil_client::protocol::memory::PartialStylePreferences {
+                conciseness: Some(Conciseness::Terse),
+                code_first: None,
+                tone: None,
+                units: Some(UnitSystem::Metric),
+            }),
+        },
+    );
+
+    assert_fixture_request(
+        "create-temporal-fact.json",
+        &CreateTemporalFactRequest {
+            bucket: FactBucket::SavedMemory,
+            project_id: NullableField::Null,
+            entity: "editor".to_owned(),
+            statement: "Uses Zed".to_owned(),
+            confidence: 0.9,
+            pinned: true,
+        },
+    );
+    let update_fact = UpdateTemporalFactRequest {
+        confidence: Some(0.8),
+        archived: Some(true),
+        ..UpdateTemporalFactRequest::default()
+    };
+    assert_fixture_request("update-temporal-fact.json", &update_fact);
+    let update_fact_object = request_object(&update_fact);
+    assert_eq!(update_fact_object.len(), 2);
+    assert!(!update_fact_object.contains_key("entity"));
+
+    assert_fixture_request(
+        "create-memory-feedback.json",
+        &CreateMemoryFeedbackRequest {
+            memory_id: "fact_01".to_owned(),
+            turn_id: NullableField::Null,
+            verdict: MemoryFeedbackVerdict::Helpful,
+            note: NullableField::Null,
+        },
+    );
+    assert_fixture_request(
+        "resolve-tool-approval.json",
+        &ResolveToolApprovalRequest {
+            decision: ToolApprovalDecision::AlwaysAllowSession,
+        },
+    );
+    assert_fixture_request(
+        "update-mcp-server.json",
+        &UpdateMcpServerRequest {
+            enabled: Some(true),
+            trust: Some(McpTrust::Auto),
+        },
+    );
+    assert_fixture_request(
+        "device-poll.json",
+        &CopilotDeviceFlowPollRequest {
+            device_code: "dev_123".to_owned(),
+        },
+    );
+}
+
+#[test]
+fn start_and_steer_enforce_the_same_turn_constraints() {
+    for invalid in [
+        json!({"input": "   "}),
+        json!({"input": "x", "flags": {"selectiveVerify": null}}),
+        json!({"input": "x", "attachmentIds": [""]}),
+        json!({"input": "x", "attachmentIds": vec!["id"; 11]}),
+    ] {
+        assert!(serde_json::from_value::<StartTurnRequest>(invalid.clone()).is_err());
+        let mut steer = invalid;
+        steer["expectedTurnId"] = json!("trn_01");
+        assert!(serde_json::from_value::<SteerTurnRequest>(steer).is_err());
+    }
+    assert!(
+        serde_json::from_value::<SteerTurnRequest>(json!({"input": "x", "expectedTurnId": ""}))
+            .is_err()
+    );
+    let request: StartTurnRequest = serde_json::from_value(json!({
+        "input": "  x  ", "attachmentIds": vec!["id"; 10], "flags": {"selectiveVerify": false}
+    }))
+    .unwrap();
+    assert_eq!(request.input, "x");
+    assert_eq!(request.flags.unwrap().selective_verify, Some(false));
+}
+
+#[test]
+fn request_dtos_reject_null_optionals_and_invalid_values() {
+    for invalid in [
+        json!({ "input": "x", "clientMessageId": null }),
+        json!({ "input": "x", "modelId": null }),
+        json!({ "input": "x", "readOnlyMemory": null }),
+        json!({ "input": "x", "flags": null }),
+        json!({ "input": "x", "attachmentIds": null }),
+    ] {
+        assert!(
+            serde_json::from_value::<StartTurnRequest>(invalid.clone()).is_err(),
+            "start request must reject null optional: {invalid}"
+        );
+    }
+    assert!(
+        serde_json::from_value::<SteerTurnRequest>(json!({
+            "expectedTurnId": "trn_01",
+            "input": "x",
+            "clientMessageId": null
+        }))
+        .is_err()
+    );
+    assert!(serde_json::from_value::<CreateThreadRequest>(json!({ "title": null })).is_err());
+    assert!(serde_json::from_value::<CreateThreadRequest>(json!({ "title": "   " })).is_err());
+    assert!(serde_json::from_value::<CreateThreadRequest>(json!({ "projectId": "" })).is_err());
+    assert!(serde_json::from_value::<UpdateMcpServerRequest>(json!({ "enabled": null })).is_err());
+    assert!(serde_json::from_value::<CreateProjectRequest>(json!({ "name": "  " })).is_err());
+    assert!(
+        serde_json::from_value::<CreateProjectRequest>(json!({
+            "name": "Anvil",
+            "description": "x".repeat(1_001)
+        }))
+        .is_err()
+    );
+    assert!(serde_json::from_value::<ForkThreadRequest>(json!({ "title": "x" })).is_err());
+    assert!(
+        serde_json::from_value::<CreateTemporalFactRequest>(json!({
+            "entity": "editor",
+            "statement": "Uses Zed",
+            "confidence": 1.1
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<CreateTemporalFactRequest>(json!({
+            "entity": "editor",
+            "statement": "Uses Zed",
+            "confidence": null
+        }))
+        .is_err()
+    );
+    assert!(serde_json::from_value::<UpdateMcpServerRequest>(json!({ "trust": "never" })).is_err());
+    assert!(serde_json::from_value::<UpdateThreadRequest>(json!({ "memoryMode": null })).is_err());
+
+    let omitted_defaults: CreateTemporalFactRequest = serde_json::from_value(json!({
+        "entity": "editor",
+        "statement": "Uses Zed"
+    }))
+    .expect("fact defaults");
+    assert_eq!(omitted_defaults.bucket, FactBucket::SavedMemory);
+    assert!((omitted_defaults.confidence - 0.95).abs() < f64::EPSILON);
+    assert!(!omitted_defaults.pinned);
+    assert!(omitted_defaults.project_id.is_omitted());
+    let omitted_json = request_object(&omitted_defaults);
+    assert!(!omitted_json.contains_key("projectId"));
+    assert_eq!(omitted_json["bucket"], "SAVED_MEMORY");
 }

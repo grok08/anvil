@@ -1,0 +1,10 @@
+{
+  "customInstructions": "Prefer tables.",
+  "expertiseMap": {
+    "rust": "expert"
+  },
+  "stylePreferences": {
+    "conciseness": "terse",
+    "units": "metric"
+  }
+}
