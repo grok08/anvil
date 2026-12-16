@@ -18,8 +18,8 @@ use ureq::http::Uri;
 
 use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
 use crate::protocol::api::{
-    CreateThreadRequest, ModelCatalog, StartTurnRequest, SteerTurnRequest, ThreadSnapshot,
-    ThreadSummary, UpdateThreadRequest,
+    CreateThreadRequest, InterruptTurnRequest, ModelCatalog, ResolveToolApprovalRequest,
+    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateThreadRequest,
 };
 use crate::protocol::memory::Project;
 
@@ -197,6 +197,44 @@ impl Client {
         self.open_stream(&path, request)
     }
 
+    /// `POST /api/threads/:id/interrupt` for one specific turn. An unscoped
+    /// interrupt could stop a newer turn if the original finishes in flight.
+    ///
+    /// HTTP 200 `{ "interrupted": false }` is a valid result and returns
+    /// `Ok(false)`.
+    pub fn interrupt_turn(
+        &self,
+        thread_id: &str,
+        request: &InterruptTurnRequest,
+    ) -> Result<bool, ClientError> {
+        let path = thread_path(thread_id, Some("/interrupt"))?;
+        if request.turn_id.as_deref().is_none_or(str::is_empty) {
+            return Err(ClientError::InvalidRequest {
+                parameter: "turnId",
+                reason: "must identify the turn to interrupt",
+            });
+        }
+        let body = encode_json("POST", &path, request)?;
+        let envelope: InterruptedEnvelope = self.send_json("POST", &path, &path, Some(&body))?;
+        Ok(envelope.interrupted)
+    }
+
+    /// `POST /api/threads/:id/approvals/:approvalId` with the exact decision body.
+    ///
+    /// A consumed or expired approval returns a typed HTTP 404 error. HTTP 200
+    /// returns the server's `resolved` boolean.
+    pub fn resolve_tool_approval(
+        &self,
+        thread_id: &str,
+        approval_id: &str,
+        request: &ResolveToolApprovalRequest,
+    ) -> Result<bool, ClientError> {
+        let path = approval_path(thread_id, approval_id)?;
+        let body = encode_json("POST", &path, request)?;
+        let envelope: ResolvedEnvelope = self.send_json("POST", &path, &path, Some(&body))?;
+        Ok(envelope.resolved)
+    }
+
     fn open_stream<T: Serialize>(
         &self,
         path: &str,
@@ -332,6 +370,16 @@ struct DeletedEnvelope {
     deleted: (),
 }
 
+#[derive(Deserialize)]
+struct InterruptedEnvelope {
+    interrupted: bool,
+}
+
+#[derive(Deserialize)]
+struct ResolvedEnvelope {
+    resolved: bool,
+}
+
 fn expect_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
     if bool::deserialize(deserializer)? {
         Ok(())
@@ -423,6 +471,18 @@ fn thread_path(thread_id: &str, suffix: Option<&str>) -> Result<String, ClientEr
         Some(suffix) => format!("/api/threads/{segment}{suffix}"),
         None => format!("/api/threads/{segment}"),
     })
+}
+
+fn approval_path(thread_id: &str, approval_id: &str) -> Result<String, ClientError> {
+    let thread = thread_path(thread_id, None)?;
+    if approval_id.is_empty() {
+        return Err(ClientError::InvalidRequest {
+            parameter: "approvalId",
+            reason: "must not be empty",
+        });
+    }
+    let approval = encode_path_segment(approval_id);
+    Ok(format!("{thread}/approvals/{approval}"))
 }
 
 /// Percent-encode one RFC 3986 path segment (unreserved characters stay as-is).

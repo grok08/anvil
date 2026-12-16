@@ -6,7 +6,9 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
-use anvil_client::protocol::api::{StartTurnRequest, SteerTurnRequest};
+use anvil_client::protocol::api::{
+    InterruptTurnRequest, ResolveToolApprovalRequest, StartTurnRequest, SteerTurnRequest,
+};
 use anvil_client::protocol::events::{TurnCompletionStatus, TurnEvent};
 use anvil_client::{AcceptedTurnStream, Client, ClientError, HttpError, SseError, read_events};
 use serde::Serialize;
@@ -503,6 +505,103 @@ fn valid_steer_returns_new_reader_while_first_stream_remains_open() {
 }
 
 #[test]
+fn controls_while_stream_open_read_interrupt_false_and_approval_expiry() {
+    let (gate_tx, gate_rx) = gate_pair();
+    let server = TestServer::start_with(vec![
+        TestResponse::streaming(
+            200,
+            "text/event-stream",
+            move |mut writer: ChunkedWriter| {
+                let _ = writer.write_chunk(
+                    sse_event(&fixture_json("events/success/tool-approvalRequired.json"))
+                        .as_bytes(),
+                );
+                if !wait_gate(&gate_rx) {
+                    let _ = writer.finish();
+                    return;
+                }
+                let _ = writer.write_chunk(
+                    sse_event(&fixture_json("events/success/turn-completed.json")).as_bytes(),
+                );
+                let _ = writer.finish();
+            },
+        ),
+        CannedResponse::json(
+            404,
+            r#"{"error":"NotFound","message":"Pending tool approval \"apr_01\" not found or expired"}"#,
+        )
+        .into(),
+        CannedResponse::json(200, r#"{"interrupted":false}"#).into(),
+    ]);
+    let client = Client::new(&server.base_url()).unwrap();
+    let start: StartTurnRequest = fixture_dto("requests/start-turn-minimal.json");
+    let approval: ResolveToolApprovalRequest = fixture_dto("requests/resolve-tool-approval.json");
+    let interrupt: InterruptTurnRequest = fixture_dto("requests/interrupt-turn-id.json");
+
+    let reader = client.open_turn("thr_01", &start).unwrap();
+    let harness = ReaderHarness::spawn(reader);
+    let approval_id = match harness.next_event() {
+        TurnEvent::ToolApprovalRequired(event) => {
+            assert_eq!(event.envelope.turn_id, "trn_01");
+            assert!(!event.approval_id.is_empty());
+            event.approval_id
+        }
+        other => panic!("expected approval request event, got {other:?}"),
+    };
+    assert_eq!(approval_id, "apr_01");
+
+    let expired = client
+        .resolve_tool_approval("thr_01", &approval_id, &approval)
+        .unwrap_err();
+    let expired_http = expect_http(expired);
+    assert_eq!(expired_http.status, 404);
+    assert_eq!(expired_http.error.as_deref(), Some("NotFound"));
+    assert!(
+        expired_http
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("not found or expired"))
+    );
+    assert_eq!(expired_http.path, "/api/threads/thr_01/approvals/apr_01");
+
+    let interrupted = client
+        .interrupt_turn("thr_01", &interrupt)
+        .expect("HTTP 200 interrupted:false is a valid result");
+    assert!(
+        !interrupted,
+        "interrupted:false must not be treated as true"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].target, "/api/threads/thr_01/approvals/apr_01");
+    assert_body_matches_fixture::<ResolveToolApprovalRequest>(
+        &requests[1].body,
+        "requests/resolve-tool-approval.json",
+    );
+    assert_eq!(requests[2].method, "POST");
+    assert_eq!(requests[2].target, "/api/threads/thr_01/interrupt");
+    assert_body_matches_fixture::<InterruptTurnRequest>(
+        &requests[2].body,
+        "requests/interrupt-turn-id.json",
+    );
+
+    gate_tx.send(()).unwrap();
+    match harness.next_event() {
+        TurnEvent::TurnCompleted(event) => {
+            assert_eq!(event.status, TurnCompletionStatus::Completed)
+        }
+        other => panic!("expected stream completion after controls, got {other:?}"),
+    }
+    assert_eq!(
+        harness.finish().expect("stream completes after controls"),
+        2
+    );
+    assert_eq!(server.request_count(), 3);
+}
+
+#[test]
 fn truncated_chunked_turn_stream_ends_as_truncation_error() {
     let server = TestServer::start_with(vec![TestResponse::streaming(
         200,
@@ -536,4 +635,149 @@ fn truncated_chunked_turn_stream_ends_as_truncation_error() {
         &requests[0].body,
         "requests/start-turn-minimal.json",
     );
+}
+
+#[test]
+fn new_operations_encode_every_path_identifier_and_match_shared_request_fixtures() {
+    let empty_stream = || {
+        TestResponse::streaming(200, "text/event-stream", |writer: ChunkedWriter| {
+            let _ = writer.finish();
+        })
+    };
+    let server = TestServer::start_with(vec![
+        empty_stream(),
+        empty_stream(),
+        CannedResponse::json(200, r#"{"interrupted":true}"#).into(),
+        CannedResponse::json(200, r#"{"resolved":true}"#).into(),
+    ]);
+    let client = Client::new(&server.base_url()).unwrap();
+    let thread_id = "thr/a b?c#d é%";
+    let encoded_thread = "thr%2Fa%20b%3Fc%23d%20%C3%A9%25";
+    let approval_id = "apr/1 a?b#c é%";
+    let encoded_approval = "apr%2F1%20a%3Fb%23c%20%C3%A9%25";
+
+    let start: StartTurnRequest = fixture_dto("requests/start-turn-full.json");
+    let turn_reader = client.open_turn(thread_id, &start).unwrap();
+    drop(turn_reader);
+
+    let steer: SteerTurnRequest = fixture_dto("requests/steer-turn.json");
+    let steer_reader = client.open_steer(thread_id, &steer).unwrap();
+    drop(steer_reader);
+
+    let interrupt: InterruptTurnRequest = fixture_dto("requests/interrupt-turn-id.json");
+    assert!(client.interrupt_turn(thread_id, &interrupt).unwrap());
+
+    let approval: ResolveToolApprovalRequest = fixture_dto("requests/resolve-tool-approval.json");
+    assert!(
+        client
+            .resolve_tool_approval(thread_id, approval_id, &approval)
+            .unwrap()
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.header("content-type"), Some("application/json"));
+        assert_eq!(request.header("origin"), None);
+    }
+    assert_eq!(
+        requests[0].target,
+        format!("/api/threads/{encoded_thread}/turns")
+    );
+    assert_body_matches_fixture::<StartTurnRequest>(
+        &requests[0].body,
+        "requests/start-turn-full.json",
+    );
+    assert_eq!(
+        requests[1].target,
+        format!("/api/threads/{encoded_thread}/steer")
+    );
+    assert_body_matches_fixture::<SteerTurnRequest>(&requests[1].body, "requests/steer-turn.json");
+    assert_eq!(
+        requests[2].target,
+        format!("/api/threads/{encoded_thread}/interrupt")
+    );
+    assert_body_matches_fixture::<InterruptTurnRequest>(
+        &requests[2].body,
+        "requests/interrupt-turn-id.json",
+    );
+    assert_eq!(
+        requests[3].target,
+        format!("/api/threads/{encoded_thread}/approvals/{encoded_approval}")
+    );
+    assert_body_matches_fixture::<ResolveToolApprovalRequest>(
+        &requests[3].body,
+        "requests/resolve-tool-approval.json",
+    );
+}
+
+#[test]
+fn empty_identifiers_are_rejected_before_any_request() {
+    let server = TestServer::start(Vec::new());
+    let client = Client::new(&server.base_url()).unwrap();
+    let start: StartTurnRequest = fixture_dto("requests/start-turn-minimal.json");
+    let steer: SteerTurnRequest = fixture_dto("requests/steer-turn.json");
+    let interrupt: InterruptTurnRequest = fixture_dto("requests/interrupt-turn-id.json");
+    let approval: ResolveToolApprovalRequest = fixture_dto("requests/resolve-tool-approval.json");
+
+    let cases: Vec<ClientError> = vec![
+        client.open_turn("", &start).unwrap_err(),
+        client.open_steer("", &steer).unwrap_err(),
+        client.interrupt_turn("", &interrupt).unwrap_err(),
+        client
+            .resolve_tool_approval("", "apr_01", &approval)
+            .unwrap_err(),
+        client
+            .resolve_tool_approval("thr_01", "", &approval)
+            .unwrap_err(),
+    ];
+    for (error, parameter) in
+        cases
+            .into_iter()
+            .zip(["threadId", "threadId", "threadId", "threadId", "approvalId"])
+    {
+        assert!(
+            matches!(
+                error,
+                ClientError::InvalidRequest {
+                    parameter: actual,
+                    ..
+                } if actual == parameter
+            ),
+            "expected invalid {parameter}, got {error:?}"
+        );
+    }
+
+    let mut empty_expected = steer.clone();
+    empty_expected.expected_turn_id.clear();
+    let error = client.open_steer("thr_01", &empty_expected).unwrap_err();
+    assert!(matches!(
+        error,
+        ClientError::InvalidRequest {
+            parameter: "expectedTurnId",
+            ..
+        }
+    ));
+
+    assert!(matches!(
+        client.interrupt_turn("thr_01", &InterruptTurnRequest::default()),
+        Err(ClientError::InvalidRequest {
+            parameter: "turnId",
+            ..
+        })
+    ));
+    let empty_turn = InterruptTurnRequest {
+        turn_id: Some(String::new()),
+    };
+    let error = client.interrupt_turn("thr_01", &empty_turn).unwrap_err();
+    assert!(matches!(
+        error,
+        ClientError::InvalidRequest {
+            parameter: "turnId",
+            ..
+        }
+    ));
+
+    assert_eq!(server.request_count(), 0);
 }
