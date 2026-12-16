@@ -55,6 +55,18 @@ pub(crate) fn nullable_nonempty<'de, D: Deserializer<'de>>(
     }
 }
 
+/// Matches a required nullable field of any type (`.nullable()`).
+///
+/// Without a `default`, missing keys are rejected. Explicit `null` becomes
+/// `None`; present values deserialize as `T`.
+pub(crate) fn required_nullable<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d)
+}
+
 /// Matches `z.array(z.string().min(1))`, including an empty array.
 pub(crate) fn nonempty_string_items<'de, D: Deserializer<'de>>(
     d: D,
@@ -83,6 +95,15 @@ pub(crate) fn validate_route(route: RouteDecision) -> Result<RouteDecision, &'st
         return Err("empty candidate skill name");
     }
     Ok(route)
+}
+
+pub(crate) fn checked_route_nullable<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<RouteDecision>, D::Error> {
+    match Option::<RouteDecision>::deserialize(d)? {
+        Some(route) => validate_route(route).map(Some).map_err(de::Error::custom),
+        None => Ok(None),
+    }
 }
 
 /// Validates that a trimmed string stays within the Zod trim/min/max bounds.

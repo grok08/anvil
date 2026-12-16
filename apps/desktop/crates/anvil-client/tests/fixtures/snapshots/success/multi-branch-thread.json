@@ -1,0 +1,240 @@
+{
+  "thread": {
+    "id": "thr_branch",
+    "userId": "local",
+    "projectId": "proj_anvil",
+    "title": "Multi-branch research",
+    "memoryMode": "full",
+    "activeLeafTurnId": "trn_leaf_b",
+    "createdAt": "2026-12-16T08:00:00.000Z",
+    "updatedAt": "2026-12-16T09:15:00.000Z"
+  },
+  "turns": [
+    {
+      "id": "trn_root",
+      "threadId": "thr_branch",
+      "parentTurnId": null,
+      "clientMessageId": "msg_root",
+      "userText": "Research chart artifacts",
+      "status": "completed",
+      "route": {
+        "taskType": "deep_research",
+        "effort": "deep",
+        "answerShape": "structured_guide",
+        "needsWebSearch": true,
+        "searchQueries": [
+          "anvil chart artifacts"
+        ],
+        "needsCodeSandbox": false,
+        "memoryDepth": "full_curated",
+        "candidateSkillNames": [
+          "deep-research"
+        ],
+        "shouldClarify": false
+      },
+      "modelId": "opencode-go/deepseek-v4.1-flash",
+      "usage": {
+        "inputTokens": 120,
+        "outputTokens": 340,
+        "reasoningTokens": 40,
+        "cachedInputTokens": 20,
+        "totalTokens": 460,
+        "costUsd": 0.0012
+      },
+      "error": null,
+      "createdAt": "2026-12-16T08:00:00.000Z",
+      "completedAt": "2026-12-16T08:05:00.000Z",
+      "items": [
+        {
+          "id": "itm_root_user",
+          "turnId": "trn_root",
+          "seq": 0,
+          "role": "bubble",
+          "kind": "userMessage",
+          "content": {
+            "text": "Research chart artifacts"
+          },
+          "createdAt": "2026-12-16T08:00:00.000Z"
+        },
+        {
+          "id": "itm_root_agent",
+          "turnId": "trn_root",
+          "seq": 1,
+          "role": "bubble",
+          "kind": "agentMessage",
+          "content": {
+            "text": "Here is the comparison."
+          },
+          "createdAt": "2026-12-16T08:04:00.000Z"
+        },
+        {
+          "id": "itm_root_artifact",
+          "turnId": "trn_root",
+          "seq": 2,
+          "role": "keep",
+          "kind": "artifact",
+          "content": {
+            "text": "",
+            "artifactId": "art_01",
+            "mimeType": "application/vnd.anvil.chart+json",
+            "title": "Quarterly Spend"
+          },
+          "createdAt": "2026-12-16T08:05:00.000Z"
+        }
+      ],
+      "sources": [
+        {
+          "id": 1,
+          "url": "https://example.com/charts",
+          "title": "Chart guide",
+          "domain": "example.com",
+          "publishedAt": "2026-12-15",
+          "snippet": "Chart artifact reference.",
+          "extractedChars": 420,
+          "kind": "doc"
+        }
+      ],
+      "memoryCitations": [
+        {
+          "memoryId": "fact_01",
+          "bucket": "SAVED_MEMORY",
+          "summary": "Prefers concise tables.",
+          "confidence": 0.92
+        }
+      ],
+      "attachments": [
+        {
+          "id": "att_root",
+          "threadId": "thr_branch",
+          "turnId": "trn_root",
+          "filename": "quarterly.csv",
+          "mimeType": "text/csv",
+          "sizeBytes": 2048,
+          "kind": "csv",
+          "createdAt": "2026-12-16T08:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "id": "trn_branch_a",
+      "threadId": "thr_branch",
+      "parentTurnId": "trn_root",
+      "clientMessageId": "msg_branch_a",
+      "userText": "Try a shorter answer",
+      "status": "interrupted",
+      "route": null,
+      "modelId": "auto",
+      "usage": null,
+      "error": null,
+      "createdAt": "2026-12-16T08:08:00.000Z",
+      "completedAt": "2026-12-16T08:09:00.000Z",
+      "items": [
+        {
+          "id": "itm_branch_a_agent",
+          "turnId": "trn_branch_a",
+          "seq": 0,
+          "role": "bubble",
+          "kind": "agentMessage",
+          "content": {
+            "text": "Short draft interrupted."
+          },
+          "createdAt": "2026-12-16T08:09:00.000Z"
+        }
+      ],
+      "sources": [],
+      "memoryCitations": [],
+      "attachments": []
+    },
+    {
+      "id": "trn_branch_b",
+      "threadId": "thr_branch",
+      "parentTurnId": "trn_root",
+      "clientMessageId": "msg_branch_b",
+      "userText": "Compare latency next",
+      "status": "completed",
+      "route": {
+        "taskType": "comparison",
+        "effort": "grounded",
+        "answerShape": "comparison_table",
+        "needsWebSearch": false,
+        "searchQueries": [],
+        "needsCodeSandbox": false,
+        "memoryDepth": "profile_only",
+        "candidateSkillNames": [],
+        "shouldClarify": false
+      },
+      "modelId": "github-copilot/gpt-6.1-terra",
+      "usage": null,
+      "error": {
+        "code": "provider_error",
+        "message": "Earlier retry failed",
+        "retryable": true
+      },
+      "createdAt": "2026-12-16T08:12:00.000Z",
+      "completedAt": "2026-12-16T08:14:00.000Z",
+      "items": [
+        {
+          "id": "itm_branch_b_user",
+          "turnId": "trn_branch_b",
+          "seq": 0,
+          "role": "bubble",
+          "kind": "userMessage",
+          "content": {
+            "text": "Compare latency next"
+          },
+          "createdAt": "2026-12-16T08:12:00.000Z"
+        }
+      ],
+      "sources": [],
+      "memoryCitations": [],
+      "attachments": []
+    },
+    {
+      "id": "trn_leaf_b",
+      "threadId": "thr_branch",
+      "parentTurnId": "trn_branch_b",
+      "clientMessageId": "msg_leaf_b",
+      "userText": "Keep the table concise",
+      "status": "running",
+      "route": null,
+      "modelId": "github-copilot/gpt-6.1-terra",
+      "usage": null,
+      "error": null,
+      "createdAt": "2026-12-16T09:10:00.000Z",
+      "completedAt": null,
+      "items": [
+        {
+          "id": "itm_leaf_reasoning",
+          "turnId": "trn_leaf_b",
+          "seq": 0,
+          "role": "work",
+          "kind": "reasoningSummary",
+          "content": {
+            "text": "Comparing latency",
+            "summaryIndex": 0
+          },
+          "createdAt": "2026-12-16T09:11:00.000Z"
+        },
+        {
+          "id": "itm_leaf_agent",
+          "turnId": "trn_leaf_b",
+          "seq": 1,
+          "role": "bubble",
+          "kind": "agentMessage",
+          "content": {
+            "text": "Still drafting."
+          },
+          "createdAt": "2026-12-16T09:12:00.000Z"
+        }
+      ],
+      "sources": [],
+      "memoryCitations": [],
+      "attachments": []
+    }
+  ],
+  "activePathTurnIds": [
+    "trn_root",
+    "trn_branch_b",
+    "trn_leaf_b"
+  ]
+}

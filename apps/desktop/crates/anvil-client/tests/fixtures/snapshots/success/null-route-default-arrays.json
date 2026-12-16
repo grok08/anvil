@@ -1,0 +1,32 @@
+{
+  "thread": {
+    "id": "thr_minimal",
+    "userId": "local",
+    "title": "Minimal snapshot",
+    "memoryMode": "read_only",
+    "activeLeafTurnId": null,
+    "createdAt": "2026-12-16T10:00:00.000Z",
+    "updatedAt": "2026-12-16T10:01:00.000Z"
+  },
+  "turns": [
+    {
+      "id": "trn_min",
+      "threadId": "thr_minimal",
+      "parentTurnId": null,
+      "clientMessageId": "msg_min",
+      "userText": "Hello",
+      "status": "completed",
+      "route": null,
+      "modelId": "auto",
+      "usage": null,
+      "error": null,
+      "createdAt": "2026-12-16T10:00:00.000Z",
+      "completedAt": null,
+      "items": [],
+      "sources": []
+    }
+  ],
+  "activePathTurnIds": [
+    "trn_min"
+  ]
+}

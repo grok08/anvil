@@ -3,13 +3,16 @@
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::events::ToolApprovalDecision;
+use super::events::{
+    ItemDisplayRole, SourceRecord, TokenUsage, ToolApprovalDecision, TurnError, TurnItemKind,
+};
 use super::flags::PartialExperimentFlags;
-use super::memory::ThreadMemoryMode;
+use super::memory::{MemoryCitation, ThreadMemoryMode};
 use super::models::{ModelProfile, ModelSelection};
+use super::route::RouteDecision;
 use super::{
-    nonempty, nonempty_string_items, nullable_nonempty, optional_non_null, optional_nonempty,
-    trimmed_length,
+    checked_route_nullable, nonempty, nonempty_string_items, nullable_nonempty, optional_non_null,
+    optional_nonempty, required_nullable, trimmed_length,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +56,44 @@ pub struct ModelCatalog {
     pub quota: Option<ProviderQuotaSummary>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+    Image,
+    Text,
+    Csv,
+    Pdf,
+    Binary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRecord {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    #[serde(default, deserialize_with = "nullable_nonempty")]
+    pub thread_id: Option<String>,
+    #[serde(default, deserialize_with = "nullable_nonempty")]
+    pub turn_id: Option<String>,
+    #[serde(deserialize_with = "nonempty")]
+    pub filename: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub kind: AttachmentKind,
+    #[serde(deserialize_with = "nonempty")]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TurnStatus {
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
@@ -71,6 +112,93 @@ pub struct ThreadSummary {
     pub created_at: String,
     #[serde(deserialize_with = "nonempty")]
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnItemContent {
+    pub text: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub summary_index: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_nonempty"
+    )]
+    pub artifact_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_nonempty"
+    )]
+    pub mime_type: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_nonempty"
+    )]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnItemRecord {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub turn_id: String,
+    pub seq: u32,
+    pub role: ItemDisplayRole,
+    pub kind: TurnItemKind,
+    pub content: TurnItemContent,
+    #[serde(deserialize_with = "nonempty")]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRecord {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub thread_id: String,
+    #[serde(deserialize_with = "nullable_nonempty")]
+    pub parent_turn_id: Option<String>,
+    #[serde(deserialize_with = "nonempty")]
+    pub client_message_id: String,
+    pub user_text: String,
+    pub status: TurnStatus,
+    #[serde(deserialize_with = "checked_route_nullable")]
+    pub route: Option<RouteDecision>,
+    #[serde(deserialize_with = "nonempty")]
+    pub model_id: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub usage: Option<TokenUsage>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub error: Option<TurnError>,
+    #[serde(deserialize_with = "nonempty")]
+    pub created_at: String,
+    #[serde(deserialize_with = "nullable_nonempty")]
+    pub completed_at: Option<String>,
+    pub items: Vec<TurnItemRecord>,
+    pub sources: Vec<SourceRecord>,
+    #[serde(default)]
+    pub memory_citations: Vec<MemoryCitation>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSnapshot {
+    pub thread: ThreadSummary,
+    pub turns: Vec<TurnRecord>,
+    #[serde(deserialize_with = "nonempty_string_items")]
+    pub active_path_turn_ids: Vec<String>,
 }
 
 /// Request-side parent choice for a new turn.
@@ -320,6 +448,26 @@ pub struct UpdateThreadRequest {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateThreadMemoryModeRequest {
     pub memory_mode: ThreadMemoryMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkThreadRequest {
+    #[serde(deserialize_with = "nullable_nonempty")]
+    pub from_turn_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_title"
+    )]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevertThreadRequest {
+    #[serde(deserialize_with = "nullable_nonempty")]
+    pub to_turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

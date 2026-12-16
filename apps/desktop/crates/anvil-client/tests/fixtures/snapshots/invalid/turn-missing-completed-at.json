@@ -1,0 +1,31 @@
+{
+  "thread": {
+    "id": "thr_invalid",
+    "userId": "local",
+    "title": "Missing completedAt",
+    "memoryMode": "full",
+    "activeLeafTurnId": "trn_invalid",
+    "createdAt": "2026-12-16T10:00:00.000Z",
+    "updatedAt": "2026-12-16T10:01:00.000Z"
+  },
+  "turns": [
+    {
+      "id": "trn_invalid",
+      "threadId": "thr_invalid",
+      "parentTurnId": null,
+      "clientMessageId": "msg_invalid",
+      "userText": "Hello",
+      "status": "running",
+      "route": null,
+      "modelId": "auto",
+      "usage": null,
+      "error": null,
+      "createdAt": "2026-12-16T10:00:00.000Z",
+      "items": [],
+      "sources": []
+    }
+  ],
+  "activePathTurnIds": [
+    "trn_invalid"
+  ]
+}
