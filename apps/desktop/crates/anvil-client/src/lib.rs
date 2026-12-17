@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod citations;
+pub mod dag;
 pub mod error;
 pub mod http;
 pub mod protocol;
@@ -10,6 +11,7 @@ pub use citations::{
     CITATION_DESTINATION_PREFIX, linkify_valid_citations, parse_canonical_source_id,
     parse_citation_destination, resolve_citation_destination,
 };
+pub use dag::{BranchInfo, active_turns, branch_info, latest_leaf_in_subtree};
 pub use error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
 pub use http::{AcceptedTurnStream, Client, Health};
 pub use sse::{SseError, read_events};
