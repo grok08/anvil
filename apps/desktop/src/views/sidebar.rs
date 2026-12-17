@@ -4,7 +4,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anvil_client::protocol::api::ThreadSummary;
 use anvil_client::protocol::events::TurnItemKind;
-use anvil_client::protocol::memory::Project;
 use rune::tok::type_;
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::shell::{SidebarToggle, SplitView};
@@ -12,6 +11,9 @@ use rune_kit::{Kit, TextArea};
 
 use crate::app::{AppState, CONTENT_MAX_WIDTH, LoadState};
 use crate::theme::{AnvilKit, AnvilTokens};
+use crate::views::projects::{
+    project_name, project_section, thread_project_open_key, thread_project_panel,
+};
 
 /// Logical rail width from `UI_SPEC.md`.
 pub const SIDEBAR_WIDTH: f32 = 264.0;
@@ -485,65 +487,6 @@ fn truncated(value: &str, limit: usize) -> String {
     }
 }
 
-fn project_name(projects: Option<&[Project]>, project_id: &str) -> String {
-    projects
-        .and_then(|items| items.iter().find(|project| project.id == project_id))
-        .map(|project| project.name.clone())
-        .unwrap_or_else(|| project_id.to_owned())
-}
-
-fn project_filter_button(
-    key: String,
-    label: String,
-    count: usize,
-    selected: bool,
-    kit: &Kit,
-    tokens: &AnvilTokens,
-    project_id: Option<String>,
-) -> El {
-    let marker = if selected { "✓ " } else { "" };
-    let mut button = el()
-        .key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .tab_always(true)
-        .press_on_return()
-        .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .w_full()
-        .min_w(0.0)
-        .px(10.0)
-        .py(6.0)
-        .radius(kit.radius.md)
-        .fill(if selected {
-            tokens.accent
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .checked(selected)
-        .a11y_selected(selected);
-    if selected {
-        button = button
-            .description("Selected filter")
-            .current(rune::Current::True);
-    }
-    button
-        .on_press(move |state: &mut AppState| {
-            state.select_project(project_id.clone());
-        })
-        .child(
-            text(format!("{marker}{label} ({count})"))
-                .font(kit.ty.ui_medium)
-                .color(if selected {
-                    kit.c.text_base
-                } else {
-                    kit.c.text_muted
-                })
-                .truncate()
-                .w_full(),
-        )
-}
-
 fn thread_row(
     state: &AppState,
     thread: &ThreadSummary,
@@ -558,6 +501,8 @@ fn thread_row(
     let is_menu_open = state.thread_menu_open.as_deref() == Some(thread.id.as_str());
     let is_renaming = state.renaming_thread_id.as_deref() == Some(thread.id.as_str());
     let is_confirming = state.delete_confirmation_thread_id.as_deref() == Some(thread.id.as_str());
+    let is_project_menu_open =
+        state.thread_project_menu_open.as_deref() == Some(thread.id.as_str());
 
     let mut status = Vec::new();
     if is_active {
@@ -568,6 +513,9 @@ fn thread_row(
     }
     if is_awaiting {
         status.push("Awaiting approval");
+    }
+    if state.thread_project_in_flight_for(&thread.id) {
+        status.push("Updating project");
     }
     if is_empty {
         status.push("Empty");
@@ -683,7 +631,7 @@ fn thread_row(
         .key(thread_actions_key(&thread.id))
         .role("button")
         .label(format!("Actions for {}", thread.title))
-        .description("Rename or delete this conversation")
+        .description("Manage project, rename or delete this conversation")
         .focusable(true)
         .tab_always(true)
         .press_on_return()
@@ -732,6 +680,22 @@ fn thread_row(
         );
 
     if is_menu_open {
+        let project_thread_id = thread.id.clone();
+        let project_button = sidebar_action_button(
+            SidebarAction {
+                key: thread_project_open_key(&thread.id),
+                label: format!("Assign project: {}", thread.title),
+                description: "Move this conversation to a project or clear its project".to_owned(),
+                text_label: "Project",
+                destructive: false,
+                disabled: false,
+                on_press: move |state: &mut AppState| {
+                    state.open_thread_project_menu(&project_thread_id);
+                },
+            },
+            kit,
+            tokens,
+        );
         let rename_id = thread.id.clone();
         let rename_button = sidebar_action_button(
             SidebarAction {
@@ -776,9 +740,14 @@ fn thread_row(
                 .radius(kit.radius.md)
                 .fill(kit.c.bg_base)
                 .border(1.0, kit.c.border_base)
+                .child(project_button)
                 .child(rename_button)
                 .child(delete_button),
         );
+    }
+
+    if is_project_menu_open {
+        entry = entry.child(thread_project_panel(state, thread, kit, tokens));
     }
 
     if is_renaming {
@@ -1032,47 +1001,6 @@ fn sidebar_rail(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
                 .w_full(),
         );
 
-    let mut project_filters = col()
-        .key("project-filters")
-        .role("group")
-        .label("Project filter")
-        .w_full()
-        .min_w(0.0)
-        .gap(2.0)
-        .child(
-            text("Projects")
-                .key("project-filters-heading")
-                .font(kit.ty.caption())
-                .color(kit.c.text_muted),
-        )
-        .child(project_filter_button(
-            "project-filter-all".to_owned(),
-            "All threads".to_owned(),
-            all_threads.len(),
-            selected_project.is_none(),
-            kit,
-            tokens,
-            None,
-        ));
-    if let Some(projects) = state.projects.as_deref() {
-        for project in projects {
-            let count = all_threads
-                .iter()
-                .filter(|thread| thread.project_id.as_deref() == Some(project.id.as_str()))
-                .count();
-            let is_selected = selected_project == Some(project.id.as_str());
-            project_filters = project_filters.child(project_filter_button(
-                format!("project-filter-{}", project.id),
-                project.name.clone(),
-                count,
-                is_selected,
-                kit,
-                tokens,
-                Some(project.id.clone()),
-            ));
-        }
-    }
-
     let mut list = col()
         .key("sidebar-list")
         .role("list")
@@ -1152,7 +1080,15 @@ fn sidebar_rail(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .scroll(ScrollSpec::default())
-        .child(list);
+        .child(
+            col()
+                .key("sidebar-scroll-content")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(project_section(state, kit, tokens, all_threads))
+                .child(list),
+        );
 
     col()
         .key("sidebar-rail")
@@ -1172,7 +1108,6 @@ fn sidebar_rail(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
                 .color(kit.c.text_base),
         )
         .child(new_chat)
-        .child(project_filters)
         .child(scroller)
 }
 
@@ -1363,7 +1298,7 @@ fn workspace_main(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .child(scroller)
 }
 
-/// Closes the transient rename editor, delete confirmation or row menu on Escape.
+/// Closes the transient rename editor, delete confirmation, project forms or row menus on Escape.
 pub fn handle_sidebar_escape(state: &mut AppState, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key != rune::Key::Escape {
         return false;
@@ -1373,11 +1308,24 @@ pub fn handle_sidebar_escape(state: &mut AppState, ev: &rune::KeyEvent, _tx: &mu
         state.thread_menu_open = None;
         handled = true;
     }
+    if state.thread_project_menu_open.is_some() {
+        state.thread_project_menu_open = None;
+        handled = true;
+    }
     if state.delete_confirmation_thread_id.is_some() {
         handled |= state.cancel_delete_thread();
     }
     if state.renaming_thread_id.is_some() {
         handled |= state.cancel_rename_thread();
+    }
+    if state
+        .project_editor
+        .as_ref()
+        .is_some_and(|editor| editor.confirming_delete)
+    {
+        handled |= state.cancel_delete_project();
+    } else if state.project_editor.is_some() {
+        handled |= state.cancel_project_editor();
     }
     handled
 }

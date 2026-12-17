@@ -15,7 +15,8 @@ use anvil_client::protocol::models::{
 };
 
 use crate::app::{
-    AppState, ConnectionStatus, LoadState, SceneMode, ScopedDiagnostic, SourcesUiState,
+    AppState, ConnectionStatus, LoadState, ProjectEditor, ProjectEditorMode, SceneMode,
+    ScopedDiagnostic, SourcesUiState,
 };
 use crate::turn::TurnState;
 use crate::views::sidebar::{LocalDate, draft_key_for};
@@ -1749,6 +1750,93 @@ pub fn threads(state: &mut AppState) {
         .replace_text("Renamed conversation title");
 }
 
+/// Deterministic project management scene: two projects, a selected project-filtered thread, the
+/// project edit form with description/custom instructions, a confirmed delete prompt and an open
+/// thread project picker including the null/no-project option. Makes zero network requests.
+pub fn projects(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let server_origin = runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    let mut anvil = sidebar_project("project-1", "Anvil");
+    anvil.description = "Desktop client workspace".to_owned();
+    anvil.custom_instructions = "Keep changes inside the documented task boundaries.".to_owned();
+    let mut recall = sidebar_project("project-2", "Recall");
+    recall.description = "Memory research notes".to_owned();
+    recall.custom_instructions = "Always cite saved facts before answering.".to_owned();
+
+    let selected = sidebar_thread(
+        "thread-project-selected",
+        "Project workspace review",
+        Some("project-1"),
+        Some("turn-project-selected"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let other = sidebar_thread(
+        "thread-project-recall",
+        "Recall planning notes",
+        Some("project-2"),
+        Some("turn-project-recall"),
+        "2026-12-16T09:30:00.000Z",
+    );
+    let turn = timeline_turn(
+        "turn-project-selected",
+        "thread-project-selected",
+        None,
+        "How are project scopes kept separate?",
+        "Each project has its own filter, draft scope and management controls, and conversations survive project deletion as unassigned chats.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: selected.clone(),
+        turns: vec![turn],
+        active_path_turn_ids: vec!["turn-project-selected".to_owned()],
+    };
+    let selected_draft_key = draft_key_for(&server_origin, Some("thread-project-selected"), None);
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![anvil.clone(), recall]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![selected, other]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some("thread-project-selected".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        project_editor: Some(ProjectEditor {
+            mode: ProjectEditorMode::Edit {
+                project_id: "project-1".to_owned(),
+            },
+            name: rune::TextEdit::new(anvil.name),
+            description: rune::TextEdit::new(anvil.description),
+            custom_instructions: rune::TextEdit::new(anvil.custom_instructions),
+            confirming_delete: true,
+        }),
+        thread_project_menu_open: Some("thread-project-selected".to_owned()),
+        scoped_drafts: HashMap::from([(
+            selected_draft_key.clone(),
+            "Project draft stays scoped to this conversation.".to_owned(),
+        )]),
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+    state
+        .draft
+        .replace_text("Project draft stays scoped to this conversation.");
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -1770,4 +1858,5 @@ pub const SCENES: &[SceneEntry] = &[
     ("branches", branches),
     ("fork", fork),
     ("threads", threads),
+    ("projects", projects),
 ];

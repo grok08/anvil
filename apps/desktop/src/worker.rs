@@ -10,9 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anvil_client::protocol::api::{
-    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, ModelCatalog,
-    ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest, SteerTurnRequest,
-    ThreadSnapshot, ThreadSummary, UpdateThreadRequest,
+    CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
+    ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
+    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest, UpdateThreadRequest,
 };
 use anvil_client::protocol::events::TurnEvent;
 use anvil_client::protocol::memory::Project;
@@ -326,6 +326,31 @@ pub trait Transport: Send + Sync + fmt::Debug {
         })
     }
 
+    fn create_project(&self, _request: &CreateProjectRequest) -> Result<Project, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn update_project(
+        &self,
+        _project_id: &str,
+        _request: &UpdateProjectRequest,
+    ) -> Result<Project, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn delete_project(&self, _project_id: &str) -> Result<(), ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
     fn list_threads(&self) -> Result<Vec<ThreadSummary>, ClientError> {
         Err(ClientError::InvalidRequest {
             parameter: "transport",
@@ -466,6 +491,22 @@ impl Transport for HttpTransport {
         self.client.list_projects()
     }
 
+    fn create_project(&self, request: &CreateProjectRequest) -> Result<Project, ClientError> {
+        self.client.create_project(request)
+    }
+
+    fn update_project(
+        &self,
+        project_id: &str,
+        request: &UpdateProjectRequest,
+    ) -> Result<Project, ClientError> {
+        self.client.update_project(project_id, request)
+    }
+
+    fn delete_project(&self, project_id: &str) -> Result<(), ClientError> {
+        self.client.delete_project(project_id)
+    }
+
     fn list_threads(&self) -> Result<Vec<ThreadSummary>, ClientError> {
         self.client.list_threads()
     }
@@ -551,6 +592,11 @@ pub enum BackendReply {
     Health(Health),
     Catalog(ModelCatalog),
     Projects(Vec<Project>),
+    ProjectCreated(Project),
+    ProjectUpdated(Project),
+    ProjectDeleted {
+        project_id: String,
+    },
     Threads(Vec<ThreadSummary>),
     ThreadSnapshot(ThreadSnapshot),
     ThreadCreated(ThreadSummary),
@@ -751,6 +797,22 @@ pub enum Command {
         generation: ConnectionGen,
         request_id: RequestId,
     },
+    CreateProject {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        request: CreateProjectRequest,
+    },
+    UpdateProject {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        project_id: String,
+        request: UpdateProjectRequest,
+    },
+    DeleteProject {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        project_id: String,
+    },
     Threads {
         generation: ConnectionGen,
         request_id: RequestId,
@@ -854,6 +916,9 @@ impl Command {
             Self::Health { generation, .. }
             | Self::Catalog { generation, .. }
             | Self::Projects { generation, .. }
+            | Self::CreateProject { generation, .. }
+            | Self::UpdateProject { generation, .. }
+            | Self::DeleteProject { generation, .. }
             | Self::Threads { generation, .. }
             | Self::ThreadSnapshot { generation, .. }
             | Self::CreateThread { generation, .. }
@@ -873,6 +938,9 @@ impl Command {
             Self::Health { request_id, .. }
             | Self::Catalog { request_id, .. }
             | Self::Projects { request_id, .. }
+            | Self::CreateProject { request_id, .. }
+            | Self::UpdateProject { request_id, .. }
+            | Self::DeleteProject { request_id, .. }
             | Self::Threads { request_id, .. }
             | Self::ThreadSnapshot { request_id, .. }
             | Self::CreateThread { request_id, .. }
@@ -901,6 +969,24 @@ impl Command {
             Self::Projects { .. } => transport
                 .list_projects()
                 .map(BackendReply::Projects)
+                .map_err(BackendError::from),
+            Self::CreateProject { request, .. } => transport
+                .create_project(request)
+                .map(BackendReply::ProjectCreated)
+                .map_err(BackendError::from),
+            Self::UpdateProject {
+                project_id,
+                request,
+                ..
+            } => transport
+                .update_project(project_id, request)
+                .map(BackendReply::ProjectUpdated)
+                .map_err(BackendError::from),
+            Self::DeleteProject { project_id, .. } => transport
+                .delete_project(project_id)
+                .map(|()| BackendReply::ProjectDeleted {
+                    project_id: project_id.clone(),
+                })
                 .map_err(BackendError::from),
             Self::Threads { .. } => transport
                 .list_threads()
@@ -1176,6 +1262,9 @@ fn worker_loop(
         let is_write = matches!(
             command,
             Command::CreateThread { .. }
+                | Command::CreateProject { .. }
+                | Command::UpdateProject { .. }
+                | Command::DeleteProject { .. }
                 | Command::OpenTurn { .. }
                 | Command::OpenSteer { .. }
                 | Command::RevertThread { .. }
@@ -1827,6 +1916,40 @@ impl RuntimeState {
         self.request_with(|generation, request_id| Command::Projects {
             generation,
             request_id,
+        })
+    }
+
+    pub fn request_create_project(
+        &mut self,
+        request: CreateProjectRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        self.request_with(move |generation, request_id| Command::CreateProject {
+            generation,
+            request_id,
+            request,
+        })
+    }
+
+    pub fn request_update_project(
+        &mut self,
+        project_id: &str,
+        request: UpdateProjectRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let project_id = project_id.to_owned();
+        self.request_with(move |generation, request_id| Command::UpdateProject {
+            generation,
+            request_id,
+            project_id,
+            request,
+        })
+    }
+
+    pub fn request_delete_project(&mut self, project_id: &str) -> Result<RequestId, RuntimeError> {
+        let project_id = project_id.to_owned();
+        self.request_with(move |generation, request_id| Command::DeleteProject {
+            generation,
+            request_id,
+            project_id,
         })
     }
 

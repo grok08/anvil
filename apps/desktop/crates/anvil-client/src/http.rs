@@ -18,9 +18,9 @@ use ureq::http::Uri;
 
 use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
 use crate::protocol::api::{
-    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, ModelCatalog,
-    ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest, SteerTurnRequest,
-    ThreadSnapshot, ThreadSummary, UpdateThreadRequest,
+    CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
+    ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
+    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest, UpdateThreadRequest,
 };
 use crate::protocol::memory::Project;
 
@@ -121,6 +121,66 @@ impl Client {
         let path = "/api/projects";
         let envelope: ProjectsEnvelope = self.send_json("GET", path, path, None)?;
         Ok(envelope.projects)
+    }
+
+    /// `POST /api/projects` with a trimmed, validated name, description and custom instructions.
+    pub fn create_project(&self, request: &CreateProjectRequest) -> Result<Project, ClientError> {
+        let name = normalize_project_name(&request.name)?;
+        let description = request
+            .description
+            .as_deref()
+            .map(normalize_project_description)
+            .transpose()?;
+        let custom_instructions = request
+            .custom_instructions
+            .as_deref()
+            .map(normalize_project_instructions)
+            .transpose()?;
+        let normalized = CreateProjectRequest {
+            name,
+            description,
+            custom_instructions,
+        };
+        let path = "/api/projects";
+        let body = encode_json("POST", path, &normalized)?;
+        let envelope: ProjectEnvelope = self.send_json("POST", path, path, Some(&body))?;
+        Ok(envelope.project)
+    }
+
+    /// `PATCH /api/projects/:id` with any supplied fields trimmed and validated.
+    pub fn update_project(
+        &self,
+        project_id: &str,
+        request: &UpdateProjectRequest,
+    ) -> Result<Project, ClientError> {
+        let path = project_path(project_id)?;
+        let normalized = UpdateProjectRequest {
+            name: request
+                .name
+                .as_deref()
+                .map(normalize_project_name)
+                .transpose()?,
+            description: request
+                .description
+                .as_deref()
+                .map(normalize_project_description)
+                .transpose()?,
+            custom_instructions: request
+                .custom_instructions
+                .as_deref()
+                .map(normalize_project_instructions)
+                .transpose()?,
+        };
+        let body = encode_json("PATCH", &path, &normalized)?;
+        let envelope: ProjectEnvelope = self.send_json("PATCH", &path, &path, Some(&body))?;
+        Ok(envelope.project)
+    }
+
+    /// `DELETE /api/projects/:id`
+    pub fn delete_project(&self, project_id: &str) -> Result<(), ClientError> {
+        let path = project_path(project_id)?;
+        let _: DeletedEnvelope = self.send_json("DELETE", &path, &path, None)?;
+        Ok(())
     }
 
     /// `GET /api/threads`
@@ -424,6 +484,11 @@ struct ProjectsEnvelope {
 }
 
 #[derive(Deserialize)]
+struct ProjectEnvelope {
+    project: Project,
+}
+
+#[derive(Deserialize)]
 struct DeletedEnvelope {
     #[serde(deserialize_with = "expect_true")]
     #[allow(dead_code)]
@@ -517,6 +582,57 @@ fn is_loopback_host(host: &str) -> bool {
         Ok(address) => address.is_loopback(),
         Err(_) => false,
     }
+}
+
+fn project_path(project_id: &str) -> Result<String, ClientError> {
+    if project_id.is_empty() {
+        return Err(ClientError::InvalidRequest {
+            parameter: "projectId",
+            reason: "must not be empty",
+        });
+    }
+    let segment = encode_path_segment(project_id);
+    Ok(format!("/api/projects/{segment}"))
+}
+
+fn normalize_project_name(raw: &str) -> Result<String, ClientError> {
+    let trimmed = raw.trim();
+    let length = trimmed.chars().count();
+    if length == 0 {
+        return Err(ClientError::InvalidRequest {
+            parameter: "name",
+            reason: "must not be blank",
+        });
+    }
+    if length > 120 {
+        return Err(ClientError::InvalidRequest {
+            parameter: "name",
+            reason: "must not exceed 120 characters",
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_project_description(raw: &str) -> Result<String, ClientError> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 1_000 {
+        return Err(ClientError::InvalidRequest {
+            parameter: "description",
+            reason: "must not exceed 1000 characters",
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_project_instructions(raw: &str) -> Result<String, ClientError> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 4_000 {
+        return Err(ClientError::InvalidRequest {
+            parameter: "customInstructions",
+            reason: "must not exceed 4000 characters",
+        });
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn thread_path(thread_id: &str, suffix: Option<&str>) -> Result<String, ClientError> {

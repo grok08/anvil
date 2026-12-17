@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use anvil_client::Health;
 use anvil_client::dag::latest_leaf_in_subtree;
 use anvil_client::protocol::api::{
-    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, ModelCatalog, NullableField,
-    ParentTurnId, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
-    SteerTurnRequest, ThreadSnapshot, ThreadSummary, TurnStatus, UpdateThreadRequest,
+    CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
+    ModelCatalog, NullableField, ParentTurnId, ResolveToolApprovalRequest, RevertThreadRequest,
+    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, TurnStatus,
+    UpdateProjectRequest, UpdateThreadRequest,
 };
 use anvil_client::protocol::events::{SourceRecord, ToolApprovalDecision};
 use anvil_client::protocol::flags::PartialExperimentFlags;
@@ -193,6 +194,51 @@ pub struct RenameTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteTarget {
     pub thread_id: String,
+}
+
+/// Whether the project editor is creating a new project or editing an existing one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectEditorMode {
+    Create,
+    Edit { project_id: String },
+}
+
+/// Inline project create/edit form state, including its two-step delete confirmation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectEditor {
+    pub mode: ProjectEditorMode,
+    pub name: rune::TextEdit,
+    pub description: rune::TextEdit,
+    pub custom_instructions: rune::TextEdit,
+    pub confirming_delete: bool,
+}
+
+impl ProjectEditor {
+    pub fn project_id(&self) -> Option<&str> {
+        match &self.mode {
+            ProjectEditorMode::Create => None,
+            ProjectEditorMode::Edit { project_id } => Some(project_id),
+        }
+    }
+}
+
+/// In-flight project rename/edit awaiting the server's returned project record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectUpdateTarget {
+    pub project_id: String,
+}
+
+/// In-flight confirmed project delete awaiting the server's `deleted: true` response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectDeleteTarget {
+    pub project_id: String,
+}
+
+/// In-flight conversation project assignment through `PATCH /api/threads/:id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadProjectTarget {
+    pub thread_id: String,
+    pub project_id: Option<String>,
 }
 
 /// Stage of an in-flight send request.
@@ -494,6 +540,13 @@ pub struct AppState {
     pub pending_forks: HashMap<RequestId, ForkTarget>,
     pub pending_renames: HashMap<RequestId, RenameTarget>,
     pub pending_deletes: HashMap<RequestId, DeleteTarget>,
+    pub pending_project_creates: HashSet<RequestId>,
+    pub pending_project_updates: HashMap<RequestId, ProjectUpdateTarget>,
+    pub pending_project_deletes: HashMap<RequestId, ProjectDeleteTarget>,
+    pub pending_thread_projects: HashMap<RequestId, ThreadProjectTarget>,
+    pub project_editor: Option<ProjectEditor>,
+    pub project_action_error: Option<String>,
+    pub thread_project_menu_open: Option<String>,
     pub thread_action_errors: HashMap<String, String>,
     pub thread_menu_open: Option<String>,
     pub renaming_thread_id: Option<String>,
@@ -601,6 +654,13 @@ impl Default for AppState {
             pending_forks: HashMap::new(),
             pending_renames: HashMap::new(),
             pending_deletes: HashMap::new(),
+            pending_project_creates: HashSet::new(),
+            pending_project_updates: HashMap::new(),
+            pending_project_deletes: HashMap::new(),
+            pending_thread_projects: HashMap::new(),
+            project_editor: None,
+            project_action_error: None,
+            thread_project_menu_open: None,
             thread_action_errors: HashMap::new(),
             thread_menu_open: None,
             renaming_thread_id: None,
@@ -1031,6 +1091,7 @@ impl AppState {
             self.thread_menu_open = None;
         } else {
             self.thread_menu_open = Some(thread_id.to_owned());
+            self.thread_project_menu_open = None;
         }
         true
     }
@@ -1047,6 +1108,7 @@ impl AppState {
             return false;
         };
         self.thread_menu_open = None;
+        self.thread_project_menu_open = None;
         self.delete_confirmation_thread_id = None;
         if let Some(previous) = self.renaming_thread_id.clone()
             && previous != thread_id
@@ -1127,6 +1189,7 @@ impl AppState {
             return false;
         }
         self.thread_menu_open = None;
+        self.thread_project_menu_open = None;
         if self.renaming_thread_id.as_deref() == Some(thread_id) {
             self.renaming_thread_id = None;
             self.rename_title.replace_text("");
@@ -1151,6 +1214,9 @@ impl AppState {
         }
         if self.rename_in_flight_for(thread_id) {
             return Some("Wait for the rename to finish before deleting");
+        }
+        if self.thread_project_in_flight_for(thread_id) {
+            return Some("Wait for the project assignment to finish before deleting");
         }
         if self
             .pending_reverts
@@ -1236,6 +1302,486 @@ impl AppState {
                     BackendError::from(error).message
                 ),
             ),
+        }
+    }
+
+    /// Trims and validates a project name against the protocol's 1–120 character limit.
+    pub fn normalize_project_name(raw: &str) -> Result<String, &'static str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Project name must not be empty.");
+        }
+        if trimmed.chars().count() > 120 {
+            return Err("Project name must be 120 characters or fewer.");
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    /// Trims and validates a project description against the protocol's 1000 character limit.
+    pub fn normalize_project_description(raw: &str) -> Result<String, &'static str> {
+        let trimmed = raw.trim();
+        if trimmed.chars().count() > 1_000 {
+            return Err("Description must be 1000 characters or fewer.");
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    /// Trims and validates project custom instructions against the protocol's 4000 character limit.
+    pub fn normalize_project_instructions(raw: &str) -> Result<String, &'static str> {
+        let trimmed = raw.trim();
+        if trimmed.chars().count() > 4_000 {
+            return Err("Custom instructions must be 4000 characters or fewer.");
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    /// Latest project form/create/delete failure.
+    pub fn project_action_error(&self) -> Option<&str> {
+        self.project_action_error.as_deref()
+    }
+
+    fn set_project_action_error(&mut self, message: impl Into<String>) -> bool {
+        let message = message.into();
+        let changed = self.project_action_error.as_deref() != Some(message.as_str());
+        if changed {
+            self.project_action_error = Some(message);
+        }
+        changed
+    }
+
+    fn clear_project_action_error(&mut self) -> bool {
+        self.project_action_error.take().is_some()
+    }
+
+    /// True while a project create request awaits its server-returned record.
+    pub fn project_create_in_flight(&self) -> bool {
+        !self.pending_project_creates.is_empty()
+    }
+
+    /// True while `project_id` awaits a server update or delete response.
+    pub fn project_update_in_flight_for(&self, project_id: &str) -> bool {
+        self.pending_project_updates
+            .values()
+            .any(|target| target.project_id == project_id)
+    }
+
+    /// True while `project_id` awaits a server delete response.
+    pub fn project_delete_in_flight_for(&self, project_id: &str) -> bool {
+        self.pending_project_deletes
+            .values()
+            .any(|target| target.project_id == project_id)
+    }
+
+    /// True while any project mutation is in flight.
+    pub fn project_mutation_in_flight(&self) -> bool {
+        !self.pending_project_creates.is_empty()
+            || !self.pending_project_updates.is_empty()
+            || !self.pending_project_deletes.is_empty()
+    }
+
+    /// True while the open project editor's own request is in flight.
+    pub fn project_editor_busy(&self) -> bool {
+        match self.project_editor.as_ref().map(|editor| &editor.mode) {
+            None => false,
+            Some(ProjectEditorMode::Create) => self.project_create_in_flight(),
+            Some(ProjectEditorMode::Edit { project_id }) => {
+                self.project_update_in_flight_for(project_id)
+                    || self.project_delete_in_flight_for(project_id)
+            }
+        }
+    }
+
+    /// Reason project deletion is currently refused, if any.
+    pub fn project_delete_blocked_reason(&self, project_id: &str) -> Option<&'static str> {
+        if self.project_delete_in_flight_for(project_id) {
+            return Some("Deleting this project is already in progress");
+        }
+        if self.project_update_in_flight_for(project_id) {
+            return Some("Wait for the project save to finish before deleting");
+        }
+        None
+    }
+
+    /// Opens the new-project form with empty fields, closing any prior editor error.
+    pub fn open_project_create(&mut self) -> bool {
+        if self.project_mutation_in_flight() {
+            let _ = self.set_project_action_error("Wait for the current project update to finish.");
+            return false;
+        }
+        self.project_editor = Some(ProjectEditor {
+            mode: ProjectEditorMode::Create,
+            name: rune::TextEdit::default(),
+            description: rune::TextEdit::default(),
+            custom_instructions: rune::TextEdit::default(),
+            confirming_delete: false,
+        });
+        let _ = self.clear_project_action_error();
+        true
+    }
+
+    /// Opens the edit form for an existing project, pre-filled from its server record.
+    pub fn open_project_edit(&mut self, project_id: &str) -> bool {
+        if self.project_mutation_in_flight() {
+            let _ = self.set_project_action_error("Wait for the current project update to finish.");
+            return false;
+        }
+        let Some(project) = self
+            .projects
+            .as_ref()
+            .and_then(|projects| projects.iter().find(|project| project.id == project_id))
+            .cloned()
+        else {
+            let _ = self.set_project_action_error("Project is no longer available.");
+            return false;
+        };
+        self.project_editor = Some(ProjectEditor {
+            mode: ProjectEditorMode::Edit {
+                project_id: project.id,
+            },
+            name: rune::TextEdit::new(project.name),
+            description: rune::TextEdit::new(project.description),
+            custom_instructions: rune::TextEdit::new(project.custom_instructions),
+            confirming_delete: false,
+        });
+        let _ = self.clear_project_action_error();
+        true
+    }
+
+    /// Closes the project editor without sending anything. Pending mutations keep it open.
+    pub fn cancel_project_editor(&mut self) -> bool {
+        if self.project_editor.is_none() || self.project_editor_busy() {
+            return false;
+        }
+        self.project_editor = None;
+        let _ = self.clear_project_action_error();
+        true
+    }
+
+    /// Opens the confirmed-delete step inside the project editor.
+    pub fn begin_delete_project(&mut self, project_id: &str) -> bool {
+        if self
+            .projects
+            .as_ref()
+            .is_none_or(|projects| !projects.iter().any(|project| project.id == project_id))
+        {
+            let _ = self.set_project_action_error("Project is no longer available.");
+            return false;
+        }
+        let same_editor = matches!(
+            self.project_editor.as_ref(),
+            Some(ProjectEditor {
+                mode: ProjectEditorMode::Edit { project_id: current },
+                ..
+            }) if current == project_id
+        );
+        if !same_editor && !self.open_project_edit(project_id) {
+            return false;
+        }
+        if let Some(editor) = self.project_editor.as_mut() {
+            editor.confirming_delete = true;
+        }
+        let _ = self.clear_project_action_error();
+        true
+    }
+
+    /// Dismisses the project delete confirmation without closing the edit form.
+    pub fn cancel_delete_project(&mut self) -> bool {
+        let Some(editor) = self.project_editor.as_ref() else {
+            return false;
+        };
+        if !editor.confirming_delete {
+            return false;
+        }
+        if editor
+            .project_id()
+            .is_some_and(|project_id| self.project_delete_in_flight_for(project_id))
+        {
+            return false;
+        }
+        if let Some(editor) = self.project_editor.as_mut() {
+            editor.confirming_delete = false;
+        }
+        true
+    }
+
+    /// Saves the open project editor through create or update validation and dispatch.
+    pub fn save_project_editor(&mut self) -> bool {
+        let Some(editor) = self.project_editor.as_ref() else {
+            return false;
+        };
+        let mode = editor.mode.clone();
+        let name = editor.name.text.clone();
+        let description = editor.description.text.clone();
+        let custom_instructions = editor.custom_instructions.text.clone();
+        match mode {
+            ProjectEditorMode::Create => {
+                self.create_project(&name, &description, &custom_instructions)
+            }
+            ProjectEditorMode::Edit { project_id } => {
+                self.update_project(&project_id, &name, &description, &custom_instructions)
+            }
+        }
+    }
+
+    /// Validates and dispatches project creation; the server record is applied on reply.
+    pub fn create_project(
+        &mut self,
+        name: &str,
+        description: &str,
+        custom_instructions: &str,
+    ) -> bool {
+        if self.project_create_in_flight() {
+            return false;
+        }
+        let name = match Self::normalize_project_name(name) {
+            Ok(name) => name,
+            Err(message) => {
+                let _ = self.set_project_action_error(message);
+                return false;
+            }
+        };
+        let description = match Self::normalize_project_description(description) {
+            Ok(description) => description,
+            Err(message) => {
+                let _ = self.set_project_action_error(message);
+                return false;
+            }
+        };
+        let custom_instructions = match Self::normalize_project_instructions(custom_instructions) {
+            Ok(custom_instructions) => custom_instructions,
+            Err(message) => {
+                let _ = self.set_project_action_error(message);
+                return false;
+            }
+        };
+        let request = CreateProjectRequest {
+            name,
+            description: (!description.is_empty()).then_some(description),
+            custom_instructions: (!custom_instructions.is_empty()).then_some(custom_instructions),
+        };
+        match self.runtime.request_create_project(request) {
+            Ok(request_id) => {
+                self.pending_project_creates.insert(request_id);
+                let _ = self.clear_project_action_error();
+                true
+            }
+            Err(error) => {
+                let _ = self.set_project_action_error(format!(
+                    "Could not create project: {}",
+                    BackendError::from(error).message
+                ));
+                false
+            }
+        }
+    }
+
+    /// Validates and dispatches project edit; empty description/instructions clear those fields.
+    pub fn update_project(
+        &mut self,
+        project_id: &str,
+        name: &str,
+        description: &str,
+        custom_instructions: &str,
+    ) -> bool {
+        if self.project_update_in_flight_for(project_id)
+            || self.project_delete_in_flight_for(project_id)
+        {
+            return false;
+        }
+        let name = match Self::normalize_project_name(name) {
+            Ok(name) => name,
+            Err(message) => {
+                let _ = self.set_project_action_error(message);
+                return false;
+            }
+        };
+        let description = match Self::normalize_project_description(description) {
+            Ok(description) => description,
+            Err(message) => {
+                let _ = self.set_project_action_error(message);
+                return false;
+            }
+        };
+        let custom_instructions = match Self::normalize_project_instructions(custom_instructions) {
+            Ok(custom_instructions) => custom_instructions,
+            Err(message) => {
+                let _ = self.set_project_action_error(message);
+                return false;
+            }
+        };
+        let request = UpdateProjectRequest {
+            name: Some(name),
+            description: Some(description),
+            custom_instructions: Some(custom_instructions),
+        };
+        match self.runtime.request_update_project(project_id, request) {
+            Ok(request_id) => {
+                self.pending_project_updates.insert(
+                    request_id,
+                    ProjectUpdateTarget {
+                        project_id: project_id.to_owned(),
+                    },
+                );
+                let _ = self.clear_project_action_error();
+                true
+            }
+            Err(error) => {
+                let _ = self.set_project_action_error(format!(
+                    "Could not save project: {}",
+                    BackendError::from(error).message
+                ));
+                false
+            }
+        }
+    }
+
+    /// Dispatches a confirmed project delete only after the server's delete will be authoritative.
+    pub fn confirm_delete_project(&mut self, project_id: &str) -> bool {
+        if self
+            .projects
+            .as_ref()
+            .is_none_or(|projects| !projects.iter().any(|project| project.id == project_id))
+        {
+            let _ = self.set_project_action_error("Project is no longer available.");
+            return false;
+        }
+        if let Some(reason) = self.project_delete_blocked_reason(project_id) {
+            if !self.project_delete_in_flight_for(project_id) {
+                let _ = self.set_project_action_error(reason);
+            }
+            return false;
+        }
+        match self.runtime.request_delete_project(project_id) {
+            Ok(request_id) => {
+                self.pending_project_deletes.insert(
+                    request_id,
+                    ProjectDeleteTarget {
+                        project_id: project_id.to_owned(),
+                    },
+                );
+                let _ = self.clear_project_action_error();
+                true
+            }
+            Err(error) => {
+                let _ = self.set_project_action_error(format!(
+                    "Could not delete project: {}",
+                    BackendError::from(error).message
+                ));
+                false
+            }
+        }
+    }
+
+    /// True while `thread_id` awaits a project assignment reply.
+    pub fn thread_project_in_flight_for(&self, thread_id: &str) -> bool {
+        self.pending_thread_projects
+            .values()
+            .any(|target| target.thread_id == thread_id)
+    }
+
+    /// Opens the inline project picker for a conversation, closing its action menu.
+    pub fn open_thread_project_menu(&mut self, thread_id: &str) -> bool {
+        if self.removed_thread_ids.contains(thread_id) || !self.thread_known(thread_id) {
+            return false;
+        }
+        self.thread_menu_open = None;
+        if self.thread_project_menu_open.as_deref() == Some(thread_id) {
+            return false;
+        }
+        self.thread_project_menu_open = Some(thread_id.to_owned());
+        let _ = self.clear_thread_action_error(thread_id);
+        true
+    }
+
+    /// Closes the inline project picker without changing membership.
+    pub fn close_thread_project_menu(&mut self) -> bool {
+        self.thread_project_menu_open.take().is_some()
+    }
+
+    /// Assigns or clears a conversation's project through `PATCH /api/threads/:id`.
+    pub fn assign_thread_project(&mut self, thread_id: &str, project_id: Option<&str>) -> bool {
+        if self.removed_thread_ids.contains(thread_id) || !self.thread_known(thread_id) {
+            return false;
+        }
+        if self.delete_in_flight_for(thread_id) {
+            let _ = self.set_thread_action_error(
+                thread_id,
+                "Wait for the delete to finish before changing projects.".to_owned(),
+            );
+            return false;
+        }
+        if self.rename_in_flight_for(thread_id) {
+            let _ = self.set_thread_action_error(
+                thread_id,
+                "Wait for the rename to finish before changing projects.".to_owned(),
+            );
+            return false;
+        }
+        if self.thread_project_in_flight_for(thread_id) {
+            return false;
+        }
+        if let Some(project_id) = project_id
+            && self
+                .projects
+                .as_ref()
+                .is_none_or(|projects| !projects.iter().any(|project| project.id == project_id))
+        {
+            let _ = self.set_thread_action_error(
+                thread_id,
+                "Could not assign project: project is no longer available.".to_owned(),
+            );
+            return false;
+        }
+        let current_project = self
+            .threads
+            .as_ref()
+            .and_then(|threads| threads.iter().find(|thread| thread.id == thread_id))
+            .map(|thread| thread.project_id.clone())
+            .or_else(|| {
+                self.selected_snapshot
+                    .as_ref()
+                    .filter(|snapshot| snapshot.thread.id == thread_id)
+                    .map(|snapshot| snapshot.thread.project_id.clone())
+            })
+            .flatten();
+        if current_project.as_deref() == project_id {
+            let mut changed = self.close_thread_project_menu();
+            changed |= self.clear_thread_action_error(thread_id);
+            return changed;
+        }
+        let project_field = match project_id {
+            Some(project_id) => NullableField::Value(project_id.to_owned()),
+            None => NullableField::Null,
+        };
+        let request = UpdateThreadRequest {
+            project_id: project_field,
+            ..UpdateThreadRequest::default()
+        };
+        match self.runtime.request_update_thread(thread_id, request) {
+            Ok(request_id) => {
+                self.pending_thread_projects.insert(
+                    request_id,
+                    ThreadProjectTarget {
+                        thread_id: thread_id.to_owned(),
+                        project_id: project_id.map(str::to_owned),
+                    },
+                );
+                if self.thread_project_menu_open.as_deref() == Some(thread_id) {
+                    self.thread_project_menu_open = None;
+                }
+                let _ = self.clear_thread_action_error(thread_id);
+                true
+            }
+            Err(error) => {
+                let _ = self.set_thread_action_error(
+                    thread_id,
+                    format!(
+                        "Could not assign project: {}",
+                        BackendError::from(error).message
+                    ),
+                );
+                false
+            }
         }
     }
 
@@ -1801,6 +2347,26 @@ impl AppState {
                     self.runtime.record_applied();
                     return self.apply_fork_reply(request_id, result);
                 }
+                if self.pending_project_creates.contains(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_project_create_reply(request_id, result);
+                }
+                if self.pending_project_updates.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_project_update_reply(request_id, result);
+                }
+                if self.pending_project_deletes.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_project_delete_reply(request_id, result);
+                }
+                if self.pending_thread_projects.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_thread_project_reply(request_id, result);
+                }
                 if self.pending_renames.contains_key(&request_id) {
                     self.runtime.take_request(request_id);
                     self.runtime.record_applied();
@@ -1909,10 +2475,32 @@ impl AppState {
                         changed
                     }
                     Ok(BackendReply::Projects(projects)) => {
-                        let changed = self.projects.as_ref() != Some(&projects)
+                        let mut changed = self.projects.as_ref() != Some(&projects)
                             || self.projects_status != LoadState::Ready;
+                        let mut candidates = Vec::new();
+                        if let Some(project_id) = self.selected_project_id.clone() {
+                            candidates.push(project_id);
+                        }
+                        if let Some(project_id) = self
+                            .project_editor
+                            .as_ref()
+                            .and_then(ProjectEditor::project_id)
+                        {
+                            candidates.push(project_id.to_owned());
+                        }
+                        let mut missing = Vec::new();
+                        for project_id in candidates {
+                            if !projects.iter().any(|project| project.id == project_id)
+                                && !missing.contains(&project_id)
+                            {
+                                missing.push(project_id);
+                            }
+                        }
                         self.projects = Some(projects);
                         self.projects_status = LoadState::Ready;
+                        if !missing.is_empty() {
+                            changed |= self.reconcile_missing_projects(&missing);
+                        }
                         changed
                     }
                     Ok(BackendReply::Threads(threads)) => {
@@ -1933,7 +2521,10 @@ impl AppState {
                     | Ok(BackendReply::ThreadReverted(_))
                     | Ok(BackendReply::ThreadForked(_))
                     | Ok(BackendReply::ThreadUpdated(_))
-                    | Ok(BackendReply::ThreadDeleted { .. }) => false,
+                    | Ok(BackendReply::ThreadDeleted { .. })
+                    | Ok(BackendReply::ProjectCreated(_))
+                    | Ok(BackendReply::ProjectUpdated(_))
+                    | Ok(BackendReply::ProjectDeleted { .. }) => false,
                     Err(error) => {
                         if pending
                             .as_ref()
@@ -4184,7 +4775,7 @@ impl AppState {
             .is_some()
     }
 
-    fn refresh_threads_after_fork(&mut self) -> bool {
+    fn refresh_threads_from_server(&mut self) -> bool {
         let dispatch_order = self.next_order();
         let pending = PendingRequest {
             kind: ResourceKind::Threads,
@@ -4235,7 +4826,7 @@ impl AppState {
                 if still_in_scope {
                     changed |= self.prune_sources_drawer();
                 }
-                changed |= self.refresh_threads_after_fork();
+                changed |= self.refresh_threads_from_server();
                 changed |= self.sync_visible_diagnostics();
                 changed
             }
@@ -4354,6 +4945,254 @@ impl AppState {
         }
     }
 
+    fn apply_project_create_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        if !self.pending_project_creates.remove(&request_id) {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::ProjectCreated(project)) => {
+                let mut changed = false;
+                match self.projects.as_mut() {
+                    Some(projects) => {
+                        if let Some(existing) =
+                            projects.iter_mut().find(|item| item.id == project.id)
+                        {
+                            if existing != &project {
+                                *existing = project.clone();
+                                changed = true;
+                            }
+                        } else {
+                            projects.insert(0, project.clone());
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        self.projects = Some(vec![project.clone()]);
+                        changed = true;
+                    }
+                }
+                if self.projects_status != LoadState::Ready {
+                    self.projects_status = LoadState::Ready;
+                    changed = true;
+                }
+                if matches!(
+                    self.project_editor.as_ref().map(|editor| &editor.mode),
+                    Some(ProjectEditorMode::Create)
+                ) {
+                    self.project_editor = None;
+                    changed = true;
+                }
+                changed |= self.clear_project_action_error();
+                changed |= self.select_project(Some(project.id));
+                changed |= self.start_new_chat();
+                changed
+            }
+            Ok(_) => self
+                .set_project_action_error("Could not create project: unexpected server response."),
+            Err(error) => self
+                .set_project_action_error(format!("Could not create project: {}", error.message)),
+        }
+    }
+
+    fn apply_project_update_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_project_updates.remove(&request_id) else {
+            return false;
+        };
+        match result {
+            Ok(BackendReply::ProjectUpdated(project)) if project.id == target.project_id => {
+                let mut changed = false;
+                match self.projects.as_mut() {
+                    Some(projects) => {
+                        if let Some(existing) = projects
+                            .iter_mut()
+                            .find(|item| item.id == target.project_id)
+                        {
+                            if existing != &project {
+                                *existing = project.clone();
+                                changed = true;
+                            }
+                        } else {
+                            projects.insert(0, project.clone());
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        self.projects = Some(vec![project.clone()]);
+                        changed = true;
+                    }
+                }
+                if self.projects_status != LoadState::Ready {
+                    self.projects_status = LoadState::Ready;
+                    changed = true;
+                }
+                if matches!(
+                    self.project_editor.as_ref().map(|editor| &editor.mode),
+                    Some(ProjectEditorMode::Edit { project_id }) if project_id == &target.project_id
+                ) {
+                    self.project_editor = None;
+                    changed = true;
+                }
+                changed |= self.clear_project_action_error();
+                changed
+            }
+            Ok(_) => {
+                self.set_project_action_error("Could not save project: unexpected server response.")
+            }
+            Err(error) => {
+                self.set_project_action_error(format!("Could not save project: {}", error.message))
+            }
+        }
+    }
+
+    fn apply_project_delete_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_project_deletes.remove(&request_id) else {
+            return false;
+        };
+        match result {
+            Ok(BackendReply::ProjectDeleted { project_id }) if project_id == target.project_id => {
+                self.finish_project_deleted(&project_id)
+            }
+            Ok(_) => self
+                .set_project_action_error("Could not delete project: unexpected server response."),
+            Err(error) => self
+                .set_project_action_error(format!("Could not delete project: {}", error.message)),
+        }
+    }
+
+    fn remove_new_chat_project_scope(&mut self, project_id: &str) -> bool {
+        let origin = self
+            .runtime
+            .server_url()
+            .unwrap_or(DEFAULT_SERVER_URL)
+            .to_owned();
+        let scope = draft_key_for(&origin, None, Some(project_id));
+        let mut changed = false;
+        changed |= self.scoped_drafts.remove(&scope).is_some();
+        changed |= self.session_draft_scopes.remove(&scope);
+        changed |= self.local_incognito_scopes.remove(&scope);
+        changed |= self.server_incognito_scopes.remove(&scope);
+        changed |= self.incognito_scopes.remove(&scope);
+        self.timeline_scroll.remove_scope(&scope);
+        changed |= self.send_errors.remove(&scope).is_some();
+        changed |= self.stop_errors.remove(&scope).is_some();
+        changed |= self.branch_errors.remove(&scope).is_some();
+        changed |= self.fork_errors.remove(&scope).is_some();
+        changed |= self.reconcile_blocked_scopes.remove(&scope);
+        changed |= self.reconcile_kinds.remove(&scope).is_some();
+        changed |= self.reconcile_min_orders.remove(&scope).is_some();
+        changed |= self.running_recovery_notices.remove(&scope).is_some();
+        changed |= self.retiring_writes.remove(&scope).is_some();
+        let pending_before = self.pending_submissions.len();
+        self.pending_submissions
+            .retain(|_, pending| pending.draft_key != scope);
+        changed |= self.pending_submissions.len() != pending_before;
+        changed
+    }
+
+    fn reconcile_missing_projects(&mut self, missing: &[String]) -> bool {
+        if missing.is_empty() {
+            return false;
+        }
+        let is_missing = |project_id: &str| missing.iter().any(|item| item == project_id);
+        let mut changed = false;
+        let selected_was_missing = self.selected_project_id.as_deref().is_some_and(is_missing);
+        let editor_missing = self
+            .project_editor
+            .as_ref()
+            .and_then(ProjectEditor::project_id)
+            .is_some_and(is_missing);
+        let selected_thread_in_missing =
+            self.selected_thread_id.as_ref().is_some_and(|thread_id| {
+                self.selected_snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.thread.id == *thread_id
+                        && snapshot
+                            .thread
+                            .project_id
+                            .as_deref()
+                            .is_some_and(is_missing)
+                }) || self
+                    .threads
+                    .as_ref()
+                    .and_then(|threads| threads.iter().find(|thread| &thread.id == thread_id))
+                    .is_some_and(|thread| thread.project_id.as_deref().is_some_and(is_missing))
+            });
+        if let Some(projects) = self.projects.as_mut() {
+            let before = projects.len();
+            projects.retain(|project| !is_missing(&project.id));
+            if projects.len() != before {
+                changed = true;
+            }
+        }
+        if editor_missing {
+            self.project_editor = None;
+            changed = true;
+        }
+        if editor_missing || selected_was_missing {
+            changed |= self.clear_project_action_error();
+        }
+        if selected_was_missing {
+            changed |= self.select_project(None);
+        }
+        for project_id in missing {
+            changed |= self.remove_new_chat_project_scope(project_id);
+        }
+        changed |= self.refresh_threads_from_server();
+        if selected_thread_in_missing && let Some(selected_id) = self.selected_thread_id.clone() {
+            self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
+            self.dispatch_thread_snapshot(&selected_id);
+            changed = true;
+        }
+        changed |= self.sync_visible_diagnostics();
+        changed |= self.sync_draft_persistence();
+        changed
+    }
+
+    fn finish_project_deleted(&mut self, project_id: &str) -> bool {
+        self.reconcile_missing_projects(&[project_id.to_owned()])
+    }
+
+    fn apply_thread_project_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_thread_projects.remove(&request_id) else {
+            return false;
+        };
+        if self.removed_thread_ids.contains(&target.thread_id) {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::ThreadUpdated(summary)) if summary.id == target.thread_id => {
+                let order = self.next_order();
+                let mut changed = self.apply_thread_summary_update(summary, order);
+                changed |= self.clear_thread_action_error(&target.thread_id);
+                changed |= self.sync_draft_persistence();
+                changed
+            }
+            Ok(_) => self.set_thread_action_error(
+                &target.thread_id,
+                "Could not assign project: unexpected server response.".to_owned(),
+            ),
+            Err(error) => self.set_thread_action_error(
+                &target.thread_id,
+                format!("Could not assign project: {}", error.message),
+            ),
+        }
+    }
+
     fn finish_thread_deleted(&mut self, thread_id: &str) -> bool {
         if self.removed_thread_ids.contains(thread_id) {
             return false;
@@ -4418,6 +5257,17 @@ impl AppState {
             .collect();
         for request_id in renames {
             self.pending_renames.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        let project_assignments: Vec<RequestId> = self
+            .pending_thread_projects
+            .iter()
+            .filter(|(_, target)| target.thread_id == thread_id)
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in project_assignments {
+            self.pending_thread_projects.remove(&request_id);
             self.runtime.take_request(request_id);
             self.runtime.cancel_stream(request_id);
         }
@@ -4504,6 +5354,10 @@ impl AppState {
         self.thread_action_errors.remove(thread_id);
         if self.thread_menu_open.as_deref() == Some(thread_id) {
             self.thread_menu_open = None;
+            changed = true;
+        }
+        if self.thread_project_menu_open.as_deref() == Some(thread_id) {
+            self.thread_project_menu_open = None;
             changed = true;
         }
         if self.renaming_thread_id.as_deref() == Some(thread_id) {
@@ -5100,6 +5954,13 @@ impl AppState {
         self.pending_forks.clear();
         self.pending_renames.clear();
         self.pending_deletes.clear();
+        self.pending_project_creates.clear();
+        self.pending_project_updates.clear();
+        self.pending_project_deletes.clear();
+        self.pending_thread_projects.clear();
+        self.project_editor = None;
+        self.project_action_error = None;
+        self.thread_project_menu_open = None;
         self.thread_action_errors.clear();
         self.thread_menu_open = None;
         self.renaming_thread_id = None;

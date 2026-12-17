@@ -2,6 +2,7 @@ pub mod answer;
 pub mod composer;
 pub mod markdown;
 pub mod probe;
+pub mod projects;
 pub mod sidebar;
 pub mod sources;
 pub mod status;
