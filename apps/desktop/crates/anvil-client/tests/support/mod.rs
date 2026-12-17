@@ -35,6 +35,15 @@ impl CannedResponse {
         )
     }
 
+    pub fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self::new(status, content_type, body)
+    }
+
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
     pub fn redirect(status: u16, location: &str) -> Self {
         let mut response = Self::text(status, "");
         response.headers.push(("Location".into(), location.into()));

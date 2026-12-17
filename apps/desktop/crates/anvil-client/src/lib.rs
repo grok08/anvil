@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod attachments;
 pub mod citations;
 pub mod dag;
 pub mod error;
@@ -7,6 +8,9 @@ pub mod http;
 pub mod protocol;
 pub mod sse;
 
+pub use attachments::{
+    AttachmentDownload, AttachmentUpload, MAX_ATTACHMENT_BYTES, read_attachment_bytes,
+};
 pub use citations::{
     CITATION_DESTINATION_PREFIX, linkify_valid_citations, parse_canonical_source_id,
     parse_citation_destination, resolve_citation_destination,

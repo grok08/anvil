@@ -16,9 +16,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::from_slice;
 use ureq::http::Uri;
 
+use crate::attachments::{
+    AttachmentDownload, AttachmentUpload, build_multipart_upload,
+    parse_content_disposition_filename,
+};
 use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
 use crate::protocol::api::{
-    CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
+    AttachmentRecord, CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
     CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, MemoryInspectorSnapshot,
     ModelCatalog, NullableField, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
     SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
@@ -547,6 +551,120 @@ impl Client {
         Ok(envelope.resolved)
     }
 
+    /// `POST /api/attachments` with a hand-built multipart body: the `file`
+    /// part carries the original bytes, filename and MIME type, and an
+    /// optional trimmed `threadId` part scopes the staged file (omitted when
+    /// `thread_id` is `None`). Returns the validated public record from the
+    /// server's `attachment` envelope. Server size (413), validation (400)
+    /// and other failures surface as typed HTTP errors; oversized in-memory
+    /// bodies are the caller's concern — see
+    /// [`crate::read_attachment_bytes`] for bounded file reads.
+    pub fn upload_attachment(
+        &self,
+        upload: &AttachmentUpload,
+        thread_id: Option<&str>,
+    ) -> Result<AttachmentRecord, ClientError> {
+        let thread_id = match thread_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_control()) {
+                    return Err(ClientError::InvalidRequest {
+                        parameter: "threadId",
+                        reason: "must not be empty or contain control characters",
+                    });
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let path = "/api/attachments";
+        let (boundary, body) = build_multipart_upload(upload, thread_id);
+        let response = self
+            .agent
+            .post(format!("{}{path}", self.origin))
+            .header("Accept", "application/json")
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .send(body.as_slice())
+            .map_err(|source| transport_error("POST", path, source))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(ClientError::Http(read_http_error(
+                response, "POST", path, status,
+            )));
+        }
+        let envelope: AttachmentEnvelope =
+            read_limited_json(response, "POST", path, MAX_RESPONSE_BODY_BYTES)?;
+        Ok(envelope.attachment)
+    }
+
+    /// `GET /api/attachments/:id` returning the staged file's exact bytes,
+    /// bounded at the 20 MiB server cap. A missing file surfaces the server's
+    /// typed HTTP 404.
+    pub fn download_attachment(
+        &self,
+        attachment_id: &str,
+    ) -> Result<AttachmentDownload, ClientError> {
+        let path = attachment_path(attachment_id)?;
+        let url = format!("{}{path}", self.origin);
+        let mut response = self
+            .agent
+            .get(&url)
+            .header("Accept", "*/*")
+            .call()
+            .map_err(|source| transport_error("GET", &path, source))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(ClientError::Http(read_http_error(
+                response, "GET", &path, status,
+            )));
+        }
+        let mime_type = response
+            .headers()
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let filename = response
+            .headers()
+            .get("Content-Disposition")
+            // The live server echoes uploaded filenames as raw UTF-8 bytes in
+            // this header; `HeaderValue::to_str` rejects non-visible-ASCII
+            // bytes, so decode the header bytes lossily first.
+            .map(|value| String::from_utf8_lossy(value.as_bytes()))
+            .and_then(|value| parse_content_disposition_filename(&value));
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(crate::attachments::MAX_ATTACHMENT_BYTES)
+            .read_to_vec()
+            .map_err(|source| match source {
+                ureq::Error::BodyExceedsLimit(limit) => ClientError::ResponseTooLarge {
+                    method: "GET",
+                    path: path.clone(),
+                    limit,
+                },
+                source => transport_error("GET", &path, source),
+            })?;
+        Ok(AttachmentDownload {
+            bytes,
+            mime_type,
+            filename,
+        })
+    }
+
+    /// `DELETE /api/attachments/:id` for a staged (unlinked) file. A missing
+    /// file surfaces HTTP 404; deleting a file already linked to a turn
+    /// surfaces the server's HTTP 409.
+    pub fn delete_attachment(&self, attachment_id: &str) -> Result<(), ClientError> {
+        let path = attachment_path(attachment_id)?;
+        let _: DeletedEnvelope = self.send_json("DELETE", &path, &path, None)?;
+        Ok(())
+    }
+
     fn open_stream<T: Serialize>(
         &self,
         path: &str,
@@ -594,28 +712,7 @@ impl Client {
             return Err(ClientError::Http(error));
         }
 
-        let mut response = response;
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_RESPONSE_BODY_BYTES)
-            .read_to_vec()
-            .map_err(|source| match source {
-                ureq::Error::BodyExceedsLimit(limit) => ClientError::ResponseTooLarge {
-                    method,
-                    path: display_path.to_owned(),
-                    limit,
-                },
-                source => transport_error(method, display_path, source),
-            })?;
-        from_slice(&bytes).map_err(|source| {
-            ClientError::Schema(SchemaError {
-                method,
-                path: display_path.to_owned(),
-                context: "decode response",
-                source,
-            })
-        })
+        read_limited_json(response, method, display_path, MAX_RESPONSE_BODY_BYTES)
     }
 
     fn send(
@@ -664,6 +761,11 @@ impl Client {
         };
         result.map_err(|source| transport_error(method, display_path, source))
     }
+}
+
+#[derive(Deserialize)]
+struct AttachmentEnvelope {
+    attachment: AttachmentRecord,
 }
 
 #[derive(Deserialize)]
@@ -795,6 +897,48 @@ fn is_loopback_host(host: &str) -> bool {
         Ok(address) => address.is_loopback(),
         Err(_) => false,
     }
+}
+
+fn attachment_path(attachment_id: &str) -> Result<String, ClientError> {
+    if attachment_id.is_empty() {
+        return Err(ClientError::InvalidRequest {
+            parameter: "attachmentId",
+            reason: "must not be empty",
+        });
+    }
+    Ok(format!(
+        "/api/attachments/{}",
+        encode_path_segment(attachment_id)
+    ))
+}
+
+fn read_limited_json<T: DeserializeOwned>(
+    mut response: ureq::http::Response<ureq::Body>,
+    method: &'static str,
+    path: &str,
+    limit: u64,
+) -> Result<T, ClientError> {
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|source| match source {
+            ureq::Error::BodyExceedsLimit(limit) => ClientError::ResponseTooLarge {
+                method,
+                path: path.to_owned(),
+                limit,
+            },
+            source => transport_error(method, path, source),
+        })?;
+    from_slice(&bytes).map_err(|source| {
+        ClientError::Schema(SchemaError {
+            method,
+            path: path.to_owned(),
+            context: "decode response",
+            source,
+        })
+    })
 }
 
 fn project_path(project_id: &str) -> Result<String, ClientError> {
