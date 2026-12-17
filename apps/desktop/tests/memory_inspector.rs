@@ -1235,16 +1235,33 @@ fn live_turn_citations_open_and_render_in_inspector_before_snapshot_hydration() 
     rt.settle();
     let pill = turn_citation_pill_key(THREAD_A, live_turn_id, 0);
     assert!(has_key(&rt.rt, &pill), "live memory pill must render");
-    rt.click_key(&pill);
-    rt.wait_until("memory snapshot ready from live pill", |state| {
+
+    // Opening the inspector normally must resolve the live turn as the latest rendered turn.
+    click_memory_trigger(&mut rt);
+    rt.wait_until("live memory snapshot ready", |state| {
         state.memory_status_for_current_scope() == LoadState::Ready
             && state.memory_snapshot_for_current_scope().is_some()
     });
     assert!(rt.rt.state.memory_inspector.open);
-    assert_eq!(
-        rt.rt.state.memory_inspector.inspected_turn_id.as_deref(),
-        Some(live_turn_id)
+    assert_eq!(rt.rt.state.memory_inspector.inspected_turn_id, None);
+    assert!(!has_key(&rt.rt, MEMORY_INSPECTOR_TURN_EMPTY_KEY));
+    let rendered = all_text(&rt.rt);
+    assert!(
+        rendered.contains("Live turn citation summary."),
+        "inspector default latest turn must show live citations:\n{rendered}"
     );
+    assert_eq!(
+        find_by_key(&rt.rt, "memory-turn-heading").text.as_deref(),
+        Some("Applied on latest turn")
+    );
+    rt.click_key(MEMORY_INSPECTOR_CLOSE_KEY);
+    assert!(!rt.rt.state.memory_inspector.open);
+
+    rt.click_key(&pill);
+    assert!(rt.rt.state.memory_inspector.open);
+    rt.wait_until("live citation selected", |state| {
+        state.memory_inspector.inspected_turn_id.as_deref() == Some(live_turn_id)
+    });
     assert_eq!(
         find_by_key(
             &rt.rt,
