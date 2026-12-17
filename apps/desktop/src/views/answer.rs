@@ -5,13 +5,337 @@
 //! and visible status/error information.
 
 use anvil_client::protocol::api::{TurnRecord, TurnStatus};
-use anvil_client::protocol::events::{ToolApprovalDecision, TurnItemKind};
+use anvil_client::protocol::events::{TokenUsage, ToolApprovalDecision, TurnItemKind};
 use rune::{El, col, el, row, text};
-use rune_kit::Kit;
+use rune_kit::{CopyButton, Kit};
 
 use crate::app::{AppState, CONTENT_MAX_WIDTH};
 use crate::theme::AnvilTokens;
 use crate::turn::{LiveTurn, PendingApproval, PendingTurn};
+
+fn action_prefix(thread_id: &str, turn_id: &str) -> String {
+    format!(
+        "answer-{}",
+        crate::views::markdown::item_key_for(thread_id, turn_id, "actions")
+    )
+}
+
+/// Stable scoped key for one answer's action row.
+pub fn action_row_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-row", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for the answer-level copy control and its confirmation state.
+pub fn answer_copy_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-copy", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for the recorded answer model.
+pub fn model_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-model", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for recorded provider escalation information.
+pub fn escalation_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-escalation", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for answer token usage.
+pub fn usage_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-usage", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for the answer completion/interruption/failure status.
+pub fn action_status_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-status", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for the retry intent on an interrupted or failed answer.
+pub fn retry_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-retry", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for one answer's follow-up suggestion group.
+pub fn followups_group_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-followups", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for one follow-up suggestion button by received index.
+pub fn followup_key(thread_id: &str, turn_id: &str, index: usize) -> String {
+    format!("{}-followup-{index}", action_prefix(thread_id, turn_id))
+}
+
+fn format_count(value: u32) -> String {
+    let raw = value.to_string();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    let len = raw.len();
+    for (index, ch) in raw.chars().enumerate() {
+        if index > 0 && (len - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn usage_label(usage: &TokenUsage) -> String {
+    let mut label = format!(
+        "Tokens: {} in · {} out",
+        format_count(usage.input_tokens),
+        format_count(usage.output_tokens)
+    );
+    if let Some(reasoning) = usage.reasoning_tokens.filter(|value| *value > 0) {
+        label.push_str(&format!(" · {} reasoning", format_count(reasoning)));
+    }
+    label
+}
+
+fn status_label(status: TurnStatus) -> &'static str {
+    match status {
+        TurnStatus::Running => "Responding",
+        TurnStatus::Completed => "Completed",
+        TurnStatus::Interrupted => "Interrupted",
+        TurnStatus::Failed => "Failed",
+    }
+}
+
+fn status_color(status: TurnStatus, kit: &Kit, tokens: &AnvilTokens) -> rune::Color {
+    match status {
+        TurnStatus::Running => tokens.brand,
+        TurnStatus::Completed => kit.c.success.fg,
+        TurnStatus::Interrupted => tokens.warning,
+        TurnStatus::Failed => kit.c.danger.fg,
+    }
+}
+
+struct ActionRowData<'a> {
+    thread_id: &'a str,
+    turn_id: &'a str,
+    status: TurnStatus,
+    streaming: bool,
+    answer_text: &'a str,
+    model_id: Option<&'a str>,
+    escalated_from: Option<&'a str>,
+    usage: Option<&'a TokenUsage>,
+    retry_prompt: Option<&'a str>,
+    followups: &'a [String],
+}
+
+fn render_action_row(
+    data: ActionRowData<'_>,
+    state: &AppState,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let prefix = action_prefix(data.thread_id, data.turn_id);
+    let mut action = col()
+        .key(action_row_key(data.thread_id, data.turn_id))
+        .role("group")
+        .label("Answer actions")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .padding(6.0)
+        .radius(kit.radius.md)
+        .fill(kit.c.bg_base)
+        .border(1.0, kit.c.border_base);
+
+    if let Some(model) = data.model_id.filter(|model| !model.trim().is_empty()) {
+        action = action.child(
+            text(format!("Model: {model}"))
+                .key(model_key(data.thread_id, data.turn_id))
+                .description(format!("Response model: {model}"))
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    if let Some(from) = data.escalated_from.filter(|model| !model.trim().is_empty()) {
+        action = action.child(
+            text(format!("Escalated from {from}"))
+                .key(escalation_key(data.thread_id, data.turn_id))
+                .description(format!("Provider escalation from {from}"))
+                .font(kit.ty.caption())
+                .color(tokens.warning)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    if let Some(usage) = data.usage {
+        let label = usage_label(usage);
+        action = action.child(
+            text(label.clone())
+                .key(usage_key(data.thread_id, data.turn_id))
+                .description(format!("Token usage: {label}"))
+                .font(kit.ty.mono)
+                .color(kit.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    let status_word = status_label(data.status);
+    let mut controls = row()
+        .key(format!("{prefix}-controls"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .flex_wrap()
+        .child(
+            text(status_word)
+                .key(action_status_key(data.thread_id, data.turn_id))
+                .role("status")
+                .description(format!("Answer status: {status_word}"))
+                .font(kit.ty.small_medium)
+                .color(status_color(data.status, kit, tokens))
+                .truncate(),
+        );
+
+    if !data.streaming && !data.answer_text.is_empty() {
+        let copy_key = answer_copy_key(data.thread_id, data.turn_id);
+        let copy_state = state
+            .answer_copy_states
+            .get(&copy_key)
+            .cloned()
+            .unwrap_or_default();
+        let lens_key = copy_key.clone();
+        let copy_button = CopyButton::new(data.answer_text.to_owned())
+            .show_label(true)
+            .label("Copy answer")
+            .copied_label("Copied")
+            .help("Copy the raw Markdown answer to the clipboard")
+            .bind(&copy_state, move |state: &mut AppState| {
+                state.answer_copy_state(&lens_key)
+            })
+            .build(kit)
+            .key(copy_key)
+            .press_on_return();
+        controls = controls.child(copy_button);
+    }
+
+    if let Some(prompt) = data.retry_prompt.filter(|prompt| !prompt.trim().is_empty()) {
+        let thread = data.thread_id.to_owned();
+        let prompt = prompt.to_owned();
+        let retry = el()
+            .key(retry_key(data.thread_id, data.turn_id))
+            .role("button")
+            .label("Try again")
+            .description("Retry this turn by resending its original prompt")
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .px(8.0)
+            .py(4.0)
+            .radius(kit.radius.md)
+            .fill(kit.c.bg_button_neutral)
+            .border(1.0, kit.c.border_strong)
+            .on_press(move |state: &mut AppState| {
+                state.retry_turn_prompt(&thread, &prompt);
+            })
+            .child(
+                text("Try again")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_base)
+                    .truncate(),
+            );
+        controls = controls.child(retry);
+    }
+    action = action.child(controls);
+
+    if data
+        .followups
+        .iter()
+        .any(|suggestion| !suggestion.trim().is_empty())
+    {
+        let mut list = col()
+            .key(format!("{prefix}-followups-list"))
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0);
+        for (index, suggestion) in data.followups.iter().enumerate() {
+            if suggestion.trim().is_empty() {
+                continue;
+            }
+            let press_text = suggestion.clone();
+            list = list.child(
+                el().key(followup_key(data.thread_id, data.turn_id, index))
+                    .role("button")
+                    .label(suggestion.clone())
+                    .description("Send this follow-up through the composer")
+                    .focusable(true)
+                    .tab_always(true)
+                    .press_on_return()
+                    .focus_ring(2.0, 2.0, kit.c.border_focus)
+                    .w_full()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(kit.radius.md)
+                    .fill(kit.c.bg_button_neutral)
+                    .border(1.0, kit.c.border_base)
+                    .on_press(move |state: &mut AppState| {
+                        state.activate_followup(&press_text);
+                    })
+                    .child(
+                        text(suggestion.clone())
+                            .font(kit.ty.ui)
+                            .color(kit.c.text_base)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        action = action.child(
+            col()
+                .key(followups_group_key(data.thread_id, data.turn_id))
+                .role("group")
+                .label("Follow-up suggestions")
+                .w_full()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text("Follow-up suggestions")
+                        .key(format!("{prefix}-followups-label"))
+                        .font(kit.ty.caption())
+                        .color(kit.c.text_muted)
+                        .truncate()
+                        .w_full(),
+                )
+                .child(list),
+        );
+    }
+
+    action
+}
+
+fn retry_prompt_for(
+    state: &AppState,
+    thread_id: &str,
+    prompt: &str,
+    status: TurnStatus,
+    streaming: bool,
+    is_last: bool,
+) -> Option<String> {
+    let terminal_retry = matches!(status, TurnStatus::Interrupted | TurnStatus::Failed);
+    let prompt = prompt.trim();
+    (terminal_retry
+        && is_last
+        && !streaming
+        && !prompt.is_empty()
+        && state.selected_thread_id.as_deref() == Some(thread_id)
+        && !state.is_selected_streaming()
+        && !state.submission_busy_for_selected()
+        && !state.is_reconcile_blocked_for_selected()
+        && !state.draft.is_composing())
+    .then(|| prompt.to_owned())
+}
 
 fn status_line(turn: &TurnRecord, kit: &Kit, tokens: &AnvilTokens) -> Option<El> {
     if let Some(error) = &turn.error {
@@ -42,8 +366,34 @@ fn status_line(turn: &TurnRecord, kit: &Kit, tokens: &AnvilTokens) -> Option<El>
     )
 }
 
-/// Renders one active-path turn: the user's text, basic answer items and visible status/error.
-pub fn view(turn: &TurnRecord, kit: &Kit, tokens: &AnvilTokens) -> El {
+/// Renders one active-path turn: the user's text, basic answer items, visible status/error and
+/// the answer action row.
+pub fn view(
+    state: &AppState,
+    turn: &TurnRecord,
+    is_last: bool,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let mut answer_items: Vec<_> = turn
+        .items
+        .iter()
+        .filter(|item| item.kind == TurnItemKind::AgentMessage)
+        .collect();
+    answer_items.sort_by_key(|item| item.seq);
+    let answer_text: String = answer_items
+        .iter()
+        .map(|item| item.content.text.as_str())
+        .collect();
+    let streaming = turn.status == TurnStatus::Running;
+    let retry_prompt = retry_prompt_for(
+        state,
+        &turn.thread_id,
+        &turn.user_text,
+        turn.status,
+        streaming,
+        is_last,
+    );
     let mut turn_col = col()
         .key(format!("timeline-turn-{}", turn.id))
         .role("article")
@@ -65,14 +415,40 @@ pub fn view(turn: &TurnRecord, kit: &Kit, tokens: &AnvilTokens) -> El {
                 .w_full(),
         );
 
+    if let Some(work) = crate::views::work::saved_view(turn, kit, tokens) {
+        turn_col = turn_col.child(work);
+    }
+
     let mut items: Vec<_> = turn
         .items
         .iter()
-        .filter(|item| item.kind != TurnItemKind::UserMessage && !item.content.text.is_empty())
+        .filter(|item| {
+            item.kind != TurnItemKind::UserMessage
+                && !item.content.text.is_empty()
+                && !crate::views::work::is_work_kind(item.kind)
+        })
         .collect();
     items.sort_by_key(|item| item.seq);
 
     for item in items {
+        if item.kind == TurnItemKind::AgentMessage {
+            turn_col = turn_col.child(
+                col()
+                    .key(format!("timeline-item-{}", item.id))
+                    .w_full()
+                    .min_w(0.0)
+                    .child(crate::views::markdown::render_answer(
+                        &item.content.text,
+                        &turn.sources,
+                        kit,
+                        &turn.thread_id,
+                        &turn.id,
+                        &item.id,
+                        turn.status == TurnStatus::Running,
+                    )),
+            );
+            continue;
+        }
         let color = match item.kind {
             TurnItemKind::AgentMessage => kit.c.text_base,
             TurnItemKind::Error => kit.c.danger.fg,
@@ -93,9 +469,33 @@ pub fn view(turn: &TurnRecord, kit: &Kit, tokens: &AnvilTokens) -> El {
         );
     }
 
+    if let Some(drawer) =
+        crate::views::sources::view_for_turn(&turn.thread_id, &turn.id, &turn.sources, kit, tokens)
+    {
+        turn_col = turn_col.child(drawer);
+    }
+
     if let Some(status) = status_line(turn, kit, tokens) {
         turn_col = turn_col.child(status);
     }
+
+    turn_col = turn_col.child(render_action_row(
+        ActionRowData {
+            thread_id: &turn.thread_id,
+            turn_id: &turn.id,
+            status: turn.status,
+            streaming,
+            answer_text: &answer_text,
+            model_id: Some(turn.model_id.as_str()),
+            escalated_from: None,
+            usage: turn.usage.as_ref(),
+            retry_prompt: retry_prompt.as_deref(),
+            followups: &[],
+        },
+        state,
+        kit,
+        tokens,
+    ));
 
     turn_col
 }
@@ -387,8 +787,38 @@ fn approval_card(
 }
 
 /// Renders one live turn from the reducer: prompt, paced answer/tool/reasoning items, pending
-/// tool approval cards and status.
-pub fn live_view(live: &LiveTurn, kit: &Kit, tokens: &AnvilTokens) -> El {
+/// tool approval cards, status and the answer action row.
+pub fn live_view(
+    state: &AppState,
+    live: &LiveTurn,
+    is_last: bool,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let answer_text: String = live
+        .items
+        .iter()
+        .filter(|item| item.kind == Some(TurnItemKind::AgentMessage))
+        .map(|item| item.text.as_str())
+        .collect();
+    let streaming = live.status == TurnStatus::Running && !live.final_status_applied();
+    let model_id = live
+        .resolved_model_id
+        .as_deref()
+        .filter(|model| !model.trim().is_empty())
+        .or_else(|| {
+            live.requested_model_id
+                .as_deref()
+                .filter(|model| !model.trim().is_empty())
+        });
+    let retry_prompt = retry_prompt_for(
+        state,
+        &live.thread_id,
+        &live.user_text,
+        live.status,
+        streaming,
+        is_last,
+    );
     let mut turn_col = col()
         .key(format!("timeline-turn-{}", live.turn_id))
         .role("article")
@@ -413,58 +843,69 @@ pub fn live_view(live: &LiveTurn, kit: &Kit, tokens: &AnvilTokens) -> El {
         );
     }
 
+    if let Some(work) = crate::views::work::live_view(live, kit, tokens) {
+        turn_col = turn_col.child(work);
+    }
+
+    let live_sources: Vec<_> = live.sources.values().cloned().collect();
     for item in &live.items {
         if item.kind == Some(TurnItemKind::UserMessage) {
             continue;
         }
+        if item.kind.is_some_and(crate::views::work::is_work_kind) {
+            continue;
+        }
         if !item.text.is_empty() {
-            let color = match item.kind {
-                Some(TurnItemKind::AgentMessage) => kit.c.text_base,
-                Some(TurnItemKind::Error) => kit.c.danger.fg,
-                _ => kit.c.text_muted,
-            };
-            turn_col = turn_col.child(
-                text(item.text.clone())
-                    .key(format!("timeline-item-{}", item.id))
-                    .role(if item.kind == Some(TurnItemKind::Error) {
-                        "status"
-                    } else {
-                        "text"
-                    })
-                    .font(kit.ty.ui)
-                    .color(color)
-                    .wrap()
-                    .w_full(),
-            );
-        }
-        if !item.tool_output.is_empty() {
-            turn_col = turn_col.child(
-                text(item.tool_output.clone())
-                    .key(format!("timeline-tool-{}", item.id))
-                    .font(kit.ty.mono)
-                    .color(kit.c.text_muted)
-                    .wrap()
-                    .w_full(),
-            );
-        }
-        if !item.summaries.is_empty() {
-            let summaries = item
-                .summaries
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !summaries.is_empty() {
+            if item.kind == Some(TurnItemKind::AgentMessage) {
+                let streaming = live.status == TurnStatus::Running
+                    && !live.final_status_applied()
+                    && !item.completed;
                 turn_col = turn_col.child(
-                    text(summaries)
-                        .key(format!("timeline-reasoning-{}", item.id))
+                    col()
+                        .key(format!("timeline-item-{}", item.id))
+                        .w_full()
+                        .min_w(0.0)
+                        .child(crate::views::markdown::render_answer(
+                            &item.text,
+                            &live_sources,
+                            kit,
+                            &live.thread_id,
+                            &live.turn_id,
+                            &item.id,
+                            streaming,
+                        )),
+                );
+            } else {
+                let color = match item.kind {
+                    Some(TurnItemKind::AgentMessage) => kit.c.text_base,
+                    Some(TurnItemKind::Error) => kit.c.danger.fg,
+                    _ => kit.c.text_muted,
+                };
+                turn_col = turn_col.child(
+                    text(item.text.clone())
+                        .key(format!("timeline-item-{}", item.id))
+                        .role(if item.kind == Some(TurnItemKind::Error) {
+                            "status"
+                        } else {
+                            "text"
+                        })
                         .font(kit.ty.ui)
-                        .color(kit.c.text_muted)
+                        .color(color)
                         .wrap()
                         .w_full(),
                 );
             }
         }
+    }
+
+    if let Some(drawer) = crate::views::sources::view_for_turn(
+        &live.thread_id,
+        &live.turn_id,
+        &live_sources,
+        kit,
+        tokens,
+    ) {
+        turn_col = turn_col.child(drawer);
     }
 
     for approval in &live.pending_approvals {
@@ -493,6 +934,23 @@ pub fn live_view(live: &LiveTurn, kit: &Kit, tokens: &AnvilTokens) -> El {
     if let Some(status) = live_status_line(live, kit, tokens) {
         turn_col = turn_col.child(status);
     }
+    turn_col = turn_col.child(render_action_row(
+        ActionRowData {
+            thread_id: &live.thread_id,
+            turn_id: &live.turn_id,
+            status: live.status,
+            streaming,
+            answer_text: &answer_text,
+            model_id,
+            escalated_from: live.escalated_from_model_id.as_deref(),
+            usage: live.usage.as_ref(),
+            retry_prompt: retry_prompt.as_deref(),
+            followups: &live.followups,
+        },
+        state,
+        kit,
+        tokens,
+    ));
     turn_col
 }
 

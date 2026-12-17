@@ -1,7 +1,10 @@
 pub mod answer;
 pub mod composer;
+pub mod markdown;
 pub mod probe;
 pub mod sidebar;
+pub mod sources;
 pub mod status;
 pub mod timeline;
 pub mod topbar;
+pub mod work;

@@ -7,7 +7,7 @@ use anvil_client::protocol::api::{
     ResolveToolApprovalRequest, StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary,
     TurnStatus,
 };
-use anvil_client::protocol::events::ToolApprovalDecision;
+use anvil_client::protocol::events::{SourceRecord, ToolApprovalDecision};
 use anvil_client::protocol::flags::PartialExperimentFlags;
 use anvil_client::protocol::memory::{Project, ThreadMemoryMode};
 use anvil_client::protocol::models::{AUTO_MODEL_ID, ModelSelection};
@@ -250,6 +250,18 @@ impl Default for TimelineScrollState {
     }
 }
 
+/// Open source drawer state, bound to the server-scoped turn whose citation opened it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourcesUiState {
+    pub open: bool,
+    pub thread_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub highlighted_source_id: Option<u32>,
+    /// Element scope and key that receive focus when the drawer is dismissed.
+    pub trigger_scope: Option<String>,
+    pub trigger_key: Option<String>,
+}
+
 /// Shared per-scope scroll registry. The scroll offset observer has no access to `AppState`, so
 /// its view closure writes through an `Arc` clone while callbacks and tests read the same map.
 #[derive(Clone, Default)]
@@ -357,6 +369,8 @@ pub struct AppState {
     pub scene: SceneMode,
     pub clicked_link: Option<String>,
     pub draft: rune::TextEdit,
+    pub markdown_copy_states: HashMap<String, rune_kit::CopyButtonState>,
+    pub answer_copy_states: HashMap<String, rune_kit::CopyButtonState>,
     pub math: MathClient,
     pub health: Option<Health>,
     pub last_error: Option<BackendError>,
@@ -447,6 +461,7 @@ pub struct AppState {
     pub next_refresh_serial: u64,
     pub pending_snapshot_refreshes: HashMap<RequestId, SnapshotRefresh>,
     pub timeline_scroll: TimelineScrollStore,
+    pub sources_ui: SourcesUiState,
     pub running_thread_ids: HashSet<String>,
     pub awaiting_approval_thread_ids: HashSet<String>,
     pub sidebar_pane: PaneState,
@@ -461,6 +476,8 @@ impl Default for AppState {
             scene: SceneMode::Shell,
             clicked_link: None,
             draft: rune::TextEdit::default(),
+            markdown_copy_states: HashMap::new(),
+            answer_copy_states: HashMap::new(),
             math: MathClient::default(),
             health: None,
             last_error: None,
@@ -536,6 +553,7 @@ impl Default for AppState {
             next_refresh_serial: 0,
             pending_snapshot_refreshes: HashMap::new(),
             timeline_scroll: TimelineScrollStore::default(),
+            sources_ui: SourcesUiState::default(),
             running_thread_ids: HashSet::new(),
             awaiting_approval_thread_ids: HashSet::new(),
             sidebar_pane: PaneState::new(SIDEBAR_WIDTH),
@@ -625,6 +643,152 @@ fn next_steer_sequence_base(last: Option<StreamSeq>) -> StreamSeq {
 }
 
 impl AppState {
+    /// Returns the per-code-block copy confirmation state, creating an idle entry on demand.
+    pub fn markdown_copy_state(&mut self, key: &str) -> &mut rune_kit::CopyButtonState {
+        self.markdown_copy_states.entry(key.to_owned()).or_default()
+    }
+
+    /// Returns the answer-level copy confirmation state, creating an idle entry on demand.
+    pub fn answer_copy_state(&mut self, key: &str) -> &mut rune_kit::CopyButtonState {
+        self.answer_copy_states.entry(key.to_owned()).or_default()
+    }
+
+    /// Current sources for a rendered saved, live or archived turn, ordered by numeric ID.
+    ///
+    /// Mirrors the timeline's preference: the live turn wins over any snapshot record with the
+    /// same ID, an archived terminal turn is used while the snapshot only has a Running copy of
+    /// that ID, and saved snapshot records otherwise win. Click-time resolution therefore uses
+    /// the same source map that was rendered for the visible turn.
+    pub fn sources_for_turn(&self, thread_id: &str, turn_id: &str) -> Vec<SourceRecord> {
+        if let Some(live) = self
+            .turn_state
+            .turn(thread_id)
+            .filter(|live| live.turn_id == turn_id)
+        {
+            return live.sources.values().cloned().collect();
+        }
+        let snapshot_turn = self
+            .selected_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+            .and_then(|snapshot| snapshot.turns.iter().find(|turn| turn.id == turn_id));
+        let archived_turn = self
+            .unreconciled_terminal_turns
+            .get(thread_id)
+            .and_then(|turns| turns.iter().find(|turn| turn.turn_id == turn_id));
+        if let Some(archived) = archived_turn
+            && snapshot_turn.is_none_or(|turn| turn.status == TurnStatus::Running)
+        {
+            return archived.sources.values().cloned().collect();
+        }
+        if let Some(turn) = snapshot_turn {
+            let mut sources = turn.sources.clone();
+            sources.sort_by_key(|source| source.id);
+            return sources;
+        }
+        if let Some(archived) = archived_turn {
+            return archived.sources.values().cloned().collect();
+        }
+        Vec::new()
+    }
+
+    /// Whether one of the current transcript's rendered turns matches `thread_id`/`turn_id`.
+    fn turn_is_rendered(&self, thread_id: &str, turn_id: &str) -> bool {
+        if let Some(snapshot) = self
+            .selected_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+            && snapshot.active_path_turn_ids.iter().any(|id| id == turn_id)
+            && snapshot.turns.iter().any(|turn| turn.id == turn_id)
+        {
+            return true;
+        }
+        if self
+            .turn_state
+            .turn(thread_id)
+            .is_some_and(|live| live.turn_id == turn_id)
+        {
+            return true;
+        }
+        self.unreconciled_terminal_turns
+            .get(thread_id)
+            .is_some_and(|turns| turns.iter().any(|turn| turn.turn_id == turn_id))
+    }
+
+    /// Opens or retargets the sources drawer for one turn, highlighting `source_id` when supplied.
+    pub fn show_sources_for_turn(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        source_id: Option<u32>,
+        trigger_scope: Option<String>,
+        trigger_key: Option<String>,
+    ) -> bool {
+        let next = SourcesUiState {
+            open: true,
+            thread_id: Some(thread_id.to_owned()),
+            turn_id: Some(turn_id.to_owned()),
+            highlighted_source_id: source_id,
+            trigger_scope,
+            trigger_key,
+        };
+        if self.sources_ui == next {
+            return false;
+        }
+        self.sources_ui = next;
+        true
+    }
+
+    /// Dismisses the drawer and clears its highlight, returning the focus trigger to restore.
+    pub fn dismiss_sources_drawer(&mut self) -> Option<(String, String)> {
+        let trigger = match (
+            self.sources_ui.trigger_scope.take(),
+            self.sources_ui.trigger_key.take(),
+        ) {
+            (Some(scope), Some(key)) => Some((scope, key)),
+            _ => None,
+        };
+        self.sources_ui = SourcesUiState::default();
+        trigger
+    }
+
+    /// Clears stale drawer/highlight state after dismissal, thread/turn changes or source removal.
+    pub fn prune_sources_drawer(&mut self) -> bool {
+        if self.sources_ui == SourcesUiState::default() {
+            return false;
+        }
+        let Some(thread_id) = self.sources_ui.thread_id.clone() else {
+            self.sources_ui = SourcesUiState::default();
+            return true;
+        };
+        let Some(turn_id) = self.sources_ui.turn_id.clone() else {
+            self.sources_ui = SourcesUiState::default();
+            return true;
+        };
+        if self.selected_thread_id.as_deref() != Some(thread_id.as_str())
+            || !self.turn_is_rendered(&thread_id, &turn_id)
+        {
+            self.sources_ui = SourcesUiState::default();
+            return true;
+        }
+        if let Some(source_id) = self.sources_ui.highlighted_source_id {
+            let sources = self.sources_for_turn(&thread_id, &turn_id);
+            if !sources.iter().any(|source| source.id == source_id) {
+                self.sources_ui.highlighted_source_id = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Strictly validates an external HTTP(S) URL before invoking the injected platform opener.
+    pub fn open_external_url(&self, url: &str) -> bool {
+        let Some(validated) = crate::views::sources::validate_external_url(url) else {
+            return false;
+        };
+        self.runtime.open_external_url(&validated).is_ok()
+    }
+
     fn apply_thread_summary_from_snapshot(
         &mut self,
         snapshot: &ThreadSnapshot,
@@ -1002,6 +1166,9 @@ impl AppState {
         let mut changed = self.apply_inner(message);
         self.record_turn_terminals();
         if self.sync_visible_diagnostics() {
+            changed = true;
+        }
+        if self.prune_sources_drawer() {
             changed = true;
         }
         changed
@@ -3007,6 +3174,10 @@ impl AppState {
         let prompt = self.draft.text.trim().to_owned();
         self.record_active_draft();
         self.sync_draft_persistence();
+        self.emit_submit_intent(prompt)
+    }
+
+    fn emit_submit_intent(&mut self, prompt: String) -> bool {
         self.next_submit_id = self.next_submit_id.saturating_add(1);
         let submit_id = self.next_submit_id;
         let draft_key = self.draft_key();
@@ -3038,6 +3209,45 @@ impl AppState {
             },
         );
         true
+    }
+
+    /// Retries a failed or interrupted answer by resubmitting its original prompt through the
+    /// shared idle-submission path. It never touches the composer draft, requires the matching
+    /// selected conversation and respects streaming, pending-submission and reconcile guards.
+    pub fn retry_turn_prompt(&mut self, thread_id: &str, prompt: &str) -> bool {
+        let prompt = prompt.trim();
+        if prompt.is_empty()
+            || self.selected_thread_id.as_deref() != Some(thread_id)
+            || self.is_selected_streaming()
+            || self.submission_busy_for_selected()
+            || self.is_reconcile_blocked_for_selected()
+            || self.draft.is_composing()
+        {
+            return false;
+        }
+        self.emit_submit_intent(prompt.to_owned())
+    }
+
+    /// Sends a follow-up suggestion through the normal composer path: replace the active draft
+    /// and submit it, allowing steering or stopping at the existing composer guards. Guards are
+    /// checked before replacing the draft so a rejected activation preserves unsent edits.
+    pub fn activate_followup(&mut self, suggestion: &str) -> bool {
+        if suggestion.trim().is_empty() {
+            return false;
+        }
+        let can_submit = !self.draft.is_composing()
+            && !self.submission_busy_for_selected()
+            && !self.is_reconcile_blocked_for_selected()
+            && if self.is_selected_streaming() {
+                self.steer_target().is_some() && !self.steer_in_flight_for_selected()
+            } else {
+                true
+            };
+        if !can_submit {
+            return false;
+        }
+        self.set_draft_text(suggestion.to_owned());
+        self.submit_composer()
     }
 
     fn submit_steer(&mut self) -> bool {
@@ -3843,6 +4053,8 @@ impl AppState {
 
 /// Builds the root element tree for `anvil-desktop`.
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+    crate::views::markdown::prepare_view(state);
+    crate::views::sources::prepare_view(state);
     match state.scene {
         SceneMode::Shell => shell_view(state, cx),
         SceneMode::RenderingProbe => crate::views::probe::view(state, cx),
@@ -4047,6 +4259,16 @@ pub fn setup_math_waker(state: &mut AppState, wake: Waker) {
 /// earliest remaining deadline. Returns true only when visible state changed.
 pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = state.math.0.changed();
+    for copy_state in state.markdown_copy_states.values_mut() {
+        if copy_state.poll(t) {
+            changed = true;
+        }
+    }
+    for copy_state in state.answer_copy_states.values_mut() {
+        if copy_state.poll(t) {
+            changed = true;
+        }
+    }
     if state.apply_draft_acks() {
         changed = true;
     }
@@ -4076,6 +4298,9 @@ pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     if state.sync_visible_diagnostics() {
         changed = true;
     }
+    if state.prune_sources_drawer() {
+        changed = true;
+    }
     if state.maybe_dispatch_completion_refreshes() {
         changed = true;
     }
@@ -4098,8 +4323,11 @@ pub fn poll_math_changes(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     poll(state, t, tx)
 }
 
-/// Closes the model picker on Escape when focus is outside the picker surface.
+/// Closes the model picker or sources drawer on Escape when focus is outside their surfaces.
 pub fn handle_key(state: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if crate::views::sources::handle_sources_escape(state, ev, tx) {
+        return true;
+    }
     crate::views::topbar::handle_app_key(state, ev, tx)
 }
 

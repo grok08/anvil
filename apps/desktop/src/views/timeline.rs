@@ -317,6 +317,16 @@ fn snapshot_view(
                     .any(|turn| turn.client_message_id == binding.client_message_id)
         })
     });
+    let last_turn_id = if pending_turn.is_some() {
+        None
+    } else if let Some(live) = live_turn {
+        Some(live.turn_id.clone())
+    } else {
+        archived
+            .last()
+            .map(|live| live.turn_id.clone())
+            .or_else(|| persisted.last().map(|turn| turn.id.clone()))
+    };
     if persisted.is_empty() && archived.is_empty() && !has_live {
         content = content.child(empty_conversation(
             state,
@@ -326,13 +336,16 @@ fn snapshot_view(
         ));
     } else {
         for turn in persisted {
-            content = content.child(answer::view(turn, kit, tokens));
+            let is_last = last_turn_id.as_deref() == Some(turn.id.as_str());
+            content = content.child(answer::view(state, turn, is_last, kit, tokens));
         }
         for turn in archived {
-            content = content.child(answer::live_view(turn, kit, tokens));
+            let is_last = last_turn_id.as_deref() == Some(turn.turn_id.as_str());
+            content = content.child(answer::live_view(state, turn, is_last, kit, tokens));
         }
         if let Some(live) = live_turn {
-            content = content.child(answer::live_view(live, kit, tokens));
+            let is_last = last_turn_id.as_deref() == Some(live.turn_id.as_str());
+            content = content.child(answer::live_view(state, live, is_last, kit, tokens));
         }
         if let Some(pending) = pending_turn {
             content = content.child(answer::pending_view(pending, kit, tokens));
@@ -379,11 +392,20 @@ fn live_only_view(
                 .collect()
         })
         .unwrap_or_default();
+    let last_turn_id = if pending_turn.is_some() {
+        None
+    } else if let Some(live) = live_turn {
+        Some(live.turn_id.clone())
+    } else {
+        archived.last().map(|live| live.turn_id.clone())
+    };
     for turn in archived {
-        content = content.child(answer::live_view(turn, kit, tokens));
+        let is_last = last_turn_id.as_deref() == Some(turn.turn_id.as_str());
+        content = content.child(answer::live_view(state, turn, is_last, kit, tokens));
     }
     if let Some(live) = live_turn {
-        content = content.child(answer::live_view(live, kit, tokens));
+        let is_last = last_turn_id.as_deref() == Some(live.turn_id.as_str());
+        content = content.child(answer::live_view(state, live, is_last, kit, tokens));
     }
     if let Some(pending) = pending_turn {
         content = content.child(answer::pending_view(pending, kit, tokens));
