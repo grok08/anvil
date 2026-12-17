@@ -469,6 +469,25 @@ pub fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
             .child(content);
     }
     let reconcile_blocked = state.is_reconcile_blocked_for_selected();
+    if let Some(error) = state.branch_error.as_deref() {
+        content = col()
+            .key(format!("timeline-branch-error-wrap-{scope}"))
+            .w_full()
+            .max_w(CONTENT_MAX_WIDTH)
+            .min_w(0.0)
+            .gap(8.0)
+            .items_center()
+            .child(
+                text(error)
+                    .key("timeline-branch-error")
+                    .role("status")
+                    .font(kit.ty.ui)
+                    .color(kit.c.danger.fg)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(content);
+    }
     let content = if let Some(error) = state.send_error.as_deref() {
         let mut error_block = col().w_full().min_w(0.0).gap(6.0).child(
             text(format!("Send failed: {error}"))

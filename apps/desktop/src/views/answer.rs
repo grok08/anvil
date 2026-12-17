@@ -4,6 +4,7 @@
 //! keeps the first transcript bounded, accessible and readable while preserving turn/item keys
 //! and visible status/error information.
 
+use anvil_client::dag::{BranchInfo, branch_info};
 use anvil_client::protocol::api::{TurnRecord, TurnStatus};
 use anvil_client::protocol::events::{TokenUsage, ToolApprovalDecision, TurnItemKind};
 use rune::{El, col, el, row, text};
@@ -53,6 +54,41 @@ pub fn action_status_key(thread_id: &str, turn_id: &str) -> String {
 /// Stable scoped key for the retry intent on an interrupted or failed answer.
 pub fn retry_key(thread_id: &str, turn_id: &str) -> String {
     format!("{}-retry", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for one answer's sibling branch position group.
+pub fn branch_group_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-branch", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for selecting the previous sibling branch.
+pub fn branch_prev_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-branch-prev", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for the one-based sibling branch position/count.
+pub fn branch_counter_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-branch-position", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for selecting the next sibling branch.
+pub fn branch_next_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-branch-next", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for choosing this answer as the next message's parent.
+pub fn branch_from_here_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-branch-from-here", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for forking the conversation from this answer.
+pub fn fork_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-fork", action_prefix(thread_id, turn_id))
+}
+
+/// Stable scoped key for a fork request's pending/error status line.
+pub fn fork_status_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-fork-status", action_prefix(thread_id, turn_id))
 }
 
 /// Stable scoped key for one answer's follow-up suggestion group.
@@ -119,6 +155,59 @@ struct ActionRowData<'a> {
     usage: Option<&'a TokenUsage>,
     retry_prompt: Option<&'a str>,
     followups: &'a [String],
+    branch_info: Option<BranchInfo>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn branch_nav_button(
+    thread_id: &str,
+    key: String,
+    label: &'static str,
+    text_label: &'static str,
+    enabled: bool,
+    description: String,
+    sibling_turn_id: Option<String>,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let mut button = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .description(description)
+        .px(6.0)
+        .py(2.0)
+        .radius(kit.radius.md)
+        .fill(if enabled {
+            kit.c.bg_button_neutral
+        } else {
+            kit.c.surface_disabled
+        })
+        .border(1.0, kit.c.border_base);
+    if enabled {
+        let thread = thread_id.to_owned();
+        let sibling = sibling_turn_id.unwrap_or_default();
+        button = button
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .on_press(move |state: &mut AppState| {
+                state.select_sibling_branch(&thread, &sibling);
+            });
+    } else {
+        button = button.disabled(true).focusable(false);
+    }
+    button.child(
+        text(text_label)
+            .font(kit.ty.caption())
+            .color(if enabled {
+                kit.c.text_base
+            } else {
+                tokens.text_secondary
+            })
+            .truncate(),
+    )
 }
 
 fn render_action_row(
@@ -196,6 +285,77 @@ fn render_action_row(
                 .truncate(),
         );
 
+    let branch_blocked = state.branch_switch_blocked_reason(data.thread_id);
+    if let Some(info) = data.branch_info.as_ref() {
+        let blocked = branch_blocked;
+        let prev_sibling = (info.index > 0).then(|| info.sibling_turn_ids[info.index - 1].clone());
+        let next_sibling = (info.index + 1 < info.count
+            && info.index + 1 < info.sibling_turn_ids.len())
+        .then(|| info.sibling_turn_ids[info.index + 1].clone());
+        let prev_enabled = prev_sibling.is_some() && blocked.is_none();
+        let next_enabled = next_sibling.is_some() && blocked.is_none();
+        let disabled_reason = blocked
+            .map(|reason| format!("{reason}."))
+            .unwrap_or_else(|| "No sibling branch in that direction.".to_owned());
+        let position = format!("{} / {}", info.index + 1, info.count);
+        let position_label = format!("Branch {} of {}", info.index + 1, info.count);
+        let group = row()
+            .key(branch_group_key(data.thread_id, data.turn_id))
+            .role("group")
+            .label(position_label.clone())
+            .description("Sibling branches share the same parent turn")
+            .items_center()
+            .gap(2.0)
+            .px(3.0)
+            .py(1.0)
+            .radius(kit.radius.md)
+            .fill(kit.c.bg_base)
+            .border(1.0, kit.c.border_base)
+            .child(branch_nav_button(
+                data.thread_id,
+                branch_prev_key(data.thread_id, data.turn_id),
+                "Previous branch",
+                "Prev",
+                prev_enabled,
+                if prev_enabled {
+                    "Switch to the previous sibling branch and its latest replies".to_owned()
+                } else if blocked.is_some() {
+                    disabled_reason.clone()
+                } else {
+                    "Already at the first sibling branch".to_owned()
+                },
+                prev_sibling,
+                kit,
+                tokens,
+            ))
+            .child(
+                text(position)
+                    .key(branch_counter_key(data.thread_id, data.turn_id))
+                    .description(position_label)
+                    .font(kit.ty.mono)
+                    .color(kit.c.text_muted)
+                    .truncate(),
+            )
+            .child(branch_nav_button(
+                data.thread_id,
+                branch_next_key(data.thread_id, data.turn_id),
+                "Next branch",
+                "Next",
+                next_enabled,
+                if next_enabled {
+                    "Switch to the next sibling branch and its latest replies".to_owned()
+                } else if blocked.is_some() {
+                    disabled_reason
+                } else {
+                    "Already at the last sibling branch".to_owned()
+                },
+                next_sibling,
+                kit,
+                tokens,
+            ));
+        controls = controls.child(group);
+    }
+
     if !data.streaming && !data.answer_text.is_empty() {
         let copy_key = answer_copy_key(data.thread_id, data.turn_id);
         let copy_state = state
@@ -246,7 +406,129 @@ fn render_action_row(
             );
         controls = controls.child(retry);
     }
+
+    if !data.streaming && !data.turn_id.is_empty() {
+        let thread = data.thread_id.to_owned();
+        let turn = data.turn_id.to_owned();
+        let enabled = branch_blocked.is_none();
+        let mut branch = el()
+            .key(branch_from_here_key(data.thread_id, data.turn_id))
+            .role("button")
+            .label("Branch from here")
+            .description(if let Some(reason) = branch_blocked {
+                format!("{reason}.")
+            } else {
+                "Use this answer as the parent of the next message".to_owned()
+            })
+            .px(8.0)
+            .py(4.0)
+            .radius(kit.radius.md)
+            .fill(if enabled {
+                kit.c.bg_button_neutral
+            } else {
+                kit.c.surface_disabled
+            })
+            .border(1.0, kit.c.border_base);
+        if enabled {
+            branch = branch
+                .focusable(true)
+                .tab_always(true)
+                .press_on_return()
+                .focus_ring(2.0, 2.0, kit.c.border_focus)
+                .on_press(move |state: &mut AppState| {
+                    state.branch_from_turn(&thread, &turn);
+                });
+        } else {
+            branch = branch.disabled(true).focusable(false);
+        }
+        controls = controls.child(
+            branch.child(
+                text("Branch from here")
+                    .font(kit.ty.small_medium)
+                    .color(if enabled {
+                        kit.c.text_base
+                    } else {
+                        tokens.text_secondary
+                    })
+                    .truncate(),
+            ),
+        );
+    }
+
+    if !data.streaming && !data.turn_id.is_empty() {
+        let thread = data.thread_id.to_owned();
+        let turn = data.turn_id.to_owned();
+        let enabled = !state.fork_in_flight_for(data.thread_id);
+        let mut fork = el()
+            .key(fork_key(data.thread_id, data.turn_id))
+            .role("button")
+            .label("Fork as a new chat")
+            .description(if enabled {
+                "Copy this conversation up to here into a separate chat, leaving this one untouched"
+            } else {
+                "Waiting for the current fork to finish"
+            })
+            .px(8.0)
+            .py(4.0)
+            .radius(kit.radius.md)
+            .fill(if enabled {
+                kit.c.bg_button_neutral
+            } else {
+                kit.c.surface_disabled
+            })
+            .border(1.0, kit.c.border_base);
+        if enabled {
+            fork = fork
+                .focusable(true)
+                .tab_always(true)
+                .press_on_return()
+                .focus_ring(2.0, 2.0, kit.c.border_focus)
+                .on_press(move |state: &mut AppState| {
+                    state.fork_from_turn(&thread, &turn);
+                });
+        } else {
+            fork = fork.disabled(true).focusable(false);
+        }
+        controls = controls.child(
+            fork.child(
+                text("Fork as a new chat")
+                    .font(kit.ty.small_medium)
+                    .color(if enabled {
+                        kit.c.text_base
+                    } else {
+                        tokens.text_secondary
+                    })
+                    .truncate(),
+            ),
+        );
+    }
     action = action.child(controls);
+
+    if !data.streaming && !data.turn_id.is_empty() {
+        if state.fork_pending_for_turn(data.thread_id, data.turn_id) {
+            action = action.child(
+                text("Forking conversation…")
+                    .key(fork_status_key(data.thread_id, data.turn_id))
+                    .role("status")
+                    .font(kit.ty.caption())
+                    .color(kit.c.text_accent)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        } else if let Some(error) = state.fork_error_for_turn(data.thread_id, data.turn_id) {
+            action = action.child(
+                text(error)
+                    .key(fork_status_key(data.thread_id, data.turn_id))
+                    .role("status")
+                    .font(kit.ty.caption())
+                    .color(kit.c.danger.fg)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+    }
 
     if data
         .followups
@@ -479,6 +761,13 @@ pub fn view(
         turn_col = turn_col.child(status);
     }
 
+    let snapshot = state
+        .selected_snapshot
+        .as_ref()
+        .filter(|snapshot| snapshot.thread.id == turn.thread_id);
+    let info = branch_info(snapshot, turn);
+    let branch_info = (!streaming && info.count > 1).then_some(info);
+
     turn_col = turn_col.child(render_action_row(
         ActionRowData {
             thread_id: &turn.thread_id,
@@ -491,6 +780,7 @@ pub fn view(
             usage: turn.usage.as_ref(),
             retry_prompt: retry_prompt.as_deref(),
             followups: &[],
+            branch_info,
         },
         state,
         kit,
@@ -946,6 +1236,7 @@ pub fn live_view(
             usage: live.usage.as_ref(),
             retry_prompt: retry_prompt.as_deref(),
             followups: &live.followups,
+            branch_info: None,
         },
         state,
         kit,

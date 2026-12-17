@@ -3,6 +3,7 @@
 //! Plain Enter submits outside IME preedit, Shift+Enter inserts a newline and empty input does not
 //! emit an intent. Draft text is persisted off-thread by `AppState::on_draft_edited`.
 
+use anvil_client::protocol::api::ParentTurnId;
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Kit, TextArea};
 
@@ -21,6 +22,34 @@ pub const COMPOSER_SEND_KEY: &str = "timeline-send";
 pub const COMPOSER_STOP_KEY: &str = "composer-stop";
 /// Hint and draft-persistence status key.
 pub const COMPOSER_NOTE_KEY: &str = "timeline-composer-note";
+
+fn branch_scope(thread_id: Option<&str>) -> String {
+    let raw = thread_id.unwrap_or("local");
+    let mut safe = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            safe.push(ch);
+        } else if !safe.ends_with('-') {
+            safe.push('-');
+        }
+    }
+    let trimmed = safe.trim_matches('-');
+    if trimmed.is_empty() {
+        "local".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Stable scoped key for the cancellable branch-parent banner above the composer.
+pub fn branch_banner_key(thread_id: Option<&str>) -> String {
+    format!("composer-branch-banner-{}", branch_scope(thread_id))
+}
+
+/// Stable scoped key for cancelling the selected branch parent.
+pub fn branch_cancel_key(thread_id: Option<&str>) -> String {
+    format!("composer-branch-cancel-{}", branch_scope(thread_id))
+}
 
 /// One starter prompt mirroring `apps/web/src/components/EmptyState.tsx`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,7 +384,7 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .child(input)
         .child(actions);
 
-    col()
+    let mut slot = col()
         .key("timeline-composer-slot")
         .w_full()
         .min_w(0.0)
@@ -363,7 +392,78 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .px(16.0)
         .pt(8.0)
         .pb(12.0)
+        .gap(6.0)
         .items_center()
-        .fill(kit.c.page)
-        .child(card)
+        .fill(kit.c.page);
+    if let Some(parent) = state.branch_parent.as_ref() {
+        let thread_id = state.selected_thread_id.as_deref();
+        let (message, description) = match parent {
+            ParentTurnId::Turn(id) => (
+                format!("Branching from turn {id}. Next message becomes a sibling branch."),
+                format!("Branch parent selected: {id}"),
+            ),
+            ParentTurnId::Root => (
+                "Branch parent is root. Next message starts a new root branch.".to_owned(),
+                "Branch parent selected: root (parentTurnId null)".to_owned(),
+            ),
+            ParentTurnId::Omitted => (
+                "Next message starts a new branch.".to_owned(),
+                "Branch parent selected".to_owned(),
+            ),
+        };
+        let banner_key = branch_banner_key(thread_id);
+        let cancel_key = branch_cancel_key(thread_id);
+        slot = slot.child(
+            row()
+                .key(banner_key.clone())
+                .role("status")
+                .label("Branch parent selected")
+                .description(description)
+                .w_full()
+                .max_w(CONTENT_MAX_WIDTH)
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .px(10.0)
+                .py(6.0)
+                .radius(kit.radius.md)
+                .fill(tokens.surface_sunken)
+                .border(1.0, kit.c.border_base)
+                .child(
+                    text(message)
+                        .key(format!("{banner_key}-message"))
+                        .font(kit.ty.caption())
+                        .color(tokens.brand)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    el().key(cancel_key)
+                        .role("button")
+                        .label("Cancel branching")
+                        .description("Clear the selected branch parent and send normally")
+                        .focusable(true)
+                        .tab_always(true)
+                        .press_on_return()
+                        .focus_ring(2.0, 2.0, kit.c.border_focus)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(kit.radius.md)
+                        .fill(kit.c.bg_button_neutral)
+                        .border(1.0, kit.c.border_strong)
+                        .on_press(|state: &mut AppState| {
+                            state.cancel_branch_parent();
+                        })
+                        .child(
+                            text("Cancel branching")
+                                .font(kit.ty.small_medium)
+                                .color(kit.c.text_base)
+                                .truncate(),
+                        ),
+                ),
+        );
+    }
+    slot.child(card)
 }
