@@ -2,10 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use anvil_client::Health;
+use anvil_client::dag::latest_leaf_in_subtree;
 use anvil_client::protocol::api::{
-    CreateThreadRequest, InterruptTurnRequest, ModelCatalog, NullableField, ParentTurnId,
-    ResolveToolApprovalRequest, StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary,
-    TurnStatus,
+    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, ModelCatalog, NullableField,
+    ParentTurnId, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
+    SteerTurnRequest, ThreadSnapshot, ThreadSummary, TurnStatus, UpdateThreadRequest,
 };
 use anvil_client::protocol::events::{SourceRecord, ToolApprovalDecision};
 use anvil_client::protocol::flags::PartialExperimentFlags;
@@ -17,7 +18,7 @@ use rune_kit::math;
 use rune_kit::shell::PaneState;
 
 use crate::drafts::{DraftAck, DraftMap, DraftRepository, DraftStore};
-use crate::views::sidebar::{LocalDate, SIDEBAR_WIDTH, draft_key_for};
+use crate::views::sidebar::{LocalDate, SIDEBAR_WIDTH, draft_key_for, thread_timestamp_ms};
 
 use crate::scenes;
 use crate::theme::{self, AnvilKit};
@@ -107,6 +108,7 @@ pub struct SubmitIntent {
     pub model_id: String,
     pub verify: bool,
     pub incognito: bool,
+    pub parent_turn_id: ParentTurnId,
 }
 
 /// Submission that may still be acknowledged (accepted) or superseded by a newer submit/edit.
@@ -163,6 +165,36 @@ pub struct ApprovalDecisionTarget {
     pub decision: ToolApprovalDecision,
 }
 
+/// In-flight sibling branch revert awaiting the server's returned snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevertTarget {
+    pub thread_id: String,
+    pub to_turn_id: String,
+    pub sibling_turn_id: String,
+    pub order: u64,
+}
+
+/// In-flight conversation fork awaiting the server's new thread snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkTarget {
+    pub source_thread_id: String,
+    pub from_turn_id: Option<String>,
+    pub order: u64,
+    pub navigation_seq: u64,
+}
+
+/// In-flight conversation rename awaiting the server's updated thread summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameTarget {
+    pub thread_id: String,
+}
+
+/// In-flight conversation delete awaiting the server's `deleted: true` response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteTarget {
+    pub thread_id: String,
+}
+
 /// Stage of an in-flight send request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendStage {
@@ -181,6 +213,7 @@ pub struct ActiveSend {
     pub prompt: String,
     pub model_id: String,
     pub verify: bool,
+    pub parent_turn_id: ParentTurnId,
     pub stage: SendStage,
     pub navigation_seq: u64,
 }
@@ -356,6 +389,11 @@ impl TimelineScrollStore {
         entry.follow_bottom = true;
     }
 
+    /// Drops stored scroll state for a deleted conversation scope.
+    pub fn remove_scope(&self, scope: &str) {
+        self.lock().remove(scope);
+    }
+
     /// Test/diagnostic snapshot of all tracked scopes.
     pub fn scopes(&self) -> HashMap<String, TimelineScrollState> {
         self.lock().clone()
@@ -450,6 +488,22 @@ pub struct AppState {
     pub pending_interrupts: HashMap<RequestId, InterruptTarget>,
     pub requested_interrupts: HashMap<String, String>,
     pub pending_approval_decisions: HashMap<RequestId, ApprovalDecisionTarget>,
+    /// Selected parent for the next composer submission (`None` = omitted parent).
+    pub branch_parent: Option<ParentTurnId>,
+    pub pending_reverts: HashMap<RequestId, RevertTarget>,
+    pub pending_forks: HashMap<RequestId, ForkTarget>,
+    pub pending_renames: HashMap<RequestId, RenameTarget>,
+    pub pending_deletes: HashMap<RequestId, DeleteTarget>,
+    pub thread_action_errors: HashMap<String, String>,
+    pub thread_menu_open: Option<String>,
+    pub renaming_thread_id: Option<String>,
+    pub rename_title: rune::TextEdit,
+    pub delete_confirmation_thread_id: Option<String>,
+    /// Thread IDs deleted in this session; late replies and lists must never revive them.
+    pub removed_thread_ids: HashSet<String>,
+    pub branch_errors: HashMap<String, ScopedDiagnostic>,
+    pub branch_error: Option<String>,
+    pub fork_errors: HashMap<String, ScopedDiagnostic>,
     pub stop_error: Option<String>,
     pub send_error: Option<String>,
     pub navigation_seq: u64,
@@ -542,6 +596,20 @@ impl Default for AppState {
             pending_interrupts: HashMap::new(),
             requested_interrupts: HashMap::new(),
             pending_approval_decisions: HashMap::new(),
+            branch_parent: None,
+            pending_reverts: HashMap::new(),
+            pending_forks: HashMap::new(),
+            pending_renames: HashMap::new(),
+            pending_deletes: HashMap::new(),
+            thread_action_errors: HashMap::new(),
+            thread_menu_open: None,
+            renaming_thread_id: None,
+            rename_title: rune::TextEdit::default(),
+            delete_confirmation_thread_id: None,
+            removed_thread_ids: HashSet::new(),
+            branch_errors: HashMap::new(),
+            branch_error: None,
+            fork_errors: HashMap::new(),
             stop_error: None,
             send_error: None,
             navigation_seq: 0,
@@ -590,7 +658,7 @@ fn new_client_message_id() -> String {
 fn build_start_turn_request_from(send: &ActiveSend) -> StartTurnRequest {
     StartTurnRequest {
         input: send.prompt.trim().to_owned(),
-        parent_turn_id: ParentTurnId::Omitted,
+        parent_turn_id: send.parent_turn_id.clone(),
         client_message_id: Some(send.client_message_id.clone()),
         model_id: Some(model_selection_from_wire(&send.model_id)),
         read_only_memory: None,
@@ -651,6 +719,524 @@ impl AppState {
     /// Returns the answer-level copy confirmation state, creating an idle entry on demand.
     pub fn answer_copy_state(&mut self, key: &str) -> &mut rune_kit::CopyButtonState {
         self.answer_copy_states.entry(key.to_owned()).or_default()
+    }
+
+    /// Selects or clears the next-message branch parent (`None` sends an omitted parentTurnId).
+    pub fn set_branch_parent(&mut self, parent: Option<ParentTurnId>) -> bool {
+        let next = match parent {
+            None | Some(ParentTurnId::Omitted) => None,
+            other => other,
+        };
+        if self.branch_parent == next {
+            return false;
+        }
+        self.branch_parent = next;
+        true
+    }
+
+    /// Branches the next message from a rendered turn in the selected conversation.
+    pub fn branch_from_turn(&mut self, thread_id: &str, turn_id: &str) -> bool {
+        if turn_id.is_empty()
+            || self.selected_thread_id.as_deref() != Some(thread_id)
+            || !self.turn_is_rendered(thread_id, turn_id)
+            || self.branch_switch_blocked_reason(thread_id).is_some()
+        {
+            return false;
+        }
+        self.set_branch_parent(Some(ParentTurnId::turn(turn_id)))
+    }
+
+    /// Clears a selected branch parent (intentional cancellation).
+    pub fn cancel_branch_parent(&mut self) -> bool {
+        self.set_branch_parent(None)
+    }
+
+    /// Reason sibling branch switching is refused for `thread_id`, if any.
+    pub fn branch_switch_blocked_reason(&self, thread_id: &str) -> Option<&'static str> {
+        if self.delete_in_flight_for(thread_id) {
+            return Some("Wait for the delete to finish before switching branches");
+        }
+        if self
+            .pending_reverts
+            .values()
+            .any(|target| target.thread_id == thread_id)
+        {
+            return Some("Waiting for the current branch switch to finish");
+        }
+        if self
+            .active_streams
+            .values()
+            .any(|binding| binding.thread_id == thread_id)
+            || self.turn_state.pending_turn(thread_id).is_some()
+            || self.turn_state.turn(thread_id).is_some_and(|live| {
+                live.status == TurnStatus::Running && !live.final_status_applied()
+            })
+            || self
+                .server_running_without_local_stream(thread_id)
+                .is_some()
+        {
+            return Some("Wait for the active turn to finish before switching branches");
+        }
+        if self
+            .active_sends
+            .values()
+            .any(|send| send.thread_id.as_deref() == Some(thread_id))
+            || self
+                .active_steers
+                .values()
+                .any(|steer| steer.thread_id == thread_id)
+            || self
+                .submit_intents
+                .iter()
+                .any(|intent| intent.thread_id.as_deref() == Some(thread_id))
+            || self
+                .steer_intents
+                .iter()
+                .any(|intent| intent.thread_id == thread_id)
+        {
+            return Some(
+                "Wait for the pending message request to finish before switching branches",
+            );
+        }
+        if self.reconcile_blocked_for(&self.thread_scope_key(thread_id), Some(thread_id)) {
+            return Some("Refresh server state before switching branches");
+        }
+        None
+    }
+
+    /// Requests a revert to the clicked sibling's latest descendant leaf.
+    ///
+    /// Active streams and in-flight writes are guarded because the server's revert
+    /// interrupts work. The returned snapshot is adopted when its reply arrives.
+    pub fn select_sibling_branch(&mut self, thread_id: &str, sibling_turn_id: &str) -> bool {
+        if self.selected_thread_id.as_deref() != Some(thread_id)
+            || sibling_turn_id.is_empty()
+            || self.branch_switch_blocked_reason(thread_id).is_some()
+        {
+            return false;
+        }
+        let Some(snapshot) = self
+            .selected_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+        else {
+            return false;
+        };
+        if !snapshot.turns.iter().any(|turn| turn.id == sibling_turn_id) {
+            return false;
+        }
+        let leaf_id = latest_leaf_in_subtree(&snapshot.turns, sibling_turn_id);
+        let order = self.next_order();
+        let request = RevertThreadRequest {
+            to_turn_id: Some(leaf_id.clone()),
+        };
+        match self.runtime.request_revert_thread(thread_id, request) {
+            Ok(request_id) => {
+                self.pending_reverts.insert(
+                    request_id,
+                    RevertTarget {
+                        thread_id: thread_id.to_owned(),
+                        to_turn_id: leaf_id,
+                        sibling_turn_id: sibling_turn_id.to_owned(),
+                        order,
+                    },
+                );
+                self.clear_branch_error(thread_id);
+                true
+            }
+            Err(error) => self.set_branch_error(
+                thread_id,
+                format!(
+                    "Could not switch branches: {}",
+                    BackendError::from(error).message
+                ),
+            ),
+        }
+    }
+
+    /// True while a fork request from `thread_id` is awaiting its server snapshot.
+    pub fn fork_in_flight_for(&self, thread_id: &str) -> bool {
+        self.pending_forks
+            .values()
+            .any(|target| target.source_thread_id == thread_id)
+    }
+
+    /// True while `turn_id` in `thread_id` is the turn whose fork request is pending.
+    pub fn fork_pending_for_turn(&self, thread_id: &str, turn_id: &str) -> bool {
+        self.pending_forks.values().any(|target| {
+            target.source_thread_id == thread_id && target.from_turn_id.as_deref() == Some(turn_id)
+        })
+    }
+
+    /// Latest scoped fork failure for a rendered turn, without touching its snapshot.
+    pub fn fork_error_for_turn(&self, thread_id: &str, turn_id: &str) -> Option<&str> {
+        let scope = self.thread_scope_key(thread_id);
+        self.fork_errors
+            .get(&scope)
+            .filter(|diagnostic| diagnostic.turn_id.as_deref() == Some(turn_id))
+            .map(|diagnostic| diagnostic.message.as_str())
+    }
+
+    /// Forks `thread_id` from a rendered turn or a null root into a new thread.
+    ///
+    /// Duplicate requests for the same source thread are ignored while one is in flight.
+    /// The original snapshot, selection and draft are untouched until a successful reply.
+    pub fn fork_thread(
+        &mut self,
+        thread_id: &str,
+        from_turn_id: Option<&str>,
+        title: Option<&str>,
+    ) -> bool {
+        if thread_id.is_empty()
+            || self.selected_thread_id.as_deref() != Some(thread_id)
+            || self.fork_in_flight_for(thread_id)
+            || self.delete_in_flight_for(thread_id)
+        {
+            return false;
+        }
+        let from_turn_id = match from_turn_id {
+            Some(turn_id) => {
+                if turn_id.is_empty() || !self.turn_is_rendered(thread_id, turn_id) {
+                    return false;
+                }
+                Some(turn_id.to_owned())
+            }
+            None => None,
+        };
+        let order = self.next_order();
+        let request = ForkThreadRequest {
+            from_turn_id: from_turn_id.clone(),
+            title: title.map(str::to_owned),
+        };
+        match self.runtime.request_fork_thread(thread_id, request) {
+            Ok(request_id) => {
+                self.pending_forks.insert(
+                    request_id,
+                    ForkTarget {
+                        source_thread_id: thread_id.to_owned(),
+                        from_turn_id,
+                        order,
+                        navigation_seq: self.navigation_seq,
+                    },
+                );
+                let _ = self.clear_fork_error(thread_id);
+                true
+            }
+            Err(error) => self.set_fork_error(
+                thread_id,
+                from_turn_id.as_deref(),
+                format!(
+                    "Could not fork conversation: {}",
+                    BackendError::from(error).message
+                ),
+            ),
+        }
+    }
+
+    /// Forks the selected conversation from a rendered turn with no custom title.
+    pub fn fork_from_turn(&mut self, thread_id: &str, turn_id: &str) -> bool {
+        self.fork_thread(thread_id, Some(turn_id), None)
+    }
+
+    /// Forks the selected conversation from a rendered turn with an optional title.
+    pub fn fork_from_turn_with_title(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        title: Option<&str>,
+    ) -> bool {
+        self.fork_thread(thread_id, Some(turn_id), title)
+    }
+
+    /// Forks the selected conversation from a null root (an empty thread).
+    pub fn fork_from_root(&mut self, thread_id: &str, title: Option<&str>) -> bool {
+        self.fork_thread(thread_id, None, title)
+    }
+
+    /// Trims and validates a conversation title against the protocol's 1–160 character limit.
+    pub fn normalize_thread_title(raw: &str) -> Result<String, &'static str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Title must not be empty.");
+        }
+        if trimmed.chars().count() > 160 {
+            return Err("Title must be 160 characters or fewer.");
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    /// Latest rename/delete failure for a thread without touching its summary or snapshot.
+    pub fn thread_action_error(&self, thread_id: &str) -> Option<&str> {
+        self.thread_action_errors.get(thread_id).map(String::as_str)
+    }
+
+    fn set_thread_action_error(&mut self, thread_id: &str, message: String) -> bool {
+        let changed = self.thread_action_errors.get(thread_id) != Some(&message);
+        if changed {
+            self.thread_action_errors
+                .insert(thread_id.to_owned(), message);
+        }
+        changed
+    }
+
+    fn clear_thread_action_error(&mut self, thread_id: &str) -> bool {
+        self.thread_action_errors.remove(thread_id).is_some()
+    }
+
+    fn thread_known(&self, thread_id: &str) -> bool {
+        self.selected_thread_id.as_deref() == Some(thread_id)
+            || self
+                .selected_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.thread.id == thread_id)
+            || self
+                .threads
+                .as_ref()
+                .is_some_and(|threads| threads.iter().any(|thread| thread.id == thread_id))
+    }
+
+    fn thread_title(&self, thread_id: &str) -> Option<String> {
+        self.threads
+            .as_ref()
+            .and_then(|threads| threads.iter().find(|thread| thread.id == thread_id))
+            .map(|thread| thread.title.clone())
+            .or_else(|| {
+                self.selected_snapshot
+                    .as_ref()
+                    .filter(|snapshot| snapshot.thread.id == thread_id)
+                    .map(|snapshot| snapshot.thread.title.clone())
+            })
+    }
+
+    /// True while a rename for `thread_id` awaits the server response.
+    pub fn rename_in_flight_for(&self, thread_id: &str) -> bool {
+        self.pending_renames
+            .values()
+            .any(|target| target.thread_id == thread_id)
+    }
+
+    /// True while a delete for `thread_id` awaits the server response.
+    pub fn delete_in_flight_for(&self, thread_id: &str) -> bool {
+        self.pending_deletes
+            .values()
+            .any(|target| target.thread_id == thread_id)
+    }
+
+    /// Toggles the per-row rename/delete action menu for a conversation.
+    pub fn toggle_thread_menu(&mut self, thread_id: &str) -> bool {
+        if self.removed_thread_ids.contains(thread_id) || !self.thread_known(thread_id) {
+            return false;
+        }
+        if self.thread_menu_open.as_deref() == Some(thread_id) {
+            self.thread_menu_open = None;
+        } else {
+            self.thread_menu_open = Some(thread_id.to_owned());
+        }
+        true
+    }
+
+    /// Opens the inline rename editor for a conversation with its current title.
+    pub fn begin_rename_thread(&mut self, thread_id: &str) -> bool {
+        if self.removed_thread_ids.contains(thread_id)
+            || !self.thread_known(thread_id)
+            || self.delete_in_flight_for(thread_id)
+        {
+            return false;
+        }
+        let Some(title) = self.thread_title(thread_id) else {
+            return false;
+        };
+        self.thread_menu_open = None;
+        self.delete_confirmation_thread_id = None;
+        if let Some(previous) = self.renaming_thread_id.clone()
+            && previous != thread_id
+        {
+            let _ = self.clear_thread_action_error(&previous);
+        }
+        self.renaming_thread_id = Some(thread_id.to_owned());
+        self.rename_title.replace_text(title);
+        self.rename_title.focused = false;
+        let _ = self.clear_thread_action_error(thread_id);
+        true
+    }
+
+    /// Closes the rename editor without sending anything or changing thread data.
+    pub fn cancel_rename_thread(&mut self) -> bool {
+        let Some(thread_id) = self.renaming_thread_id.take() else {
+            self.rename_title.replace_text("");
+            return false;
+        };
+        self.rename_title.replace_text("");
+        let _ = self.clear_thread_action_error(&thread_id);
+        true
+    }
+
+    /// Validates and dispatches a rename, applying nothing locally until the server replies.
+    pub fn rename_thread(&mut self, thread_id: &str, title: &str) -> bool {
+        if self.removed_thread_ids.contains(thread_id) || !self.thread_known(thread_id) {
+            return false;
+        }
+        if self.rename_in_flight_for(thread_id) || self.delete_in_flight_for(thread_id) {
+            return false;
+        }
+        let trimmed = match Self::normalize_thread_title(title) {
+            Ok(trimmed) => trimmed,
+            Err(message) => {
+                self.set_thread_action_error(thread_id, message.to_owned());
+                return false;
+            }
+        };
+        let request = UpdateThreadRequest {
+            title: Some(trimmed),
+            ..UpdateThreadRequest::default()
+        };
+        match self.runtime.request_update_thread(thread_id, request) {
+            Ok(request_id) => {
+                self.pending_renames.insert(
+                    request_id,
+                    RenameTarget {
+                        thread_id: thread_id.to_owned(),
+                    },
+                );
+                self.thread_menu_open = None;
+                let _ = self.clear_thread_action_error(thread_id);
+                true
+            }
+            Err(error) => self.set_thread_action_error(
+                thread_id,
+                format!(
+                    "Could not rename conversation: {}",
+                    BackendError::from(error).message
+                ),
+            ),
+        }
+    }
+
+    /// Saves the inline rename editor's current text through [`Self::rename_thread`].
+    pub fn save_rename_thread(&mut self) -> bool {
+        let Some(thread_id) = self.renaming_thread_id.clone() else {
+            return false;
+        };
+        let title = self.rename_title.text.clone();
+        self.rename_thread(&thread_id, &title)
+    }
+
+    /// Opens the inline delete confirmation for a conversation without mutating any state.
+    pub fn begin_delete_thread(&mut self, thread_id: &str) -> bool {
+        if self.removed_thread_ids.contains(thread_id) || !self.thread_known(thread_id) {
+            return false;
+        }
+        self.thread_menu_open = None;
+        if self.renaming_thread_id.as_deref() == Some(thread_id) {
+            self.renaming_thread_id = None;
+            self.rename_title.replace_text("");
+        }
+        self.delete_confirmation_thread_id = Some(thread_id.to_owned());
+        let _ = self.clear_thread_action_error(thread_id);
+        true
+    }
+
+    /// Dismisses the delete confirmation without changing the thread or selection.
+    pub fn cancel_delete_thread(&mut self) -> bool {
+        self.delete_confirmation_thread_id.take().is_some()
+    }
+
+    /// Reason deletion is refused for `thread_id`, or `None` when safe to request.
+    pub fn delete_thread_blocked_reason(&self, thread_id: &str) -> Option<&'static str> {
+        if self.removed_thread_ids.contains(thread_id) {
+            return Some("Conversation was already deleted");
+        }
+        if self.delete_in_flight_for(thread_id) {
+            return Some("Deleting this conversation is already in progress");
+        }
+        if self.rename_in_flight_for(thread_id) {
+            return Some("Wait for the rename to finish before deleting");
+        }
+        if self
+            .pending_reverts
+            .values()
+            .any(|target| target.thread_id == thread_id)
+        {
+            return Some("Wait for the current branch switch to finish before deleting");
+        }
+        if self
+            .active_streams
+            .values()
+            .any(|binding| binding.thread_id == thread_id)
+            || self.turn_state.pending_turn(thread_id).is_some()
+            || self.turn_state.turn(thread_id).is_some_and(|live| {
+                live.status == TurnStatus::Running && !live.final_status_applied()
+            })
+            || self
+                .server_running_without_local_stream(thread_id)
+                .is_some()
+        {
+            return Some("Wait for the active turn to finish before deleting");
+        }
+        let scope = self.thread_scope_key(thread_id);
+        if self
+            .active_sends
+            .values()
+            .any(|send| send.thread_id.as_deref() == Some(thread_id))
+            || self
+                .active_steers
+                .values()
+                .any(|steer| steer.thread_id == thread_id)
+            || self
+                .submit_intents
+                .iter()
+                .any(|intent| intent.thread_id.as_deref() == Some(thread_id))
+            || self
+                .steer_intents
+                .iter()
+                .any(|intent| intent.thread_id == thread_id)
+            || self
+                .pending_submissions
+                .values()
+                .any(|pending| pending.draft_key == scope)
+        {
+            return Some("Wait for the pending message request to finish before deleting");
+        }
+        if self
+            .pending_forks
+            .values()
+            .any(|target| target.source_thread_id == thread_id)
+        {
+            return Some("Wait for the current fork to finish before deleting");
+        }
+        if self.reconcile_blocked_for(&scope, Some(thread_id)) {
+            return Some("Refresh server state before deleting");
+        }
+        None
+    }
+
+    /// Dispatches a confirmed delete only when no active turn or write guard blocks it.
+    pub fn confirm_delete_thread(&mut self, thread_id: &str) -> bool {
+        if self.removed_thread_ids.contains(thread_id) || !self.thread_known(thread_id) {
+            return false;
+        }
+        if self.delete_thread_blocked_reason(thread_id).is_some() {
+            return false;
+        }
+        match self.runtime.request_delete_thread(thread_id) {
+            Ok(request_id) => {
+                self.pending_deletes.insert(
+                    request_id,
+                    DeleteTarget {
+                        thread_id: thread_id.to_owned(),
+                    },
+                );
+                let _ = self.clear_thread_action_error(thread_id);
+                true
+            }
+            Err(error) => self.set_thread_action_error(
+                thread_id,
+                format!(
+                    "Could not delete conversation: {}",
+                    BackendError::from(error).message
+                ),
+            ),
+        }
     }
 
     /// Current sources for a rendered saved, live or archived turn, ordered by numeric ID.
@@ -796,6 +1382,9 @@ impl AppState {
         changed: &mut bool,
     ) {
         let thread = &snapshot.thread;
+        if self.removed_thread_ids.contains(&thread.id) {
+            return;
+        }
         let newer_existing = self
             .thread_orders
             .get(&thread.id)
@@ -835,6 +1424,9 @@ impl AppState {
         let mut merged = Vec::with_capacity(threads.len());
         let mut retained = Vec::new();
         for thread in threads {
+            if self.removed_thread_ids.contains(&thread.id) {
+                continue;
+            }
             if !fresh && !old_list.iter().any(|item| item.id == thread.id) {
                 continue;
             }
@@ -1069,6 +1661,9 @@ impl AppState {
         explicit_reload: bool,
     ) -> bool {
         let thread_id = snapshot.thread.id.clone();
+        if self.removed_thread_ids.contains(&thread_id) {
+            return false;
+        }
         let scope = self.thread_scope_key(&thread_id);
         let current = self
             .stream_accept_orders
@@ -1196,6 +1791,26 @@ impl AppState {
                 if self.pending_approval_decisions.contains_key(&request_id) {
                     return self.apply_approval_reply(request_id, result);
                 }
+                if self.pending_reverts.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_revert_reply(request_id, result);
+                }
+                if self.pending_forks.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_fork_reply(request_id, result);
+                }
+                if self.pending_renames.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_rename_reply(request_id, result);
+                }
+                if self.pending_deletes.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_delete_reply(request_id, result);
+                }
                 if self.active_streams.contains_key(&request_id) {
                     // A turn stream request has already been accepted; only its packets and
                     // close message may retire or advance it.
@@ -1314,7 +1929,11 @@ impl AppState {
                     | Ok(BackendReply::TurnAccepted { .. })
                     | Ok(BackendReply::TurnSteered { .. })
                     | Ok(BackendReply::TurnInterrupted { .. })
-                    | Ok(BackendReply::ToolApprovalResolved { .. }) => false,
+                    | Ok(BackendReply::ToolApprovalResolved { .. })
+                    | Ok(BackendReply::ThreadReverted(_))
+                    | Ok(BackendReply::ThreadForked(_))
+                    | Ok(BackendReply::ThreadUpdated(_))
+                    | Ok(BackendReply::ThreadDeleted { .. }) => false,
                     Err(error) => {
                         if pending
                             .as_ref()
@@ -1338,6 +1957,9 @@ impl AppState {
                 }
             }
             BackendPayload::StreamPacket(packet) => {
+                if self.removed_thread_ids.contains(&packet.thread_id) {
+                    return false;
+                }
                 if self.active_sends.contains_key(&request_id)
                     || self.active_steers.contains_key(&request_id)
                 {
@@ -1400,7 +2022,17 @@ impl AppState {
                 self.prune_settled_approval_decisions();
                 true
             }
-            BackendPayload::StreamClosed { error, .. } => {
+            BackendPayload::StreamClosed { thread_id, error } => {
+                if self.removed_thread_ids.contains(&thread_id) {
+                    if self.active_streams.remove(&request_id).is_some()
+                        || self.active_steers.remove(&request_id).is_some()
+                    {
+                        self.runtime.take_request(request_id);
+                        self.runtime.record_applied();
+                        return true;
+                    }
+                    return false;
+                }
                 if let Some(binding) = self.active_streams.remove(&request_id) {
                     self.runtime.take_request(request_id);
                     self.runtime.record_applied();
@@ -1678,6 +2310,12 @@ impl AppState {
         thread_id: String,
         send: ActiveSend,
     ) -> bool {
+        let accepted_parent = send.parent_turn_id.clone();
+        let clear_branch =
+            !accepted_parent.is_omitted() && self.branch_parent.as_ref() == Some(&accepted_parent);
+        if clear_branch {
+            self.branch_parent = None;
+        }
         self.active_streams.insert(
             request_id,
             StreamBinding {
@@ -2068,6 +2706,11 @@ impl AppState {
         reconcile: ReconcileRequest,
         result: Result<BackendReply, BackendError>,
     ) -> bool {
+        if let ReconcileKind::ThreadSnapshot(thread_id) = &reconcile.kind
+            && self.removed_thread_ids.contains(thread_id)
+        {
+            return false;
+        }
         match (reconcile.kind, result) {
             (ReconcileKind::Threads, Ok(BackendReply::Threads(threads))) => {
                 if reconcile.order < self.thread_list_watermark
@@ -2076,7 +2719,13 @@ impl AppState {
                 {
                     return true;
                 }
+                let removed_thread_id = Self::thread_id_from_scope_key(&reconcile.scope_key)
+                    .filter(|thread_id| !threads.iter().any(|thread| thread.id == *thread_id))
+                    .map(str::to_owned);
                 let _ = self.apply_threads_response(threads, reconcile.order);
+                if let Some(thread_id) = removed_thread_id {
+                    let _ = self.finish_thread_deleted(&thread_id);
+                }
                 let _ = self.resolve_reconcile_scope(&reconcile.scope_key);
                 true
             }
@@ -2332,6 +2981,7 @@ impl AppState {
             prompt: intent.prompt.clone(),
             model_id: intent.model_id.clone(),
             verify: intent.verify,
+            parent_turn_id: intent.parent_turn_id.clone(),
             stage: if intent.thread_id.is_some() {
                 SendStage::OpeningTurn
             } else {
@@ -2386,9 +3036,17 @@ impl AppState {
     }
 
     fn thread_is_busy(&self, thread_id: &str) -> bool {
-        self.active_sends
+        self.pending_reverts
             .values()
-            .any(|send| send.thread_id.as_deref() == Some(thread_id))
+            .any(|target| target.thread_id == thread_id)
+            || self
+                .pending_deletes
+                .values()
+                .any(|target| target.thread_id == thread_id)
+            || self
+                .active_sends
+                .values()
+                .any(|send| send.thread_id.as_deref() == Some(thread_id))
             || self
                 .active_steers
                 .values()
@@ -2420,6 +3078,9 @@ impl AppState {
             .collect();
         let mut changed = false;
         for (thread_id, turn_id) in completed {
+            if self.removed_thread_ids.contains(&thread_id) {
+                continue;
+            }
             if self
                 .completed_refresh_turns
                 .get(&thread_id)
@@ -2439,6 +3100,9 @@ impl AppState {
         turn_id: &str,
         mark_completed: bool,
     ) -> bool {
+        if self.removed_thread_ids.contains(thread_id) {
+            return false;
+        }
         if mark_completed {
             self.completed_refresh_turns
                 .insert(thread_id.to_owned(), turn_id.to_owned());
@@ -2498,6 +3162,11 @@ impl AppState {
         refresh: SnapshotRefresh,
         snapshot: ThreadSnapshot,
     ) -> bool {
+        if self.removed_thread_ids.contains(&refresh.thread_id)
+            || self.removed_thread_ids.contains(&snapshot.thread.id)
+        {
+            return false;
+        }
         if snapshot.thread.id != refresh.thread_id {
             return false;
         }
@@ -2605,6 +3274,9 @@ impl AppState {
         snapshot: ThreadSnapshot,
     ) -> bool {
         let thread_id = snapshot.thread.id.clone();
+        if self.removed_thread_ids.contains(&thread_id) {
+            return false;
+        }
         let request_order = pending.map_or(0, |item| item.dispatch_order);
         let mut changed = false;
         if pending.is_some_and(|item| {
@@ -2650,6 +3322,13 @@ impl AppState {
         let Some(item) = pending else {
             return false;
         };
+        if item
+            .thread_id
+            .as_deref()
+            .is_some_and(|thread_id| self.removed_thread_ids.contains(thread_id))
+        {
+            return false;
+        }
         let accepted = item.kind == ResourceKind::ThreadSnapshot
             && item.thread_id.as_deref() == self.selected_thread_id.as_deref()
             && item.snapshot_token == self.thread_selection_seq;
@@ -2719,8 +3398,12 @@ impl AppState {
     }
 
     fn scope_is_thread_key(key: &str) -> bool {
+        Self::thread_id_from_scope_key(key).is_some()
+    }
+
+    fn thread_id_from_scope_key(key: &str) -> Option<&str> {
         key.split_once('|')
-            .is_some_and(|(_, rest)| rest.starts_with("thread:"))
+            .and_then(|(_, rest)| rest.strip_prefix("thread:"))
     }
 
     fn scope_is_unresolved(&self, key: &str) -> bool {
@@ -2881,6 +3564,10 @@ impl AppState {
     fn sync_visible_diagnostics(&mut self) -> bool {
         let key = self.draft_key();
         let next_send = self.send_errors.get(&key).map(|item| item.message.clone());
+        let next_branch = self
+            .branch_errors
+            .get(&key)
+            .map(|item| item.message.clone());
         let next_stop = self.stop_errors.get(&key).and_then(|item| {
             let current = match (item.turn_id.as_deref(), self.selected_thread_id.as_deref()) {
                 (Some(turn_id), Some(thread_id)) => self
@@ -2895,6 +3582,10 @@ impl AppState {
         let mut changed = false;
         if self.send_error != next_send {
             self.send_error = next_send;
+            changed = true;
+        }
+        if self.branch_error != next_branch {
+            self.branch_error = next_branch;
             changed = true;
         }
         if self.stop_error != next_stop {
@@ -3118,6 +3809,15 @@ impl AppState {
             .pending_submissions
             .values()
             .any(|pending| pending.draft_key == scope)
+            || selected.is_some_and(|thread_id| {
+                self.pending_reverts
+                    .values()
+                    .any(|target| target.thread_id == thread_id)
+                    || self
+                        .pending_deletes
+                        .values()
+                        .any(|target| target.thread_id == thread_id)
+            })
             || self.steer_in_flight_for_selected()
             || selected.is_some_and(|thread_id| {
                 self.server_running_without_local_stream(thread_id)
@@ -3178,6 +3878,17 @@ impl AppState {
     }
 
     fn emit_submit_intent(&mut self, prompt: String) -> bool {
+        self.emit_submit_intent_with_parent(
+            prompt,
+            self.branch_parent.clone().unwrap_or(ParentTurnId::Omitted),
+        )
+    }
+
+    fn emit_submit_intent_with_parent(
+        &mut self,
+        prompt: String,
+        parent_turn_id: ParentTurnId,
+    ) -> bool {
         self.next_submit_id = self.next_submit_id.saturating_add(1);
         let submit_id = self.next_submit_id;
         let draft_key = self.draft_key();
@@ -3195,6 +3906,7 @@ impl AppState {
             model_id: self.selected_model_request_id(),
             verify: self.verify,
             incognito: self.is_draft_incognito(),
+            parent_turn_id,
         };
         self.last_submit_intent = Some(intent.clone());
         self.submit_intents.push(intent);
@@ -3225,7 +3937,8 @@ impl AppState {
         {
             return false;
         }
-        self.emit_submit_intent(prompt.to_owned())
+        // Retry resends the failed prompt under the current leaf, not an unrelated branch parent.
+        self.emit_submit_intent_with_parent(prompt.to_owned(), ParentTurnId::Omitted)
     }
 
     /// Sends a follow-up suggestion through the normal composer path: replace the active draft
@@ -3239,7 +3952,9 @@ impl AppState {
             && !self.submission_busy_for_selected()
             && !self.is_reconcile_blocked_for_selected()
             && if self.is_selected_streaming() {
-                self.steer_target().is_some() && !self.steer_in_flight_for_selected()
+                self.branch_parent.is_none()
+                    && self.steer_target().is_some()
+                    && !self.steer_in_flight_for_selected()
             } else {
                 true
             };
@@ -3251,6 +3966,9 @@ impl AppState {
     }
 
     fn submit_steer(&mut self) -> bool {
+        if self.branch_parent.is_some() {
+            return false;
+        }
         let Some((thread_id, expected_turn_id)) = self.steer_target() else {
             return false;
         };
@@ -3426,6 +4144,463 @@ impl AppState {
             }
         }
         changed
+    }
+
+    fn set_branch_error(&mut self, thread_id: &str, message: String) -> bool {
+        let scope = self.thread_scope_key(thread_id);
+        let diagnostic = ScopedDiagnostic {
+            message,
+            turn_id: None,
+        };
+        let map_changed = self.branch_errors.get(&scope) != Some(&diagnostic);
+        if map_changed {
+            self.branch_errors.insert(scope, diagnostic);
+        }
+        self.sync_visible_diagnostics() || map_changed
+    }
+
+    fn clear_branch_error(&mut self, thread_id: &str) -> bool {
+        let scope = self.thread_scope_key(thread_id);
+        let removed = self.branch_errors.remove(&scope).is_some();
+        self.sync_visible_diagnostics() || removed
+    }
+
+    fn set_fork_error(&mut self, thread_id: &str, turn_id: Option<&str>, message: String) -> bool {
+        let scope = self.thread_scope_key(thread_id);
+        let diagnostic = ScopedDiagnostic {
+            message,
+            turn_id: turn_id.map(str::to_owned),
+        };
+        let changed = self.fork_errors.get(&scope) != Some(&diagnostic);
+        if changed {
+            self.fork_errors.insert(scope, diagnostic);
+        }
+        changed
+    }
+
+    fn clear_fork_error(&mut self, thread_id: &str) -> bool {
+        self.fork_errors
+            .remove(&self.thread_scope_key(thread_id))
+            .is_some()
+    }
+
+    fn refresh_threads_after_fork(&mut self) -> bool {
+        let dispatch_order = self.next_order();
+        let pending = PendingRequest {
+            kind: ResourceKind::Threads,
+            selection_seq: self.selection_seq,
+            thread_id: None,
+            snapshot_token: 0,
+            dispatch_order,
+        };
+        match self.runtime.request_threads() {
+            Ok(request_id) => {
+                self.pending_requests.insert(request_id, pending);
+                true
+            }
+            Err(error) => {
+                self.apply_resource_error(ResourceKind::Threads, BackendError::from(error))
+            }
+        }
+    }
+
+    fn apply_fork_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_forks.remove(&request_id) else {
+            return false;
+        };
+        match result {
+            Ok(BackendReply::ThreadForked(snapshot))
+                if snapshot.thread.id != target.source_thread_id =>
+            {
+                let fork_id = snapshot.thread.id.clone();
+                let still_in_scope = self.navigation_seq == target.navigation_seq;
+                let mut changed = false;
+                if still_in_scope {
+                    let old_scope = self.draft_key();
+                    self.navigation_seq = self.navigation_seq.wrapping_add(1);
+                    self.selected_thread_id = Some(fork_id);
+                    self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
+                    let new_scope = self.draft_key();
+                    self.transition_scope(old_scope, new_scope);
+                    changed = true;
+                    changed |= self.cancel_branch_parent();
+                    changed |= self.clear_branch_error(&target.source_thread_id);
+                }
+                changed |= self.install_snapshot(snapshot, target.order, false);
+                changed |= self.clear_fork_error(&target.source_thread_id);
+                if still_in_scope {
+                    changed |= self.prune_sources_drawer();
+                }
+                changed |= self.refresh_threads_after_fork();
+                changed |= self.sync_visible_diagnostics();
+                changed
+            }
+            Ok(BackendReply::ThreadForked(_)) | Ok(_) => self.set_fork_error(
+                &target.source_thread_id,
+                target.from_turn_id.as_deref(),
+                "Could not fork conversation: unexpected server response.".to_owned(),
+            ),
+            Err(error) => self.set_fork_error(
+                &target.source_thread_id,
+                target.from_turn_id.as_deref(),
+                format!("Could not fork conversation: {}", error.message),
+            ),
+        }
+    }
+
+    fn apply_thread_summary_update(&mut self, summary: ThreadSummary, order: u64) -> bool {
+        let thread_id = summary.id.clone();
+        if self.removed_thread_ids.contains(&thread_id) {
+            return false;
+        }
+        let mut changed = false;
+        match self.threads.as_mut() {
+            Some(items) => {
+                if let Some(existing) = items.iter_mut().find(|item| item.id == thread_id)
+                    && existing != &summary
+                {
+                    *existing = summary.clone();
+                    changed = true;
+                }
+            }
+            None => {
+                self.threads = Some(vec![summary.clone()]);
+                changed = true;
+            }
+        }
+        self.thread_orders.insert(thread_id.clone(), order);
+        if let Some(snapshot) = self.selected_snapshot.as_mut()
+            && snapshot.thread.id == thread_id
+            && snapshot.thread != summary
+        {
+            snapshot.thread = summary.clone();
+            changed = true;
+        }
+        let metadata_changed =
+            self.apply_thread_incognito_metadata(std::slice::from_ref(&summary), order, true);
+        changed |= metadata_changed;
+        if metadata_changed {
+            changed |= self.sync_draft_persistence();
+        }
+        changed
+    }
+
+    fn apply_rename_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_renames.remove(&request_id) else {
+            return false;
+        };
+        if self.removed_thread_ids.contains(&target.thread_id) {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::ThreadUpdated(summary)) if summary.id == target.thread_id => {
+                let order = self.next_order();
+                let mut changed = self.apply_thread_summary_update(summary, order);
+                changed |= self.clear_thread_action_error(&target.thread_id);
+                if self.renaming_thread_id.as_deref() == Some(target.thread_id.as_str()) {
+                    self.renaming_thread_id = None;
+                    self.rename_title.replace_text("");
+                    changed = true;
+                }
+                if self.thread_menu_open.as_deref() == Some(target.thread_id.as_str()) {
+                    self.thread_menu_open = None;
+                    changed = true;
+                }
+                changed |= self.sync_draft_persistence();
+                changed
+            }
+            Ok(BackendReply::ThreadUpdated(_)) | Ok(_) => self.set_thread_action_error(
+                &target.thread_id,
+                "Could not rename conversation: unexpected server response.".to_owned(),
+            ),
+            Err(error) => self.set_thread_action_error(
+                &target.thread_id,
+                format!("Could not rename conversation: {}", error.message),
+            ),
+        }
+    }
+
+    fn apply_delete_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_deletes.remove(&request_id) else {
+            return false;
+        };
+        if self.removed_thread_ids.contains(&target.thread_id) {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::ThreadDeleted { thread_id }) if thread_id == target.thread_id => {
+                self.finish_thread_deleted(&target.thread_id)
+            }
+            Ok(BackendReply::ThreadDeleted { .. }) | Ok(_) => self.set_thread_action_error(
+                &target.thread_id,
+                "Could not delete conversation: unexpected server response.".to_owned(),
+            ),
+            Err(error) => self.set_thread_action_error(
+                &target.thread_id,
+                format!("Could not delete conversation: {}", error.message),
+            ),
+        }
+    }
+
+    fn finish_thread_deleted(&mut self, thread_id: &str) -> bool {
+        if self.removed_thread_ids.contains(thread_id) {
+            return false;
+        }
+        let deleted_scope = self.thread_scope_key(thread_id);
+        let was_selected = self.selected_thread_id.as_deref() == Some(thread_id)
+            || self
+                .selected_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.thread.id == thread_id);
+        let old_scope = self.draft_key();
+        let mut changed = true;
+        self.removed_thread_ids.insert(thread_id.to_owned());
+
+        let pending_snapshots: Vec<RequestId> = self
+            .pending_requests
+            .iter()
+            .filter(|(_, pending)| {
+                pending.kind == ResourceKind::ThreadSnapshot
+                    && pending.thread_id.as_deref() == Some(thread_id)
+            })
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in pending_snapshots {
+            self.pending_requests.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        let refreshes: Vec<RequestId> = self
+            .pending_snapshot_refreshes
+            .iter()
+            .filter(|(_, refresh)| refresh.thread_id == thread_id)
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in refreshes {
+            self.pending_snapshot_refreshes.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        let reconciliations: Vec<RequestId> = self
+            .pending_reconciliations
+            .iter()
+            .filter(|(_, reconcile)| {
+                reconcile.scope_key == deleted_scope
+                    || matches!(
+                        &reconcile.kind,
+                        ReconcileKind::ThreadSnapshot(id) if id == thread_id
+                    )
+            })
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in reconciliations {
+            self.pending_reconciliations.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        let renames: Vec<RequestId> = self
+            .pending_renames
+            .iter()
+            .filter(|(_, target)| target.thread_id == thread_id)
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in renames {
+            self.pending_renames.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        let interrupts: Vec<RequestId> = self
+            .pending_interrupts
+            .iter()
+            .filter(|(_, target)| target.thread_id == thread_id)
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in interrupts {
+            self.pending_interrupts.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        let approvals: Vec<RequestId> = self
+            .pending_approval_decisions
+            .iter()
+            .filter(|(_, target)| target.thread_id == thread_id)
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in approvals {
+            self.pending_approval_decisions.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        self.requested_interrupts.remove(thread_id);
+        self.pending_submissions
+            .retain(|_, pending| pending.draft_key != deleted_scope);
+
+        if let Some(threads) = self.threads.as_mut() {
+            let before = threads.len();
+            threads.retain(|thread| thread.id != thread_id);
+            if threads.len() != before {
+                changed = true;
+            }
+        }
+        let fallback = if was_selected {
+            self.threads.as_ref().and_then(|threads| {
+                threads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, thread)| match self.selected_project_id.as_deref() {
+                        Some(project_id) => thread.project_id.as_deref() == Some(project_id),
+                        None => true,
+                    })
+                    .max_by_key(|(index, thread)| {
+                        (thread_timestamp_ms(thread), std::cmp::Reverse(*index))
+                    })
+                    .map(|(_, thread)| thread.clone())
+            })
+        } else {
+            None
+        };
+
+        self.turn_state.remove_turn(thread_id);
+        self.turn_state.cancel_pending(thread_id);
+        // The removed-ID tombstone rejects late packets after the per-thread watermark is gone.
+        self.runtime.remove_stream_sequence(thread_id);
+        self.unreconciled_terminal_turns.remove(thread_id);
+        self.authoritative_running_turns.remove(thread_id);
+        self.completed_refresh_turns.remove(thread_id);
+        self.thread_refresh_serial.remove(thread_id);
+        self.turn_terminal_orders.remove(thread_id);
+        self.thread_snapshot_watermarks.remove(thread_id);
+        self.thread_orders.remove(thread_id);
+        self.stream_accept_orders.remove(thread_id);
+        self.thread_memory_modes.remove(&deleted_scope);
+        self.unresolved_thread_scopes.remove(&deleted_scope);
+        self.send_errors.remove(&deleted_scope);
+        self.stop_errors.remove(&deleted_scope);
+        self.branch_errors.remove(&deleted_scope);
+        self.fork_errors.remove(&deleted_scope);
+        self.reconcile_blocked_scopes.remove(&deleted_scope);
+        self.reconcile_kinds.remove(&deleted_scope);
+        self.reconcile_min_orders.remove(&deleted_scope);
+        self.running_recovery_notices.remove(&deleted_scope);
+        self.retiring_writes.remove(&deleted_scope);
+        self.local_incognito_scopes.remove(&deleted_scope);
+        self.server_incognito_scopes.remove(&deleted_scope);
+        self.incognito_scopes.remove(&deleted_scope);
+        self.scoped_drafts.remove(&deleted_scope);
+        self.session_draft_scopes.remove(&deleted_scope);
+        self.timeline_scroll.remove_scope(&deleted_scope);
+        self.thread_action_errors.remove(thread_id);
+        if self.thread_menu_open.as_deref() == Some(thread_id) {
+            self.thread_menu_open = None;
+            changed = true;
+        }
+        if self.renaming_thread_id.as_deref() == Some(thread_id) {
+            self.renaming_thread_id = None;
+            self.rename_title.replace_text("");
+            changed = true;
+        }
+        if self.delete_confirmation_thread_id.as_deref() == Some(thread_id) {
+            self.delete_confirmation_thread_id = None;
+            changed = true;
+        }
+        if self.sources_ui.thread_id.as_deref() == Some(thread_id) {
+            self.sources_ui = SourcesUiState::default();
+            changed = true;
+        }
+
+        if was_selected {
+            if old_scope == deleted_scope {
+                if !self.draft.text.is_empty() {
+                    self.draft.replace_text("");
+                }
+                self.draft.focused = false;
+            }
+            self.selected_snapshot = None;
+            self.selected_snapshot_order = 0;
+            self.snapshot_status = LoadState::Idle;
+            self.selected_thread_id = None;
+            self.navigation_seq = self.navigation_seq.wrapping_add(1);
+            self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
+            changed |= self.cancel_branch_parent();
+            if let Some(next) = fallback {
+                let next_id = next.id.clone();
+                let order = self.thread_orders.get(&next_id).copied().unwrap_or(0);
+                let _ =
+                    self.apply_thread_incognito_metadata(std::slice::from_ref(&next), order, false);
+                self.selected_thread_id = Some(next_id.clone());
+                self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
+                let destination_scope = self.thread_scope_key(&next_id);
+                self.unresolved_thread_scopes
+                    .insert(destination_scope.clone());
+                self.branch_errors.remove(&destination_scope);
+                self.fork_errors.remove(&destination_scope);
+                self.dispatch_thread_snapshot(&next_id);
+                self.transition_scope(old_scope, destination_scope);
+            } else {
+                let new_scope = self.draft_key();
+                self.transition_scope(old_scope, new_scope);
+            }
+            self.scoped_drafts.remove(&deleted_scope);
+            self.session_draft_scopes.remove(&deleted_scope);
+            let _ = self.sync_visible_diagnostics();
+        }
+        self.sync_turn_thread_flags();
+        changed |= self.sync_draft_persistence();
+        changed
+    }
+
+    fn apply_revert_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_reverts.remove(&request_id) else {
+            return false;
+        };
+        let mut changed = true;
+        match result {
+            Ok(BackendReply::ThreadReverted(snapshot))
+                if snapshot.thread.id == target.thread_id =>
+            {
+                if self.snapshot_order_is_stale(&target.thread_id, target.order) {
+                    return changed;
+                }
+                let selected_matches =
+                    self.selected_thread_id.as_deref() == Some(target.thread_id.as_str());
+                changed |= self.install_snapshot(snapshot, target.order, false);
+                if selected_matches {
+                    changed |= self.cancel_branch_parent();
+                }
+                changed |= self.clear_branch_error(&target.thread_id);
+                changed
+            }
+            Ok(BackendReply::ThreadReverted(_)) | Ok(_) => {
+                changed |= self.set_branch_error(
+                    &target.thread_id,
+                    "Could not switch branches: unexpected server response.".to_owned(),
+                );
+                changed
+            }
+            Err(error) => {
+                changed |= self.set_branch_error(
+                    &target.thread_id,
+                    format!("Could not switch branches: {}", error.message),
+                );
+                changed
+            }
+        }
     }
 
     fn report_stop_error(&mut self, target: &InterruptTarget, message: &str) -> bool {
@@ -3659,6 +4834,7 @@ impl AppState {
         self.navigation_seq = self.navigation_seq.wrapping_add(1);
         let mut changed = self.selected_project_id != project_id;
         self.selected_project_id = project_id;
+        changed |= self.cancel_branch_parent();
         if changed {
             let new_scope = self.draft_key();
             self.transition_scope(old_scope, new_scope);
@@ -3674,6 +4850,7 @@ impl AppState {
         let mut changed = self.selected_thread_id.is_some()
             || self.selected_snapshot.is_some()
             || self.snapshot_status != LoadState::Idle;
+        changed |= self.cancel_branch_parent();
         self.selected_thread_id = None;
         self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
         self.selected_snapshot = None;
@@ -3688,6 +4865,9 @@ impl AppState {
     /// Selects an existing thread, advances the snapshot selection token and dispatches a
     /// snapshot fetch while preserving the current project filter and draft scope.
     pub fn select_thread(&mut self, thread_id: &str) -> bool {
+        if self.removed_thread_ids.contains(thread_id) {
+            return false;
+        }
         let old_scope = self.draft_key();
         self.navigation_seq = self.navigation_seq.wrapping_add(1);
         let same_thread = self.selected_thread_id.as_deref() == Some(thread_id);
@@ -3711,6 +4891,10 @@ impl AppState {
         }
         self.selected_thread_id = Some(thread_id.to_owned());
         self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
+        let _ = self.cancel_branch_parent();
+        let destination_scope = self.thread_scope_key(thread_id);
+        let _ = self.branch_errors.remove(&destination_scope);
+        let _ = self.fork_errors.remove(&destination_scope);
         if !same_thread {
             self.selected_snapshot = None;
             self.selected_snapshot_order = 0;
@@ -3851,7 +5035,42 @@ impl AppState {
                         ReconcileKind::ThreadSnapshot(binding.thread_id.clone()),
                     )
                 });
-            let uncertain: Vec<_> = sends.chain(steers).chain(readers).collect();
+            let reverts = self.pending_reverts.iter().map(|(&id, target)| {
+                (
+                    id,
+                    self.thread_scope_key(&target.thread_id),
+                    ReconcileKind::ThreadSnapshot(target.thread_id.clone()),
+                )
+            });
+            let forks = self.pending_forks.iter().map(|(&id, target)| {
+                (
+                    id,
+                    self.thread_scope_key(&target.source_thread_id),
+                    ReconcileKind::Threads,
+                )
+            });
+            let renames = self.pending_renames.iter().map(|(&id, target)| {
+                (
+                    id,
+                    self.thread_scope_key(&target.thread_id),
+                    ReconcileKind::ThreadSnapshot(target.thread_id.clone()),
+                )
+            });
+            let deletes = self.pending_deletes.iter().map(|(&id, target)| {
+                (
+                    id,
+                    self.thread_scope_key(&target.thread_id),
+                    ReconcileKind::Threads,
+                )
+            });
+            let uncertain: Vec<_> = sends
+                .chain(steers)
+                .chain(readers)
+                .chain(reverts)
+                .chain(forks)
+                .chain(renames)
+                .chain(deletes)
+                .collect();
             for (id, scope, kind) in uncertain {
                 if self.runtime.write_executing(id) {
                     self.retiring_writes.entry(scope.clone()).or_insert(id);
@@ -3877,6 +5096,18 @@ impl AppState {
         self.pending_interrupts.clear();
         self.requested_interrupts.clear();
         self.pending_approval_decisions.clear();
+        self.pending_reverts.clear();
+        self.pending_forks.clear();
+        self.pending_renames.clear();
+        self.pending_deletes.clear();
+        self.thread_action_errors.clear();
+        self.thread_menu_open = None;
+        self.renaming_thread_id = None;
+        self.rename_title.replace_text("");
+        self.delete_confirmation_thread_id = None;
+        self.branch_errors.clear();
+        self.branch_error = None;
+        self.fork_errors.clear();
         self.pending_snapshot_refreshes.clear();
         self.pending_reconciliations.clear();
         self.pending_submissions.clear();
@@ -3904,6 +5135,7 @@ impl AppState {
             self.model_picker_open = false;
             self.model_filter = rune::TextEdit::default();
             self.model_fallback_notice = None;
+            self.branch_parent = None;
             self.thread_refresh_serial.clear();
             self.completed_refresh_turns.clear();
             self.turn_terminal_orders.clear();
@@ -3913,6 +5145,7 @@ impl AppState {
             self.thread_memory_modes.clear();
             self.unresolved_thread_scopes.clear();
             self.unreconciled_terminal_turns.clear();
+            self.removed_thread_ids.clear();
             self.server_incognito_scopes.clear();
             self.incognito_scopes = self.local_incognito_scopes.clone();
         } else {
@@ -4328,7 +5561,10 @@ pub fn handle_key(state: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> boo
     if crate::views::sources::handle_sources_escape(state, ev, tx) {
         return true;
     }
-    crate::views::topbar::handle_app_key(state, ev, tx)
+    if crate::views::topbar::handle_app_key(state, ev, tx) {
+        return true;
+    }
+    crate::views::sidebar::handle_sidebar_escape(state, ev, tx)
 }
 
 /// Returns the deterministic `AppSpec` with registered scenes and bundled OpenMono faces.
