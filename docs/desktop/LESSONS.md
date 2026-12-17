@@ -124,3 +124,13 @@ The temporary prototype ran outside this repository on Windows MSVC with Rust 1.
   2. Live UI state lives on `LiveTurn`; saved toggle overrides use a scoped keyed map keyed by the shared Markdown server/thread/turn scope, not a global timeline model.
   3. `scenes::work` seeds `completed_refresh_turns` for its failed live turn so the scene stays zero-network while visibly rendering expanded details and error.
 - **Affected reference, regression test & recheck:** [04.04](phases/04-answers/04-work-timeline.md), `apps/desktop/src/views/work.rs`, `apps/desktop/src/turn.rs`, `apps/desktop/tests/work_timeline.rs`; recheck after any Rune input/rebuild or turn-finalization change.
+
+## 2026-12-17 · `06.02` · Rune `aa81e3a` · Per-thread write serialization for memory-mode PATCH updates
+
+- **Reproduction & observed result:**
+  1. `WorkerHandle::spawn_with_registry` starts `WORKER_CONCURRENCY = 8` worker threads sharing the command receiver. Holding the first `PATCH /threads/:id/memory-mode` in a gated test transport still let a second mode selection dispatch another PATCH on a different worker thread; the transport recorded both calls while the first gate was blocked, creating nondeterministic server write ordering and stale snapshot metadata order risk.
+  2. When the first mode request was still blocked, a queued latest selection could be acknowledged before the earlier request if both were dispatched concurrently; pending/error status must reflect the latest user choice and only acknowledged replies may change the active label.
+- **Verified fix or explicit limitation:**
+  1. `AppState::queued_memory_modes` holds one latest desired mode per thread whenever `pending_memory_modes` already has an in-flight request for that thread; only one `UpdateThreadMemoryMode` command is dispatched per thread. `apply_memory_mode_reply` applies the acknowledged summary at reply-time metadata order to the target scope, clears errors, then dispatches any queued latest mode.
+  2. Switching back to the in-flight mode removes the queued override. Selecting another conversation or new chat hides the pending status for the inactive thread; its late acknowledgement updates only that thread's scope/summary. Reconnect and thread deletion clear pending/queued memory-mode state, and rejection preserves the current mode/draft and stores a scoped error.
+- **Affected reference, regression test & recheck:** [06.02](phases/06-memory/02-memory-mode.md), `apps/desktop/src/app.rs`, `apps/desktop/tests/memory_mode.rs` (`switching_modes_during_inflight_request_applies_latest_acknowledged_mode`, `inactive_thread_memory_mode_response_cannot_alter_current_label`); recheck after any worker concurrency, mode-route request, or reply-ordering change.

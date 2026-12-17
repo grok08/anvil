@@ -1837,6 +1837,86 @@ pub fn projects(state: &mut AppState) {
         .replace_text("Project draft stays scoped to this conversation.");
 }
 
+/// Deterministic memory-mode scene: an existing incognito conversation with the mode picker
+/// open over all three choices, an in-memory composer draft, and no network or persistence.
+pub fn memory_mode(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let server_origin = runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    let mut selected = sidebar_thread(
+        "thread-memory-selected",
+        "Incognito memory review",
+        Some("project-1"),
+        Some("turn-memory-selected"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    selected.memory_mode = ThreadMemoryMode::Incognito;
+    let mut read_only = sidebar_thread(
+        "thread-memory-read-only",
+        "Read-only memory notes",
+        Some("project-1"),
+        Some("turn-memory-read-only"),
+        "2026-12-16T09:40:00.000Z",
+    );
+    read_only.memory_mode = ThreadMemoryMode::ReadOnly;
+    let full = sidebar_thread(
+        "thread-memory-full",
+        "Full memory workspace",
+        Some("project-1"),
+        Some("turn-memory-full"),
+        "2026-12-16T09:20:00.000Z",
+    );
+    let turn = timeline_turn(
+        "turn-memory-selected",
+        "thread-memory-selected",
+        None,
+        "How does incognito memory mode treat drafts and server history?",
+        "Incognito keeps drafts in memory only, removes any saved copy, and keeps server conversation history separate.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: selected.clone(),
+        turns: vec![turn],
+        active_path_turn_ids: vec!["turn-memory-selected".to_owned()],
+    };
+    let selected_scope = draft_key_for(&server_origin, Some("thread-memory-selected"), None);
+    let draft_text = "Incognito draft stays in memory for this session.";
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![selected, read_only, full]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-memory-selected".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        thread_memory_modes: HashMap::from([(
+            selected_scope.clone(),
+            (ThreadMemoryMode::Incognito, 1),
+        )]),
+        server_incognito_scopes: HashSet::from([selected_scope.clone()]),
+        incognito_scopes: HashSet::from([selected_scope.clone()]),
+        scoped_drafts: HashMap::from([(selected_scope, draft_text.to_owned())]),
+        memory_mode_menu_open: true,
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+    state.draft.replace_text(draft_text);
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -1859,4 +1939,5 @@ pub const SCENES: &[SceneEntry] = &[
     ("fork", fork),
     ("threads", threads),
     ("projects", projects),
+    ("memory-mode", memory_mode),
 ];

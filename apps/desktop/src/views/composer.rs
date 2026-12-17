@@ -129,7 +129,7 @@ pub fn starter_card(index: usize, starter: &StarterPrompt, kit: &Kit, tokens: &A
 
 fn composer_note(state: &AppState) -> String {
     if state.is_draft_incognito() {
-        return "Incognito draft · kept in memory only".to_owned();
+        return "Incognito draft · kept in memory only · server history is separate".to_owned();
     }
     if let Some(error) = state.draft_store.last_error() {
         return format!("Draft not saved: {error}");

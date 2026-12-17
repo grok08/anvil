@@ -1,6 +1,7 @@
 //! Workspace top bar with an accessible, searchable, provider-grouped model picker.
 
 use anvil_client::protocol::api::ModelCatalog;
+use anvil_client::protocol::memory::ThreadMemoryMode;
 use anvil_client::protocol::models::{AUTO_MODEL_ID, ModelProfile};
 use rune::{Current, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
@@ -10,7 +11,44 @@ use crate::theme::{AnvilKit, AnvilTokens};
 
 pub const MODEL_PICKER_TRIGGER_KEY: &str = "model-picker-trigger";
 pub const MODEL_SEARCH_KEY: &str = "model-search";
+pub const MEMORY_MODE_TRIGGER_KEY: &str = "memory-mode-trigger";
+pub const MEMORY_MODE_MENU_KEY: &str = "memory-mode-menu";
+pub const MEMORY_MODE_NOTE_KEY: &str = "memory-mode-note";
+pub const MEMORY_MODE_STATUS_KEY: &str = "memory-mode-status";
+pub const MEMORY_MODE_ERROR_KEY: &str = "memory-mode-error";
 
+pub fn memory_mode_option_key(mode: ThreadMemoryMode) -> String {
+    let wire = match mode {
+        ThreadMemoryMode::Full => "full",
+        ThreadMemoryMode::ReadOnly => "read_only",
+        ThreadMemoryMode::Incognito => "incognito",
+    };
+    format!("memory-mode-option-{wire}")
+}
+
+pub fn memory_mode_label(mode: ThreadMemoryMode) -> &'static str {
+    match mode {
+        ThreadMemoryMode::Full => "Memory on",
+        ThreadMemoryMode::ReadOnly => "Read-only",
+        ThreadMemoryMode::Incognito => "Incognito",
+    }
+}
+
+pub fn memory_mode_description(mode: ThreadMemoryMode) -> &'static str {
+    match mode {
+        ThreadMemoryMode::Full => "Uses relevant memories here and learns updates from this chat.",
+        ThreadMemoryMode::ReadOnly => "Uses existing memory, but never saves anything new.",
+        ThreadMemoryMode::Incognito => {
+            "No personal memory is read or saved. Incognito drafts stay in memory only and any saved copy is removed; server chat history is separate."
+        }
+    }
+}
+
+const MEMORY_MODE_ORDER: [ThreadMemoryMode; 3] = [
+    ThreadMemoryMode::Full,
+    ThreadMemoryMode::ReadOnly,
+    ThreadMemoryMode::Incognito,
+];
 /// Formatted display title and raw provider hint derived from a wire model ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelLabel {
@@ -260,6 +298,201 @@ fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         );
     }
     trigger
+}
+
+fn memory_mode_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let mode = state.active_memory_mode();
+    let label = memory_mode_label(mode);
+    let pending = state.memory_mode_pending_for_selected();
+    let description = match pending {
+        Some(pending) => format!(
+            "Memory mode for this conversation: {label}. Updating to {}…",
+            memory_mode_label(pending)
+        ),
+        None if state.selected_thread_id.is_some() => format!(
+            "Memory mode for this conversation: {label}. Choose Memory on, Read-only or Incognito."
+        ),
+        None => format!(
+            "Memory mode for the next new chat: {label}. Choose Memory on, Read-only or Incognito."
+        ),
+    };
+    let shape = if state.memory_mode_menu_open {
+        "expanded"
+    } else {
+        "collapsed"
+    };
+    let fill = if state.memory_mode_menu_open {
+        tokens.accent
+    } else {
+        kit.c.bg_button_neutral
+    };
+    el().key(MEMORY_MODE_TRIGGER_KEY)
+        .role("button")
+        .label(format!("Memory mode: {label}"))
+        .description(format!("{description} Menu {shape}."))
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .shrink_by(0.0)
+        .px(10.0)
+        .py(6.0)
+        .radius(kit.radius.md)
+        .fill(fill)
+        .border(1.0, kit.c.border_strong)
+        .expanded(state.memory_mode_menu_open)
+        .on_press(|state: &mut AppState| state.toggle_memory_picker())
+        .child(
+            text(label)
+                .key("memory-mode-trigger-label")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+}
+
+fn memory_mode_option(
+    state: &AppState,
+    mode: ThreadMemoryMode,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let selected = state.active_memory_mode() == mode;
+    let label = memory_mode_label(mode);
+    let description = memory_mode_description(mode);
+    let accessible_description = if selected {
+        format!("Selected memory mode. {description}")
+    } else {
+        description.to_owned()
+    };
+    let key = memory_mode_option_key(mode);
+    let mut button = focusable_button(
+        key.clone(),
+        format!("{label} memory mode"),
+        Some(accessible_description),
+        selected,
+        kit,
+    )
+    .w_full()
+    .items_center()
+    .fill(if selected {
+        tokens.accent
+    } else {
+        rune::Color::TRANSPARENT
+    })
+    .border(
+        1.0,
+        if selected {
+            kit.c.text_accent
+        } else {
+            rune::Color::TRANSPARENT
+        },
+    )
+    .on_press(move |state: &mut AppState, tx: &mut Tx| {
+        let ring = tx.by_keys();
+        state.close_memory_picker();
+        state.select_memory_mode(mode);
+        tx.focus(MEMORY_MODE_TRIGGER_KEY, ring);
+    });
+    let mut content = col()
+        .key(format!("{key}-content"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(if selected {
+                format!("{label} · Selected")
+            } else {
+                label.to_owned()
+            })
+            .key(format!("{key}-title"))
+            .font(kit.ty.ui_medium)
+            .color(kit.c.text_base)
+            .truncate()
+            .w_full(),
+        )
+        .child(
+            text(description.to_owned())
+                .key(format!("{key}-description"))
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    if selected {
+        content = content.child(
+            text("Selected")
+                .key(format!("{key}-selected"))
+                .font(kit.ty.caption())
+                .color(kit.c.text_accent)
+                .truncate()
+                .w_full(),
+        );
+    }
+    button = button.child(content);
+    button
+}
+
+fn memory_mode_panel(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let scope_copy = if state.selected_thread_id.is_some() {
+        "This setting applies to this conversation only. The label changes after the server confirms."
+    } else {
+        "This setting applies when this new chat is created."
+    };
+    let mut options = col()
+        .key("memory-mode-options")
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0);
+    for mode in MEMORY_MODE_ORDER {
+        options = options.child(memory_mode_option(state, mode, kit, tokens));
+    }
+    col()
+        .key(MEMORY_MODE_MENU_KEY)
+        .role("region")
+        .label("Memory settings")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(kit.radius.lg)
+        .fill(kit.c.bg_base)
+        .border(1.0, kit.c.border_base)
+        .on_key_preview(|state: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            if state.memory_mode_menu_open && ev.key == Key::Escape {
+                state.close_memory_picker();
+                tx.focus(MEMORY_MODE_TRIGGER_KEY, true);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text("Memory for this chat")
+                .key("memory-mode-heading")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .truncate()
+                .w_full(),
+        )
+        .child(
+            text(scope_copy)
+                .key("memory-mode-scope")
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .wrap()
+                .w_full(),
+        )
+        .child(options)
+        .child(
+            text("Incognito drafts are kept in memory only and any saved copy is removed. Server chat history is separate and stays on the server.")
+                .key(MEMORY_MODE_NOTE_KEY)
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .wrap()
+                .w_full(),
+        )
 }
 
 fn connection_badge(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
@@ -722,6 +955,11 @@ pub fn handle_app_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         tx.focus(MODEL_PICKER_TRIGGER_KEY, true);
         return true;
     }
+    if state.memory_mode_menu_open && ev.key == Key::Escape {
+        state.close_memory_picker();
+        tx.focus(MEMORY_MODE_TRIGGER_KEY, true);
+        return true;
+    }
     false
 }
 
@@ -738,6 +976,7 @@ pub fn view(state: &AppState) -> El {
         .items_center()
         .gap(8.0)
         .child(model_trigger(state, &kit, &tokens))
+        .child(memory_mode_trigger(state, &kit, &tokens))
         .child(connection_badge(state, &kit, &tokens))
         .child(theme_toggle(state, &kit, &tokens));
 
@@ -768,8 +1007,41 @@ pub fn view(state: &AppState) -> El {
         );
     }
 
+    if let Some(pending) = state.memory_mode_pending_for_selected() {
+        root = root.child(
+            text(format!(
+                "Updating memory mode to {}…",
+                memory_mode_label(pending)
+            ))
+            .key(MEMORY_MODE_STATUS_KEY)
+            .role("status")
+            .w_full()
+            .min_w(0.0)
+            .font(kit.ty.caption())
+            .color(kit.c.text_muted)
+            .truncate(),
+        );
+    }
+
+    if let Some(error) = state.memory_mode_error() {
+        root = root.child(
+            text(error.to_owned())
+                .key(MEMORY_MODE_ERROR_KEY)
+                .role("status")
+                .w_full()
+                .min_w(0.0)
+                .font(kit.ty.caption())
+                .color(kit.c.danger.fg)
+                .wrap(),
+        );
+    }
+
     if state.model_picker_open {
         root = root.child(model_picker_panel(state, &kit, &tokens));
+    }
+
+    if state.memory_mode_menu_open {
+        root = root.child(memory_mode_panel(state, &kit, &tokens));
     }
 
     root

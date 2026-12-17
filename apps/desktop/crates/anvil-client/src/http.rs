@@ -20,7 +20,8 @@ use crate::error::{ClientError, EndpointError, HttpError, SchemaError, Transport
 use crate::protocol::api::{
     CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
     ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
-    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest, UpdateThreadRequest,
+    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
+    UpdateThreadMemoryModeRequest, UpdateThreadRequest,
 };
 use crate::protocol::memory::Project;
 
@@ -214,6 +215,18 @@ impl Client {
         request: &UpdateThreadRequest,
     ) -> Result<ThreadSummary, ClientError> {
         let path = thread_path(thread_id, None)?;
+        let body = encode_json("PATCH", &path, request)?;
+        let envelope: ThreadEnvelope = self.send_json("PATCH", &path, &path, Some(&body))?;
+        Ok(envelope.thread)
+    }
+
+    /// `PATCH /api/threads/:id/memory-mode` with the exact wire memory mode.
+    pub fn update_thread_memory_mode(
+        &self,
+        thread_id: &str,
+        request: &UpdateThreadMemoryModeRequest,
+    ) -> Result<ThreadSummary, ClientError> {
+        let path = thread_path(thread_id, Some("/memory-mode"))?;
         let body = encode_json("PATCH", &path, request)?;
         let envelope: ThreadEnvelope = self.send_json("PATCH", &path, &path, Some(&body))?;
         Ok(envelope.thread)

@@ -7,7 +7,7 @@ use anvil_client::protocol::api::{
     CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
     ModelCatalog, NullableField, ParentTurnId, ResolveToolApprovalRequest, RevertThreadRequest,
     StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, TurnStatus,
-    UpdateProjectRequest, UpdateThreadRequest,
+    UpdateProjectRequest, UpdateThreadMemoryModeRequest, UpdateThreadRequest,
 };
 use anvil_client::protocol::events::{SourceRecord, ToolApprovalDecision};
 use anvil_client::protocol::flags::PartialExperimentFlags;
@@ -109,6 +109,7 @@ pub struct SubmitIntent {
     pub model_id: String,
     pub verify: bool,
     pub incognito: bool,
+    pub memory_mode: ThreadMemoryMode,
     pub parent_turn_id: ParentTurnId,
 }
 
@@ -239,6 +240,14 @@ pub struct ProjectDeleteTarget {
 pub struct ThreadProjectTarget {
     pub thread_id: String,
     pub project_id: Option<String>,
+}
+
+/// In-flight memory-mode change through `PATCH /api/threads/:id/memory-mode`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryModeTarget {
+    pub thread_id: String,
+    pub mode: ThreadMemoryMode,
+    pub order: u64,
 }
 
 /// Stage of an in-flight send request.
@@ -487,6 +496,12 @@ pub struct AppState {
     pub thread_orders: HashMap<String, u64>,
     /// Server memory mode and its ordering per draft scope key.
     pub thread_memory_modes: HashMap<String, (ThreadMemoryMode, u64)>,
+    /// Top-bar memory mode picker visibility.
+    pub memory_mode_menu_open: bool,
+    /// Local memory mode choices for not-yet-created new-chat scopes.
+    pub new_chat_memory_modes: HashMap<String, ThreadMemoryMode>,
+    /// Latest scoped memory-mode failure per thread ID.
+    pub memory_mode_errors: HashMap<String, String>,
     /// Thread scopes whose selected snapshot metadata has not resolved yet (fail closed).
     pub unresolved_thread_scopes: HashSet<String>,
     pub send_errors: HashMap<String, ScopedDiagnostic>,
@@ -544,6 +559,9 @@ pub struct AppState {
     pub pending_project_updates: HashMap<RequestId, ProjectUpdateTarget>,
     pub pending_project_deletes: HashMap<RequestId, ProjectDeleteTarget>,
     pub pending_thread_projects: HashMap<RequestId, ThreadProjectTarget>,
+    pub pending_memory_modes: HashMap<RequestId, MemoryModeTarget>,
+    /// Latest desired mode for a thread while an earlier mode request is still in flight.
+    pub queued_memory_modes: HashMap<String, ThreadMemoryMode>,
     pub project_editor: Option<ProjectEditor>,
     pub project_action_error: Option<String>,
     pub thread_project_menu_open: Option<String>,
@@ -613,6 +631,9 @@ impl Default for AppState {
             thread_list_watermark: 0,
             thread_orders: HashMap::new(),
             thread_memory_modes: HashMap::new(),
+            memory_mode_menu_open: false,
+            new_chat_memory_modes: HashMap::new(),
+            memory_mode_errors: HashMap::new(),
             unresolved_thread_scopes: HashSet::new(),
             send_errors: HashMap::new(),
             stop_errors: HashMap::new(),
@@ -658,6 +679,8 @@ impl Default for AppState {
             pending_project_updates: HashMap::new(),
             pending_project_deletes: HashMap::new(),
             pending_thread_projects: HashMap::new(),
+            pending_memory_modes: HashMap::new(),
+            queued_memory_modes: HashMap::new(),
             project_editor: None,
             project_action_error: None,
             thread_project_menu_open: None,
@@ -732,11 +755,7 @@ fn build_start_turn_request_from(send: &ActiveSend) -> StartTurnRequest {
 fn build_create_thread_request(intent: &SubmitIntent) -> CreateThreadRequest {
     CreateThreadRequest {
         title: None,
-        memory_mode: Some(if intent.incognito {
-            ThreadMemoryMode::Incognito
-        } else {
-            ThreadMemoryMode::Full
-        }),
+        memory_mode: Some(intent.memory_mode),
         project_id: match &intent.project_id {
             Some(project_id) => NullableField::Value(project_id.clone()),
             None => NullableField::Null,
@@ -1785,6 +1804,165 @@ impl AppState {
         }
     }
 
+    /// Mode currently shown for the active scope: server-acknowledged metadata for an existing
+    /// thread, or the local choice for a transient new-chat scope. Explicit local incognito
+    /// protection always reads as incognito.
+    pub fn active_memory_mode(&self) -> ThreadMemoryMode {
+        if let Some(thread_id) = self.selected_thread_id.as_deref() {
+            let scope = self.thread_scope_key(thread_id);
+            if self.effective_incognito_scope(&scope) {
+                return ThreadMemoryMode::Incognito;
+            }
+            if let Some((mode, _)) = self.thread_memory_modes.get(&scope) {
+                return *mode;
+            }
+            if let Some(snapshot) = self
+                .selected_snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.thread.id == thread_id)
+            {
+                return snapshot.thread.memory_mode;
+            }
+            if let Some(thread) = self
+                .threads
+                .as_ref()
+                .and_then(|threads| threads.iter().find(|thread| thread.id == thread_id))
+            {
+                return thread.memory_mode;
+            }
+            ThreadMemoryMode::Full
+        } else {
+            let scope = self.draft_key();
+            self.new_chat_memory_modes.get(&scope).copied().unwrap_or(
+                if self.local_incognito_scopes.contains(&scope) {
+                    ThreadMemoryMode::Incognito
+                } else {
+                    ThreadMemoryMode::Full
+                },
+            )
+        }
+    }
+
+    /// Latest memory-mode rejection for the selected thread, if any.
+    pub fn memory_mode_error(&self) -> Option<&str> {
+        let thread_id = self.selected_thread_id.as_deref()?;
+        self.memory_mode_errors.get(thread_id).map(String::as_str)
+    }
+
+    /// Latest requested mode still awaiting acknowledgement for the selected thread.
+    pub fn memory_mode_pending_for_selected(&self) -> Option<ThreadMemoryMode> {
+        let thread_id = self.selected_thread_id.as_deref()?;
+        self.queued_memory_modes
+            .get(thread_id)
+            .copied()
+            .or_else(|| {
+                self.pending_memory_modes
+                    .values()
+                    .filter(|target| target.thread_id == thread_id)
+                    .max_by_key(|target| target.order)
+                    .map(|target| target.mode)
+            })
+    }
+
+    /// True while a memory-mode change for `thread_id` awaits the server reply.
+    pub fn memory_mode_in_flight_for(&self, thread_id: &str) -> bool {
+        self.pending_memory_modes
+            .values()
+            .any(|target| target.thread_id == thread_id)
+    }
+
+    /// Toggles the top-bar memory mode picker, closing the model picker while opening.
+    pub fn toggle_memory_picker(&mut self) {
+        let opening = !self.memory_mode_menu_open;
+        self.memory_mode_menu_open = opening;
+        if opening {
+            self.close_model_picker();
+        }
+    }
+
+    /// Closes the top-bar memory mode picker without changing any mode.
+    pub fn close_memory_picker(&mut self) {
+        self.memory_mode_menu_open = false;
+    }
+
+    /// Selects a memory mode for the active new chat immediately or requests an acknowledged
+    /// change for the selected existing thread through `PATCH /api/threads/:id/memory-mode`.
+    /// Rejections never mutate the mode label, summary, snapshot or draft persistence scope.
+    pub fn select_memory_mode(&mut self, mode: ThreadMemoryMode) -> bool {
+        let Some(thread_id) = self.selected_thread_id.clone() else {
+            let key = self.draft_key();
+            let previous = self.new_chat_memory_modes.get(&key).copied();
+            let map_changed = if mode == ThreadMemoryMode::Full {
+                previous.is_some() && self.new_chat_memory_modes.remove(&key).is_some()
+            } else if previous == Some(mode) {
+                false
+            } else {
+                self.new_chat_memory_modes.insert(key, mode);
+                true
+            };
+            let incognito_changed = self.set_draft_incognito(mode == ThreadMemoryMode::Incognito);
+            return map_changed || incognito_changed;
+        };
+        if self.removed_thread_ids.contains(&thread_id) || !self.thread_known(&thread_id) {
+            return false;
+        }
+        if let Some(pending_mode) = self
+            .pending_memory_modes
+            .values()
+            .filter(|target| target.thread_id == thread_id)
+            .max_by_key(|target| target.order)
+            .map(|target| target.mode)
+        {
+            if mode == pending_mode {
+                let cleared = self.queued_memory_modes.remove(&thread_id).is_some();
+                return cleared;
+            }
+            if self.queued_memory_modes.get(&thread_id) == Some(&mode) {
+                return false;
+            }
+            self.queued_memory_modes.insert(thread_id.clone(), mode);
+            let _ = self.memory_mode_errors.remove(&thread_id);
+            return true;
+        }
+        if self.active_memory_mode() == mode {
+            return self.memory_mode_errors.remove(&thread_id).is_some();
+        }
+        self.dispatch_memory_mode_request(&thread_id, mode)
+    }
+
+    fn dispatch_memory_mode_request(&mut self, thread_id: &str, mode: ThreadMemoryMode) -> bool {
+        let order = self.next_order();
+        match self.runtime.request_update_thread_memory_mode(
+            thread_id,
+            UpdateThreadMemoryModeRequest { memory_mode: mode },
+        ) {
+            Ok(request_id) => {
+                self.pending_memory_modes.insert(
+                    request_id,
+                    MemoryModeTarget {
+                        thread_id: thread_id.to_owned(),
+                        mode,
+                        order,
+                    },
+                );
+                let _ = self.memory_mode_errors.remove(thread_id);
+                true
+            }
+            Err(error) => {
+                let message = format!(
+                    "Could not change memory mode: {}",
+                    BackendError::from(error).message
+                );
+                let changed = self.memory_mode_errors.get(thread_id) != Some(&message);
+                if changed {
+                    self.memory_mode_errors
+                        .insert(thread_id.to_owned(), message);
+                }
+                changed
+            }
+        }
+    }
+
     /// Current sources for a rendered saved, live or archived turn, ordered by numeric ID.
     ///
     /// Mirrors the timeline's preference: the live turn wins over any snapshot record with the
@@ -2367,6 +2545,11 @@ impl AppState {
                     self.runtime.record_applied();
                     return self.apply_thread_project_reply(request_id, result);
                 }
+                if self.pending_memory_modes.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_memory_mode_reply(request_id, result);
+                }
                 if self.pending_renames.contains_key(&request_id) {
                     self.runtime.take_request(request_id);
                     self.runtime.record_applied();
@@ -2521,6 +2704,7 @@ impl AppState {
                     | Ok(BackendReply::ThreadReverted(_))
                     | Ok(BackendReply::ThreadForked(_))
                     | Ok(BackendReply::ThreadUpdated(_))
+                    | Ok(BackendReply::ThreadMemoryModeUpdated(_))
                     | Ok(BackendReply::ThreadDeleted { .. })
                     | Ok(BackendReply::ProjectCreated(_))
                     | Ok(BackendReply::ProjectUpdated(_))
@@ -2820,6 +3004,7 @@ impl AppState {
                 if self.server_incognito_scopes.remove(&old_key) {
                     self.server_incognito_scopes.insert(created_key.clone());
                 }
+                self.new_chat_memory_modes.remove(&old_key);
                 self.refresh_effective_incognito(&old_key);
                 self.refresh_effective_incognito(&created_key);
                 self.unresolved_thread_scopes.remove(&old_key);
@@ -4203,6 +4388,7 @@ impl AppState {
         if old_scope == new_scope {
             return;
         }
+        self.memory_mode_menu_open = false;
         if self.draft.text.is_empty() {
             self.scoped_drafts.remove(&old_scope);
             self.session_draft_scopes.remove(&old_scope);
@@ -4497,6 +4683,7 @@ impl AppState {
             model_id: self.selected_model_request_id(),
             verify: self.verify,
             incognito: self.is_draft_incognito(),
+            memory_mode: self.active_memory_mode(),
             parent_turn_id,
         };
         self.last_submit_intent = Some(intent.clone());
@@ -5081,6 +5268,7 @@ impl AppState {
         let mut changed = false;
         changed |= self.scoped_drafts.remove(&scope).is_some();
         changed |= self.session_draft_scopes.remove(&scope);
+        changed |= self.new_chat_memory_modes.remove(&scope).is_some();
         changed |= self.local_incognito_scopes.remove(&scope);
         changed |= self.server_incognito_scopes.remove(&scope);
         changed |= self.incognito_scopes.remove(&scope);
@@ -5161,6 +5349,67 @@ impl AppState {
 
     fn finish_project_deleted(&mut self, project_id: &str) -> bool {
         self.reconcile_missing_projects(&[project_id.to_owned()])
+    }
+
+    fn apply_memory_mode_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_memory_modes.remove(&request_id) else {
+            return false;
+        };
+        if self.removed_thread_ids.contains(&target.thread_id) {
+            return false;
+        }
+        let scope = self.thread_scope_key(&target.thread_id);
+        let newer_pending = self.queued_memory_modes.contains_key(&target.thread_id);
+        let mut changed = false;
+        match result {
+            Ok(BackendReply::ThreadMemoryModeUpdated(summary))
+                if summary.id == target.thread_id =>
+            {
+                // Apply the acknowledged summary at reply-time metadata order so a concurrent
+                // stale snapshot cannot suppress or overwrite the server-confirmed mode. Only
+                // one mode PATCH per thread is in flight; any newer request is queued above.
+                let order = self.next_order();
+                // An explicit acknowledged switch away from incognito clears any local
+                // protection that originated from the old transient new-chat choice.
+                if summary.memory_mode != ThreadMemoryMode::Incognito
+                    && self.local_incognito_scopes.remove(&scope)
+                {
+                    changed |= self.refresh_effective_incognito(&scope);
+                }
+                changed |= self.apply_thread_summary_update(summary, order);
+                changed |= self.memory_mode_errors.remove(&target.thread_id).is_some();
+                changed |= self.sync_draft_persistence();
+            }
+            Ok(_) => {
+                if !newer_pending {
+                    let message =
+                        "Could not change memory mode: unexpected server response.".to_owned();
+                    if self.memory_mode_errors.get(&target.thread_id) != Some(&message) {
+                        self.memory_mode_errors
+                            .insert(target.thread_id.clone(), message);
+                        changed = true;
+                    }
+                }
+            }
+            Err(error) => {
+                if !newer_pending {
+                    let message = format!("Could not change memory mode: {}", error.message);
+                    if self.memory_mode_errors.get(&target.thread_id) != Some(&message) {
+                        self.memory_mode_errors
+                            .insert(target.thread_id.clone(), message);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(queued_mode) = self.queued_memory_modes.remove(&target.thread_id) {
+            changed |= self.dispatch_memory_mode_request(&target.thread_id, queued_mode);
+        }
+        changed
     }
 
     fn apply_thread_project_reply(
@@ -5271,6 +5520,19 @@ impl AppState {
             self.runtime.take_request(request_id);
             self.runtime.cancel_stream(request_id);
         }
+        let memory_mode_requests: Vec<RequestId> = self
+            .pending_memory_modes
+            .iter()
+            .filter(|(_, target)| target.thread_id == thread_id)
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in memory_mode_requests {
+            self.pending_memory_modes.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        self.queued_memory_modes.remove(thread_id);
+        self.memory_mode_errors.remove(thread_id);
         let interrupts: Vec<RequestId> = self
             .pending_interrupts
             .iter()
@@ -5335,6 +5597,8 @@ impl AppState {
         self.thread_orders.remove(thread_id);
         self.stream_accept_orders.remove(thread_id);
         self.thread_memory_modes.remove(&deleted_scope);
+        self.memory_mode_errors.remove(thread_id);
+        self.new_chat_memory_modes.remove(&deleted_scope);
         self.unresolved_thread_scopes.remove(&deleted_scope);
         self.send_errors.remove(&deleted_scope);
         self.stop_errors.remove(&deleted_scope);
@@ -5803,8 +6067,12 @@ impl AppState {
 
     /// Opens the model picker with an empty search field.
     pub fn toggle_model_picker(&mut self) {
-        self.model_picker_open = !self.model_picker_open;
+        let opening = !self.model_picker_open;
+        self.model_picker_open = opening;
         self.model_filter = rune::TextEdit::default();
+        if opening {
+            self.memory_mode_menu_open = false;
+        }
     }
 
     /// Closes the model picker and clears its search query without changing the selection.
@@ -5917,6 +6185,13 @@ impl AppState {
                     ReconcileKind::Threads,
                 )
             });
+            let memory_modes = self.pending_memory_modes.iter().map(|(&id, target)| {
+                (
+                    id,
+                    self.thread_scope_key(&target.thread_id),
+                    ReconcileKind::ThreadSnapshot(target.thread_id.clone()),
+                )
+            });
             let uncertain: Vec<_> = sends
                 .chain(steers)
                 .chain(readers)
@@ -5924,6 +6199,7 @@ impl AppState {
                 .chain(forks)
                 .chain(renames)
                 .chain(deletes)
+                .chain(memory_modes)
                 .collect();
             for (id, scope, kind) in uncertain {
                 if self.runtime.write_executing(id) {
@@ -5958,6 +6234,10 @@ impl AppState {
         self.pending_project_updates.clear();
         self.pending_project_deletes.clear();
         self.pending_thread_projects.clear();
+        self.pending_memory_modes.clear();
+        self.queued_memory_modes.clear();
+        self.memory_mode_errors.clear();
+        self.memory_mode_menu_open = false;
         self.project_editor = None;
         self.project_action_error = None;
         self.thread_project_menu_open = None;
@@ -6004,6 +6284,8 @@ impl AppState {
             self.thread_list_watermark = 0;
             self.thread_orders.clear();
             self.thread_memory_modes.clear();
+            self.new_chat_memory_modes.clear();
+            self.queued_memory_modes.clear();
             self.unresolved_thread_scopes.clear();
             self.unreconciled_terminal_turns.clear();
             self.removed_thread_ids.clear();

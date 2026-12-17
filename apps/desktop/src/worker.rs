@@ -12,7 +12,8 @@ use std::time::Duration;
 use anvil_client::protocol::api::{
     CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
     ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
-    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest, UpdateThreadRequest,
+    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
+    UpdateThreadMemoryModeRequest, UpdateThreadRequest,
 };
 use anvil_client::protocol::events::TurnEvent;
 use anvil_client::protocol::memory::Project;
@@ -450,6 +451,17 @@ pub trait Transport: Send + Sync + fmt::Debug {
         })
     }
 
+    fn update_thread_memory_mode(
+        &self,
+        _thread_id: &str,
+        _request: &UpdateThreadMemoryModeRequest,
+    ) -> Result<ThreadSummary, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
     fn delete_thread(&self, _thread_id: &str) -> Result<(), ClientError> {
         Err(ClientError::InvalidRequest {
             parameter: "transport",
@@ -581,6 +593,14 @@ impl Transport for HttpTransport {
         self.client.update_thread(thread_id, request)
     }
 
+    fn update_thread_memory_mode(
+        &self,
+        thread_id: &str,
+        request: &UpdateThreadMemoryModeRequest,
+    ) -> Result<ThreadSummary, ClientError> {
+        self.client.update_thread_memory_mode(thread_id, request)
+    }
+
     fn delete_thread(&self, thread_id: &str) -> Result<(), ClientError> {
         self.client.delete_thread(thread_id)
     }
@@ -618,6 +638,7 @@ pub enum BackendReply {
     ThreadReverted(ThreadSnapshot),
     ThreadForked(ThreadSnapshot),
     ThreadUpdated(ThreadSummary),
+    ThreadMemoryModeUpdated(ThreadSummary),
     ThreadDeleted {
         thread_id: String,
     },
@@ -872,6 +893,12 @@ pub enum Command {
         thread_id: String,
         request: UpdateThreadRequest,
     },
+    UpdateThreadMemoryMode {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        thread_id: String,
+        request: UpdateThreadMemoryModeRequest,
+    },
     DeleteThread {
         generation: ConnectionGen,
         request_id: RequestId,
@@ -929,6 +956,7 @@ impl Command {
             | Self::RevertThread { generation, .. }
             | Self::ForkThread { generation, .. }
             | Self::UpdateThread { generation, .. }
+            | Self::UpdateThreadMemoryMode { generation, .. }
             | Self::DeleteThread { generation, .. } => *generation,
         }
     }
@@ -951,6 +979,7 @@ impl Command {
             | Self::RevertThread { request_id, .. }
             | Self::ForkThread { request_id, .. }
             | Self::UpdateThread { request_id, .. }
+            | Self::UpdateThreadMemoryMode { request_id, .. }
             | Self::DeleteThread { request_id, .. } => *request_id,
         }
     }
@@ -1043,6 +1072,12 @@ impl Command {
                     .map_err(BackendError::from),
                 Err(error) => Err(error),
             },
+            Self::UpdateThreadMemoryMode {
+                thread_id, request, ..
+            } => transport
+                .update_thread_memory_mode(thread_id, request)
+                .map(BackendReply::ThreadMemoryModeUpdated)
+                .map_err(BackendError::from),
             Self::DeleteThread { thread_id, .. } => transport
                 .delete_thread(thread_id)
                 .map(|()| BackendReply::ThreadDeleted {
@@ -1270,6 +1305,7 @@ fn worker_loop(
                 | Command::RevertThread { .. }
                 | Command::ForkThread { .. }
                 | Command::UpdateThread { .. }
+                | Command::UpdateThreadMemoryMode { .. }
                 | Command::DeleteThread { .. }
         );
         let retired = || {
@@ -2083,6 +2119,22 @@ impl RuntimeState {
             thread_id,
             request,
         })
+    }
+
+    pub fn request_update_thread_memory_mode(
+        &mut self,
+        thread_id: &str,
+        request: UpdateThreadMemoryModeRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let thread_id = thread_id.to_owned();
+        self.request_with(
+            move |generation, request_id| Command::UpdateThreadMemoryMode {
+                generation,
+                request_id,
+                thread_id,
+                request,
+            },
+        )
     }
 
     pub fn request_delete_thread(&mut self, thread_id: &str) -> Result<RequestId, RuntimeError> {
