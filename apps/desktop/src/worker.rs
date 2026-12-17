@@ -10,8 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anvil_client::protocol::api::{
-    CreateThreadRequest, InterruptTurnRequest, ModelCatalog, ResolveToolApprovalRequest,
-    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary,
+    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, ModelCatalog,
+    ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest, SteerTurnRequest,
+    ThreadSnapshot, ThreadSummary, UpdateThreadRequest,
 };
 use anvil_client::protocol::events::TurnEvent;
 use anvil_client::protocol::memory::Project;
@@ -390,6 +391,46 @@ pub trait Transport: Send + Sync + fmt::Debug {
             reason: "unsupported in transport",
         })
     }
+
+    fn revert_thread(
+        &self,
+        _thread_id: &str,
+        _request: &RevertThreadRequest,
+    ) -> Result<ThreadSnapshot, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn fork_thread(
+        &self,
+        _thread_id: &str,
+        _request: &ForkThreadRequest,
+    ) -> Result<ThreadSnapshot, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn update_thread(
+        &self,
+        _thread_id: &str,
+        _request: &UpdateThreadRequest,
+    ) -> Result<ThreadSummary, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn delete_thread(&self, _thread_id: &str) -> Result<(), ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
 }
 
 /// Production loopback HTTP transport backed by `anvil_client::Client`.
@@ -474,6 +515,34 @@ impl Transport for HttpTransport {
         self.client
             .resolve_tool_approval(thread_id, approval_id, request)
     }
+
+    fn revert_thread(
+        &self,
+        thread_id: &str,
+        request: &RevertThreadRequest,
+    ) -> Result<ThreadSnapshot, ClientError> {
+        self.client.revert_thread(thread_id, request)
+    }
+
+    fn fork_thread(
+        &self,
+        thread_id: &str,
+        request: &ForkThreadRequest,
+    ) -> Result<ThreadSnapshot, ClientError> {
+        self.client.fork_thread(thread_id, request)
+    }
+
+    fn update_thread(
+        &self,
+        thread_id: &str,
+        request: &UpdateThreadRequest,
+    ) -> Result<ThreadSummary, ClientError> {
+        self.client.update_thread(thread_id, request)
+    }
+
+    fn delete_thread(&self, thread_id: &str) -> Result<(), ClientError> {
+        self.client.delete_thread(thread_id)
+    }
 }
 
 /// Typed backend reply payloads.
@@ -499,6 +568,12 @@ pub enum BackendReply {
         thread_id: String,
         approval_id: String,
         resolved: bool,
+    },
+    ThreadReverted(ThreadSnapshot),
+    ThreadForked(ThreadSnapshot),
+    ThreadUpdated(ThreadSummary),
+    ThreadDeleted {
+        thread_id: String,
     },
 }
 
@@ -717,6 +792,60 @@ pub enum Command {
         approval_id: String,
         request: ResolveToolApprovalRequest,
     },
+    RevertThread {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        thread_id: String,
+        request: RevertThreadRequest,
+    },
+    ForkThread {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        thread_id: String,
+        request: ForkThreadRequest,
+    },
+    UpdateThread {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        thread_id: String,
+        request: UpdateThreadRequest,
+    },
+    DeleteThread {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        thread_id: String,
+    },
+}
+
+fn validated_update_title(
+    request: &UpdateThreadRequest,
+) -> Result<UpdateThreadRequest, BackendError> {
+    let Some(raw) = request.title.as_deref() else {
+        return Ok(request.clone());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BackendError::with_kind(
+            "Title must not be empty.",
+            BackendFailureKind::InvalidRequest,
+            None,
+        ));
+    }
+    if trimmed.chars().count() > 160 {
+        return Err(BackendError::with_kind(
+            "Title must be 160 characters or fewer.",
+            BackendFailureKind::InvalidRequest,
+            None,
+        ));
+    }
+    if trimmed == raw {
+        Ok(request.clone())
+    } else {
+        Ok(UpdateThreadRequest {
+            title: Some(trimmed.to_owned()),
+            ..request.clone()
+        })
+    }
 }
 
 impl Command {
@@ -731,7 +860,11 @@ impl Command {
             | Self::OpenTurn { generation, .. }
             | Self::OpenSteer { generation, .. }
             | Self::InterruptTurn { generation, .. }
-            | Self::ResolveToolApproval { generation, .. } => *generation,
+            | Self::ResolveToolApproval { generation, .. }
+            | Self::RevertThread { generation, .. }
+            | Self::ForkThread { generation, .. }
+            | Self::UpdateThread { generation, .. }
+            | Self::DeleteThread { generation, .. } => *generation,
         }
     }
 
@@ -746,7 +879,11 @@ impl Command {
             | Self::OpenTurn { request_id, .. }
             | Self::OpenSteer { request_id, .. }
             | Self::InterruptTurn { request_id, .. }
-            | Self::ResolveToolApproval { request_id, .. } => *request_id,
+            | Self::ResolveToolApproval { request_id, .. }
+            | Self::RevertThread { request_id, .. }
+            | Self::ForkThread { request_id, .. }
+            | Self::UpdateThread { request_id, .. }
+            | Self::DeleteThread { request_id, .. } => *request_id,
         }
     }
 
@@ -797,6 +934,33 @@ impl Command {
                     thread_id: thread_id.clone(),
                     approval_id: approval_id.clone(),
                     resolved,
+                })
+                .map_err(BackendError::from),
+            Self::RevertThread {
+                thread_id, request, ..
+            } => transport
+                .revert_thread(thread_id, request)
+                .map(BackendReply::ThreadReverted)
+                .map_err(BackendError::from),
+            Self::ForkThread {
+                thread_id, request, ..
+            } => transport
+                .fork_thread(thread_id, request)
+                .map(BackendReply::ThreadForked)
+                .map_err(BackendError::from),
+            Self::UpdateThread {
+                thread_id, request, ..
+            } => match validated_update_title(request) {
+                Ok(request) => transport
+                    .update_thread(thread_id, &request)
+                    .map(BackendReply::ThreadUpdated)
+                    .map_err(BackendError::from),
+                Err(error) => Err(error),
+            },
+            Self::DeleteThread { thread_id, .. } => transport
+                .delete_thread(thread_id)
+                .map(|()| BackendReply::ThreadDeleted {
+                    thread_id: thread_id.clone(),
                 })
                 .map_err(BackendError::from),
             Self::OpenTurn { .. } | Self::OpenSteer { .. } => {
@@ -1011,7 +1175,13 @@ fn worker_loop(
         let command_generation = command.generation();
         let is_write = matches!(
             command,
-            Command::CreateThread { .. } | Command::OpenTurn { .. } | Command::OpenSteer { .. }
+            Command::CreateThread { .. }
+                | Command::OpenTurn { .. }
+                | Command::OpenSteer { .. }
+                | Command::RevertThread { .. }
+                | Command::ForkThread { .. }
+                | Command::UpdateThread { .. }
+                | Command::DeleteThread { .. }
         );
         let retired = || {
             generation
@@ -1750,6 +1920,57 @@ impl RuntimeState {
         })
     }
 
+    pub fn request_revert_thread(
+        &mut self,
+        thread_id: &str,
+        request: RevertThreadRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let thread_id = thread_id.to_owned();
+        self.request_with(move |generation, request_id| Command::RevertThread {
+            generation,
+            request_id,
+            thread_id,
+            request,
+        })
+    }
+
+    pub fn request_fork_thread(
+        &mut self,
+        thread_id: &str,
+        request: ForkThreadRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let thread_id = thread_id.to_owned();
+        self.request_with(move |generation, request_id| Command::ForkThread {
+            generation,
+            request_id,
+            thread_id,
+            request,
+        })
+    }
+
+    pub fn request_update_thread(
+        &mut self,
+        thread_id: &str,
+        request: UpdateThreadRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let thread_id = thread_id.to_owned();
+        self.request_with(move |generation, request_id| Command::UpdateThread {
+            generation,
+            request_id,
+            thread_id,
+            request,
+        })
+    }
+
+    pub fn request_delete_thread(&mut self, thread_id: &str) -> Result<RequestId, RuntimeError> {
+        let thread_id = thread_id.to_owned();
+        self.request_with(move |generation, request_id| Command::DeleteThread {
+            generation,
+            request_id,
+            thread_id,
+        })
+    }
+
     fn request_with(
         &mut self,
         build: impl FnOnce(ConnectionGen, RequestId) -> Command,
@@ -1792,6 +2013,10 @@ impl RuntimeState {
 
     pub(crate) fn record_stream_sequence(&mut self, thread_id: String, seq: StreamSeq) {
         self.stream_sequences.insert(thread_id, seq);
+    }
+
+    pub(crate) fn remove_stream_sequence(&mut self, thread_id: &str) {
+        self.stream_sequences.remove(thread_id);
     }
 
     pub(crate) fn record_applied(&mut self) {
