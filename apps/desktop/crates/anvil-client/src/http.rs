@@ -18,8 +18,9 @@ use ureq::http::Uri;
 
 use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
 use crate::protocol::api::{
-    CreateThreadRequest, InterruptTurnRequest, ModelCatalog, ResolveToolApprovalRequest,
-    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateThreadRequest,
+    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, ModelCatalog,
+    ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest, SteerTurnRequest,
+    ThreadSnapshot, ThreadSummary, UpdateThreadRequest,
 };
 use crate::protocol::memory::Project;
 
@@ -163,6 +164,65 @@ impl Client {
         let path = thread_path(thread_id, None)?;
         let _: DeletedEnvelope = self.send_json("DELETE", &path, &path, None)?;
         Ok(())
+    }
+
+    /// `POST /api/threads/:id/revert` with `toTurnId` (`null` reverts to an empty root).
+    pub fn revert_thread(
+        &self,
+        thread_id: &str,
+        request: &RevertThreadRequest,
+    ) -> Result<ThreadSnapshot, ClientError> {
+        let path = thread_path(thread_id, Some("/revert"))?;
+        if request.to_turn_id.as_deref() == Some("") {
+            return Err(ClientError::InvalidRequest {
+                parameter: "toTurnId",
+                reason: "must not be empty",
+            });
+        }
+        let body = encode_json("POST", &path, request)?;
+        self.send_json("POST", &path, &path, Some(&body))
+    }
+
+    /// `POST /api/threads/:id/fork` with `fromTurnId` (`null` forks an empty root) and an
+    /// optional title trimmed and validated like the Zod schema.
+    pub fn fork_thread(
+        &self,
+        thread_id: &str,
+        request: &ForkThreadRequest,
+    ) -> Result<ThreadSnapshot, ClientError> {
+        let path = thread_path(thread_id, Some("/fork"))?;
+        if request.from_turn_id.as_deref() == Some("") {
+            return Err(ClientError::InvalidRequest {
+                parameter: "fromTurnId",
+                reason: "must not be empty",
+            });
+        }
+        let title = match request.title.as_deref() {
+            Some(title) => {
+                let trimmed = title.trim();
+                let length = trimmed.chars().count();
+                if length == 0 {
+                    return Err(ClientError::InvalidRequest {
+                        parameter: "title",
+                        reason: "must not be blank",
+                    });
+                }
+                if length > 160 {
+                    return Err(ClientError::InvalidRequest {
+                        parameter: "title",
+                        reason: "must not exceed 160 characters",
+                    });
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let normalized = ForkThreadRequest {
+            from_turn_id: request.from_turn_id.clone(),
+            title,
+        };
+        let body = encode_json("POST", &path, &normalized)?;
+        self.send_json("POST", &path, &path, Some(&body))
     }
 
     /// `POST /api/threads/:id/turns`, returning immediately after HTTP 200 headers.
