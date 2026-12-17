@@ -16,6 +16,7 @@ pub const MEMORY_MODE_MENU_KEY: &str = "memory-mode-menu";
 pub const MEMORY_MODE_NOTE_KEY: &str = "memory-mode-note";
 pub const MEMORY_MODE_STATUS_KEY: &str = "memory-mode-status";
 pub const MEMORY_MODE_ERROR_KEY: &str = "memory-mode-error";
+pub const MEMORY_INSPECTOR_TRIGGER_KEY: &str = "memory-inspector-trigger";
 
 pub fn memory_mode_option_key(mode: ThreadMemoryMode) -> String {
     let wire = match mode {
@@ -345,6 +346,61 @@ fn memory_mode_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El 
         .child(
             text(label)
                 .key("memory-mode-trigger-label")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+}
+
+fn memory_inspector_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let count = state.active_memory_count_for_current_scope();
+    let open = state.memory_inspector.open;
+    let (visible, accessible) = match count {
+        Some(count) => (
+            format!("Memory · {count}"),
+            format!(
+                "Open memory inspector: {count} saved {}",
+                if count == 1 { "fact" } else { "facts" }
+            ),
+        ),
+        None => ("Memory".to_owned(), "Open memory inspector".to_owned()),
+    };
+    let state_label = if open { "open" } else { "closed" };
+    el().key(MEMORY_INSPECTOR_TRIGGER_KEY)
+        .role("button")
+        .label(accessible.clone())
+        .description(format!("{accessible}; inspector {state_label}"))
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .shrink_by(0.0)
+        .px(10.0)
+        .py(6.0)
+        .radius(kit.radius.md)
+        .fill(if open {
+            tokens.accent
+        } else {
+            kit.c.bg_button_neutral
+        })
+        .border(1.0, kit.c.border_strong)
+        .expanded(open)
+        .on_press(|state: &mut AppState, tx: &mut Tx| {
+            let ring = tx.by_keys();
+            if state.memory_inspector.open {
+                if let Some((scope, key)) = state.dismiss_memory_inspector() {
+                    tx.focus_in(scope, key, ring);
+                }
+            } else {
+                state.open_memory_inspector(
+                    Some("topbar".to_owned()),
+                    Some(MEMORY_INSPECTOR_TRIGGER_KEY.to_owned()),
+                );
+            }
+        })
+        .child(
+            text(visible)
+                .key("memory-inspector-trigger-label")
                 .font(kit.ty.small_medium)
                 .color(kit.c.text_base)
                 .truncate(),
@@ -976,6 +1032,7 @@ pub fn view(state: &AppState) -> El {
         .items_center()
         .gap(8.0)
         .child(model_trigger(state, &kit, &tokens))
+        .child(memory_inspector_trigger(state, &kit, &tokens))
         .child(memory_mode_trigger(state, &kit, &tokens))
         .child(connection_badge(state, &kit, &tokens))
         .child(theme_toggle(state, &kit, &tokens));

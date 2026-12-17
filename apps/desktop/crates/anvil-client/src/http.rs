@@ -19,8 +19,8 @@ use ureq::http::Uri;
 use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
 use crate::protocol::api::{
     CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
-    ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
-    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
+    MemoryInspectorSnapshot, ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest,
+    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
     UpdateThreadMemoryModeRequest, UpdateThreadRequest,
 };
 use crate::protocol::memory::Project;
@@ -182,6 +182,32 @@ impl Client {
         let path = project_path(project_id)?;
         let _: DeletedEnvelope = self.send_json("DELETE", &path, &path, None)?;
         Ok(())
+    }
+
+    /// `GET /api/memory` with explicit global (`?projectId=global`) or percent-encoded
+    /// project scope. `wait=1` is sent only when `wait_for_extraction` is requested.
+    pub fn get_memory_snapshot(
+        &self,
+        project_id: Option<&str>,
+        wait_for_extraction: bool,
+    ) -> Result<MemoryInspectorSnapshot, ClientError> {
+        let display_path = "/api/memory";
+        let project_value = match project_id {
+            Some("") => {
+                return Err(ClientError::InvalidRequest {
+                    parameter: "projectId",
+                    reason: "must not be empty",
+                });
+            }
+            Some(id) => id,
+            None => "global",
+        };
+        let path = if wait_for_extraction {
+            with_query(display_path, &[("projectId", project_value), ("wait", "1")])
+        } else {
+            with_query(display_path, &[("projectId", project_value)])
+        };
+        self.send_json("GET", &path, display_path, None)
     }
 
     /// `GET /api/threads`

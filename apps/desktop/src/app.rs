@@ -5,9 +5,9 @@ use anvil_client::Health;
 use anvil_client::dag::latest_leaf_in_subtree;
 use anvil_client::protocol::api::{
     CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
-    ModelCatalog, NullableField, ParentTurnId, ResolveToolApprovalRequest, RevertThreadRequest,
-    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, TurnStatus,
-    UpdateProjectRequest, UpdateThreadMemoryModeRequest, UpdateThreadRequest,
+    MemoryInspectorSnapshot, ModelCatalog, NullableField, ParentTurnId, ResolveToolApprovalRequest,
+    RevertThreadRequest, StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary,
+    TurnStatus, UpdateProjectRequest, UpdateThreadMemoryModeRequest, UpdateThreadRequest,
 };
 use anvil_client::protocol::events::{SourceRecord, ToolApprovalDecision};
 use anvil_client::protocol::flags::PartialExperimentFlags;
@@ -248,6 +248,69 @@ pub struct MemoryModeTarget {
     pub thread_id: String,
     pub mode: ThreadMemoryMode,
     pub order: u64,
+}
+
+/// In-flight scoped memory snapshot request, guarded by scope and request generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemorySnapshotTarget {
+    pub scope_key: String,
+    pub generation: u64,
+}
+
+/// Read-only memory inspector state: scoped snapshot, load status, highlight and focus trigger.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryInspectorUi {
+    pub open: bool,
+    pub snapshot: Option<MemoryInspectorSnapshot>,
+    pub loaded_scope_key: Option<String>,
+    pub status: LoadState,
+    pub status_scope_key: Option<String>,
+    pub request_generation: u64,
+    pub highlighted_memory_id: Option<String>,
+    pub inspected_turn_id: Option<String>,
+    pub trigger_scope: Option<String>,
+    pub trigger_key: Option<String>,
+}
+
+impl Default for MemoryInspectorUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            snapshot: None,
+            loaded_scope_key: None,
+            status: LoadState::Idle,
+            status_scope_key: None,
+            request_generation: 0,
+            highlighted_memory_id: None,
+            inspected_turn_id: None,
+            trigger_scope: None,
+            trigger_key: None,
+        }
+    }
+}
+
+impl MemoryInspectorUi {
+    /// Ready inspector state for deterministic scenes and focused tests.
+    pub fn ready(
+        scope_key: impl Into<String>,
+        snapshot: MemoryInspectorSnapshot,
+        highlighted_memory_id: Option<String>,
+        inspected_turn_id: Option<String>,
+    ) -> Self {
+        let scope_key = scope_key.into();
+        Self {
+            open: true,
+            snapshot: Some(snapshot),
+            loaded_scope_key: Some(scope_key.clone()),
+            status: LoadState::Ready,
+            status_scope_key: Some(scope_key),
+            request_generation: 1,
+            highlighted_memory_id,
+            inspected_turn_id,
+            trigger_scope: None,
+            trigger_key: None,
+        }
+    }
 }
 
 /// Stage of an in-flight send request.
@@ -562,6 +625,10 @@ pub struct AppState {
     pub pending_memory_modes: HashMap<RequestId, MemoryModeTarget>,
     /// Latest desired mode for a thread while an earlier mode request is still in flight.
     pub queued_memory_modes: HashMap<String, ThreadMemoryMode>,
+    /// Scoped read-only memory inspector state.
+    pub memory_inspector: MemoryInspectorUi,
+    /// In-flight scoped memory snapshot reads, guarded by scope and generation.
+    pub pending_memory_snapshots: HashMap<RequestId, MemorySnapshotTarget>,
     pub project_editor: Option<ProjectEditor>,
     pub project_action_error: Option<String>,
     pub thread_project_menu_open: Option<String>,
@@ -681,6 +748,8 @@ impl Default for AppState {
             pending_thread_projects: HashMap::new(),
             pending_memory_modes: HashMap::new(),
             queued_memory_modes: HashMap::new(),
+            memory_inspector: MemoryInspectorUi::default(),
+            pending_memory_snapshots: HashMap::new(),
             project_editor: None,
             project_action_error: None,
             thread_project_menu_open: None,
@@ -1963,6 +2032,232 @@ impl AppState {
         }
     }
 
+    /// Stable scope identity for memory queries: explicit global or a project ID.
+    pub fn memory_scope_key(&self) -> String {
+        match &self.selected_project_id {
+            Some(project_id) => format!("project:{project_id}"),
+            None => "global".to_owned(),
+        }
+    }
+
+    /// Snapshot only when it belongs to the currently selected memory scope.
+    pub fn memory_snapshot_for_current_scope(&self) -> Option<&MemoryInspectorSnapshot> {
+        let scope_key = self.memory_scope_key();
+        if self.memory_inspector.loaded_scope_key.as_deref() != Some(scope_key.as_str()) {
+            return None;
+        }
+        self.memory_inspector.snapshot.as_ref()
+    }
+
+    /// Load status only when it belongs to the currently selected memory scope.
+    pub fn memory_status_for_current_scope(&self) -> LoadState {
+        let scope_key = self.memory_scope_key();
+        if self.memory_inspector.status_scope_key.as_deref() == Some(scope_key.as_str()) {
+            self.memory_inspector.status.clone()
+        } else {
+            LoadState::Idle
+        }
+    }
+
+    /// Active (non-superseded, non-expired) saved facts for the current memory scope.
+    pub fn active_memory_count_for_current_scope(&self) -> Option<usize> {
+        self.memory_snapshot_for_current_scope().map(|snapshot| {
+            snapshot
+                .facts
+                .iter()
+                .filter(|fact| fact.valid_to.is_none() && fact.superseded_by_id.is_none())
+                .count()
+        })
+    }
+
+    /// Opens the read-only memory inspector, loading the current scope when it is not ready.
+    pub fn open_memory_inspector(
+        &mut self,
+        trigger_scope: Option<String>,
+        trigger_key: Option<String>,
+    ) -> bool {
+        let mut changed = !self.memory_inspector.open;
+        self.memory_inspector.open = true;
+        if self.memory_inspector.trigger_scope != trigger_scope {
+            self.memory_inspector.trigger_scope = trigger_scope;
+            changed = true;
+        }
+        if self.memory_inspector.trigger_key != trigger_key {
+            self.memory_inspector.trigger_key = trigger_key;
+            changed = true;
+        }
+        changed |= self.maybe_load_memory_snapshot(false);
+        changed
+    }
+
+    /// Toggles the memory inspector from the top-bar control.
+    pub fn toggle_memory_inspector(&mut self, trigger_scope: String, trigger_key: String) -> bool {
+        if self.memory_inspector.open {
+            let was_open = self.memory_inspector.open;
+            let _ = self.dismiss_memory_inspector();
+            was_open
+        } else {
+            self.open_memory_inspector(Some(trigger_scope), Some(trigger_key))
+        }
+    }
+
+    /// Opens the inspector from a turn's applied-memory pill, highlighting the cited record.
+    pub fn inspect_memory_citation(
+        &mut self,
+        memory_id: &str,
+        turn_id: &str,
+        trigger_scope: String,
+        trigger_key: String,
+    ) -> bool {
+        let mut changed = false;
+        if self.memory_inspector.highlighted_memory_id.as_deref() != Some(memory_id) {
+            self.memory_inspector.highlighted_memory_id = Some(memory_id.to_owned());
+            changed = true;
+        }
+        if self.memory_inspector.inspected_turn_id.as_deref() != Some(turn_id) {
+            self.memory_inspector.inspected_turn_id = Some(turn_id.to_owned());
+            changed = true;
+        }
+        changed |= self.open_memory_inspector(Some(trigger_scope), Some(trigger_key));
+        changed
+    }
+
+    /// Dismisses the inspector, clearing transient highlight/turn and returning the focus trigger.
+    pub fn dismiss_memory_inspector(&mut self) -> Option<(String, String)> {
+        self.memory_inspector.open = false;
+        self.memory_inspector.highlighted_memory_id = None;
+        self.memory_inspector.inspected_turn_id = None;
+        match (
+            self.memory_inspector.trigger_scope.take(),
+            self.memory_inspector.trigger_key.take(),
+        ) {
+            (Some(scope), Some(key)) => Some((scope, key)),
+            _ => None,
+        }
+    }
+
+    /// Reloads the current scope. `wait_for_extraction` is used only by explicit refreshes.
+    pub fn refresh_memory_snapshot(&mut self, wait_for_extraction: bool) -> bool {
+        self.dispatch_memory_snapshot(wait_for_extraction)
+    }
+
+    fn maybe_load_memory_snapshot(&mut self, wait_for_extraction: bool) -> bool {
+        let scope_key = self.memory_scope_key();
+        if self.memory_inspector.status_scope_key.as_deref() == Some(scope_key.as_str()) {
+            match self.memory_inspector.status {
+                LoadState::Loading => return false,
+                LoadState::Ready
+                    if self.memory_inspector.loaded_scope_key.as_deref()
+                        == Some(scope_key.as_str())
+                        && self.memory_inspector.snapshot.is_some() =>
+                {
+                    return false;
+                }
+                LoadState::Idle | LoadState::Ready | LoadState::Failed(_) => {}
+            }
+        }
+        self.dispatch_memory_snapshot(wait_for_extraction)
+    }
+
+    fn dispatch_memory_snapshot(&mut self, wait_for_extraction: bool) -> bool {
+        let scope_key = self.memory_scope_key();
+        self.memory_inspector.request_generation =
+            self.memory_inspector.request_generation.wrapping_add(1);
+        let generation = self.memory_inspector.request_generation;
+        let mut changed = self.memory_inspector.status != LoadState::Loading
+            || self.memory_inspector.status_scope_key.as_deref() != Some(scope_key.as_str());
+        self.memory_inspector.status = LoadState::Loading;
+        self.memory_inspector.status_scope_key = Some(scope_key.clone());
+        let project_id = self.selected_project_id.clone();
+        match self
+            .runtime
+            .request_memory_snapshot(project_id.as_deref(), wait_for_extraction)
+        {
+            Ok(request_id) => {
+                self.pending_memory_snapshots.insert(
+                    request_id,
+                    MemorySnapshotTarget {
+                        scope_key,
+                        generation,
+                    },
+                );
+            }
+            Err(error) => {
+                self.memory_inspector.status = LoadState::Failed(BackendError::from(error));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Clears scope-bound data and requests a fresh snapshot when the inspector stays open.
+    fn memory_scope_changed(&mut self) -> bool {
+        let mut changed = false;
+        if self.memory_inspector.snapshot.take().is_some() {
+            changed = true;
+        }
+        if self.memory_inspector.loaded_scope_key.take().is_some() {
+            changed = true;
+        }
+        if self.memory_inspector.status_scope_key.take().is_some() {
+            changed = true;
+        }
+        if self.memory_inspector.status != LoadState::Idle {
+            self.memory_inspector.status = LoadState::Idle;
+            changed = true;
+        }
+        if self.memory_inspector.highlighted_memory_id.take().is_some() {
+            changed = true;
+        }
+        if self.memory_inspector.inspected_turn_id.take().is_some() {
+            changed = true;
+        }
+        self.memory_inspector.request_generation =
+            self.memory_inspector.request_generation.wrapping_add(1);
+        if self.memory_inspector.open {
+            changed |= self.dispatch_memory_snapshot(false);
+        }
+        changed
+    }
+
+    fn apply_memory_snapshot_reply(
+        &mut self,
+        target: MemorySnapshotTarget,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let current_scope = self.memory_scope_key();
+        if target.scope_key != current_scope
+            || target.generation != self.memory_inspector.request_generation
+            || self.memory_inspector.status_scope_key.as_deref() != Some(current_scope.as_str())
+        {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::MemorySnapshot(snapshot)) => {
+                let changed = self.memory_inspector.status != LoadState::Ready
+                    || self.memory_inspector.snapshot.as_ref() != Some(&snapshot)
+                    || self.memory_inspector.loaded_scope_key.as_deref()
+                        != Some(current_scope.as_str());
+                self.memory_inspector.snapshot = Some(snapshot);
+                self.memory_inspector.loaded_scope_key = Some(current_scope.clone());
+                self.memory_inspector.status = LoadState::Ready;
+                self.memory_inspector.status_scope_key = Some(current_scope);
+                changed
+            }
+            Ok(_) => {
+                let error = BackendError::new("Could not load memory: unexpected server response.");
+                let changed = self.memory_inspector.status != LoadState::Failed(error.clone());
+                self.memory_inspector.status = LoadState::Failed(error);
+                changed
+            }
+            Err(error) => {
+                let changed = self.memory_inspector.status != LoadState::Failed(error.clone());
+                self.memory_inspector.status = LoadState::Failed(error);
+                changed
+            }
+        }
+    }
+
     /// Current sources for a rendered saved, live or archived turn, ordered by numeric ID.
     ///
     /// Mirrors the timeline's preference: the live turn wins over any snapshot record with the
@@ -2550,6 +2845,11 @@ impl AppState {
                     self.runtime.record_applied();
                     return self.apply_memory_mode_reply(request_id, result);
                 }
+                if let Some(target) = self.pending_memory_snapshots.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_memory_snapshot_reply(target, result);
+                }
                 if self.pending_renames.contains_key(&request_id) {
                     self.runtime.take_request(request_id);
                     self.runtime.record_applied();
@@ -2706,6 +3006,7 @@ impl AppState {
                     | Ok(BackendReply::ThreadUpdated(_))
                     | Ok(BackendReply::ThreadMemoryModeUpdated(_))
                     | Ok(BackendReply::ThreadDeleted { .. })
+                    | Ok(BackendReply::MemorySnapshot(_))
                     | Ok(BackendReply::ProjectCreated(_))
                     | Ok(BackendReply::ProjectUpdated(_))
                     | Ok(BackendReply::ProjectDeleted { .. }) => false,
@@ -5950,9 +6251,13 @@ impl AppState {
     pub fn select_project(&mut self, project_id: Option<String>) -> bool {
         let old_scope = self.draft_key();
         self.navigation_seq = self.navigation_seq.wrapping_add(1);
-        let mut changed = self.selected_project_id != project_id;
+        let project_changed = self.selected_project_id != project_id;
+        let mut changed = project_changed;
         self.selected_project_id = project_id;
         changed |= self.cancel_branch_parent();
+        if project_changed {
+            changed |= self.memory_scope_changed();
+        }
         if changed {
             let new_scope = self.draft_key();
             self.transition_scope(old_scope, new_scope);
@@ -6009,6 +6314,8 @@ impl AppState {
         }
         self.selected_thread_id = Some(thread_id.to_owned());
         self.thread_selection_seq = self.thread_selection_seq.wrapping_add(1);
+        self.memory_inspector.inspected_turn_id = None;
+        self.memory_inspector.highlighted_memory_id = None;
         let _ = self.cancel_branch_parent();
         let destination_scope = self.thread_scope_key(thread_id);
         let _ = self.branch_errors.remove(&destination_scope);
@@ -6237,6 +6544,15 @@ impl AppState {
         self.pending_memory_modes.clear();
         self.queued_memory_modes.clear();
         self.memory_mode_errors.clear();
+        self.pending_memory_snapshots.clear();
+        self.memory_inspector.snapshot = None;
+        self.memory_inspector.loaded_scope_key = None;
+        self.memory_inspector.status = LoadState::Idle;
+        self.memory_inspector.status_scope_key = None;
+        self.memory_inspector.highlighted_memory_id = None;
+        self.memory_inspector.inspected_turn_id = None;
+        self.memory_inspector.request_generation =
+            self.memory_inspector.request_generation.wrapping_add(1);
         self.memory_mode_menu_open = false;
         self.project_editor = None;
         self.project_action_error = None;
@@ -6319,6 +6635,9 @@ impl AppState {
         }
         self.sync_turn_thread_flags();
         changed |= self.sync_visible_diagnostics();
+        if self.memory_inspector.open {
+            let _ = self.dispatch_memory_snapshot(false);
+        }
         let _ = changed;
         Ok(generation)
     }
@@ -6439,6 +6758,10 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 fn workspace_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+    let tokens = AnvilKit::tokens(state.dark);
+    let kit = AnvilKit::kit(state.dark);
+    let (window_width, _) = cx.window_size();
+    let drawer_width = if window_width < 900.0 { 216.0 } else { 304.0 };
     let main = crate::views::timeline::view(state, cx)
         .grow(1.0)
         .shrink()
@@ -6449,6 +6772,17 @@ fn workspace_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .shrink()
         .min_h(0.0)
         .min_w(0.0);
+    let mut body = row()
+        .key("workspace-body")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(workspace);
+    if let Some(drawer) = crate::views::memory::view(state, &kit, &tokens, drawer_width) {
+        body = body.child(drawer);
+    }
     col()
         .key("workspace-root")
         .w_full()
@@ -6456,7 +6790,7 @@ fn workspace_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .child(crate::views::topbar::view(state))
-        .child(workspace)
+        .child(body)
 }
 
 fn shell_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
@@ -6702,6 +7036,9 @@ pub fn poll_math_changes(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
 /// Closes the model picker or sources drawer on Escape when focus is outside their surfaces.
 pub fn handle_key(state: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if crate::views::sources::handle_sources_escape(state, ev, tx) {
+        return true;
+    }
+    if crate::views::memory::handle_memory_escape(state, ev, tx) {
         return true;
     }
     if crate::views::topbar::handle_app_key(state, ev, tx) {

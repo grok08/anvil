@@ -751,6 +751,15 @@ pub fn view(
         );
     }
 
+    if let Some(citations) = crate::views::memory::turn_citations_view(
+        &turn.thread_id,
+        &turn.id,
+        &turn.memory_citations,
+        kit,
+    ) {
+        turn_col = turn_col.child(citations);
+    }
+
     if let Some(drawer) =
         crate::views::sources::view_for_turn(&turn.thread_id, &turn.id, &turn.sources, kit, tokens)
     {
@@ -1186,6 +1195,15 @@ pub fn live_view(
                 );
             }
         }
+    }
+
+    if let Some(citations) = crate::views::memory::turn_citations_view(
+        &live.thread_id,
+        &live.turn_id,
+        &live.memory_citations,
+        kit,
+    ) {
+        turn_col = turn_col.child(citations);
     }
 
     if let Some(drawer) = crate::views::sources::view_for_turn(

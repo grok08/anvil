@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use anvil_client::protocol::api::{
     CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
-    ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
-    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
+    MemoryInspectorSnapshot, ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest,
+    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
     UpdateThreadMemoryModeRequest, UpdateThreadRequest,
 };
 use anvil_client::protocol::events::TurnEvent;
@@ -468,6 +468,17 @@ pub trait Transport: Send + Sync + fmt::Debug {
             reason: "unsupported in transport",
         })
     }
+
+    fn get_memory_snapshot(
+        &self,
+        _project_id: Option<&str>,
+        _wait_for_extraction: bool,
+    ) -> Result<MemoryInspectorSnapshot, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
 }
 
 /// Production loopback HTTP transport backed by `anvil_client::Client`.
@@ -604,6 +615,15 @@ impl Transport for HttpTransport {
     fn delete_thread(&self, thread_id: &str) -> Result<(), ClientError> {
         self.client.delete_thread(thread_id)
     }
+
+    fn get_memory_snapshot(
+        &self,
+        project_id: Option<&str>,
+        wait_for_extraction: bool,
+    ) -> Result<MemoryInspectorSnapshot, ClientError> {
+        self.client
+            .get_memory_snapshot(project_id, wait_for_extraction)
+    }
 }
 
 /// Typed backend reply payloads.
@@ -642,6 +662,7 @@ pub enum BackendReply {
     ThreadDeleted {
         thread_id: String,
     },
+    MemorySnapshot(MemoryInspectorSnapshot),
 }
 
 /// Structured category attached to a backend or worker failure.
@@ -904,6 +925,12 @@ pub enum Command {
         request_id: RequestId,
         thread_id: String,
     },
+    MemorySnapshot {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        project_id: Option<String>,
+        wait_for_extraction: bool,
+    },
 }
 
 fn validated_update_title(
@@ -957,7 +984,8 @@ impl Command {
             | Self::ForkThread { generation, .. }
             | Self::UpdateThread { generation, .. }
             | Self::UpdateThreadMemoryMode { generation, .. }
-            | Self::DeleteThread { generation, .. } => *generation,
+            | Self::DeleteThread { generation, .. }
+            | Self::MemorySnapshot { generation, .. } => *generation,
         }
     }
 
@@ -980,7 +1008,8 @@ impl Command {
             | Self::ForkThread { request_id, .. }
             | Self::UpdateThread { request_id, .. }
             | Self::UpdateThreadMemoryMode { request_id, .. }
-            | Self::DeleteThread { request_id, .. } => *request_id,
+            | Self::DeleteThread { request_id, .. }
+            | Self::MemorySnapshot { request_id, .. } => *request_id,
         }
     }
 
@@ -1083,6 +1112,14 @@ impl Command {
                 .map(|()| BackendReply::ThreadDeleted {
                     thread_id: thread_id.clone(),
                 })
+                .map_err(BackendError::from),
+            Self::MemorySnapshot {
+                project_id,
+                wait_for_extraction,
+                ..
+            } => transport
+                .get_memory_snapshot(project_id.as_deref(), *wait_for_extraction)
+                .map(BackendReply::MemorySnapshot)
                 .map_err(BackendError::from),
             Self::OpenTurn { .. } | Self::OpenSteer { .. } => {
                 unreachable!("streaming opens are dispatched by worker_loop")
@@ -2143,6 +2180,20 @@ impl RuntimeState {
             generation,
             request_id,
             thread_id,
+        })
+    }
+
+    pub fn request_memory_snapshot(
+        &mut self,
+        project_id: Option<&str>,
+        wait_for_extraction: bool,
+    ) -> Result<RequestId, RuntimeError> {
+        let project_id = project_id.map(str::to_owned);
+        self.request_with(move |generation, request_id| Command::MemorySnapshot {
+            generation,
+            request_id,
+            project_id,
+            wait_for_extraction,
         })
     }
 

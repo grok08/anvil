@@ -1,22 +1,25 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anvil_client::protocol::api::{
-    ModelCatalog, ParentTurnId, ThreadSnapshot, ThreadSummary, TurnItemContent, TurnItemRecord,
-    TurnRecord, TurnStatus,
+    MemoryInspectorSnapshot, ModelCatalog, ParentTurnId, ThreadSnapshot, ThreadSummary,
+    TurnItemContent, TurnItemRecord, TurnRecord, TurnStatus,
 };
 use anvil_client::protocol::events::{
     AgentMessageDeltaEvent, ItemDisplayRole, ItemEnvelope, ItemStartedEvent, SourceKind,
     SourceRecord, TokenUsage, TurnEvent, TurnItemKind,
 };
-use anvil_client::protocol::memory::{Project, ThreadMemoryMode};
+use anvil_client::protocol::memory::{
+    Conciseness, EpisodicSummaryMeta, ExpertiseLevel, FactBucket, MemoryBucket, MemoryCitation,
+    Project, StylePreferences, TemporalFact, ThreadMemoryMode, UnitSystem, UserProfile,
+};
 use anvil_client::protocol::models::{
     ModelCalibration, ModelCapabilities, ModelProfile, ModelSelection, ModelTier, VerbosityBias,
 };
 
 use crate::app::{
-    AppState, ConnectionStatus, LoadState, ProjectEditor, ProjectEditorMode, SceneMode,
-    ScopedDiagnostic, SourcesUiState,
+    AppState, ConnectionStatus, LoadState, MemoryInspectorUi, ProjectEditor, ProjectEditorMode,
+    SceneMode, ScopedDiagnostic, SourcesUiState,
 };
 use crate::turn::TurnState;
 use crate::views::sidebar::{LocalDate, draft_key_for};
@@ -1917,6 +1920,175 @@ pub fn memory_mode(state: &mut AppState) {
     state.draft.replace_text(draft_text);
 }
 
+/// Deterministic memory inspector scene: a project-scoped saved conversation whose latest turn
+/// applied all four memory buckets, an earlier saved turn without memory citations, and an open
+/// inspector with profile, facts, episodic summaries and a highlighted cited fact. Makes zero
+/// network requests and preserves `state.math` and `state.runtime`.
+pub fn memory(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let anvil = sidebar_project("project-1", "Anvil");
+    let recall = sidebar_project("project-2", "Recall");
+    let thread = sidebar_thread(
+        "thread-memory-inspector",
+        "Applied memory review",
+        Some("project-1"),
+        Some("turn-memory-cited"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let uncited = timeline_turn(
+        "turn-memory-uncited",
+        "thread-memory-inspector",
+        None,
+        "What was saved earlier in this project?",
+        "Earlier answer without any applied memory citations.",
+    );
+    let mut cited = timeline_turn(
+        "turn-memory-cited",
+        "thread-memory-inspector",
+        Some("turn-memory-uncited"),
+        "Which memories were applied to this answer?",
+        "The answer applied a saved fact, a general memory, a past conversation summary and profile instructions.",
+    );
+    cited.memory_citations = vec![
+        MemoryCitation {
+            memory_id: "fact-editor".to_owned(),
+            bucket: MemoryBucket::SavedMemory,
+            summary: "Primary code editor is Zed.".to_owned(),
+            confidence: 0.96,
+        },
+        MemoryCitation {
+            memory_id: "fact-units".to_owned(),
+            bucket: MemoryBucket::GeneralMemory,
+            summary: "Prefers metric units for distances.".to_owned(),
+            confidence: 0.9,
+        },
+        MemoryCitation {
+            memory_id: "epi_sources".to_owned(),
+            bucket: MemoryBucket::PastConversation,
+            summary: "Earlier session compared citation drawers.".to_owned(),
+            confidence: 0.84,
+        },
+        MemoryCitation {
+            memory_id: "profile:tone".to_owned(),
+            bucket: MemoryBucket::CustomInstructions,
+            summary: "Lead with code and keep answers concise.".to_owned(),
+            confidence: 0.99,
+        },
+    ];
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![uncited, cited],
+        active_path_turn_ids: vec![
+            "turn-memory-uncited".to_owned(),
+            "turn-memory-cited".to_owned(),
+        ],
+    };
+    let inspector_snapshot = MemoryInspectorSnapshot {
+        project_id: Some("project-1".to_owned()),
+        profile: UserProfile {
+            user_id: "local".to_owned(),
+            custom_instructions: "Lead with code and keep answers concise.".to_owned(),
+            expertise_map: BTreeMap::from([
+                ("rust".to_owned(), ExpertiseLevel::Expert),
+                ("typescript".to_owned(), ExpertiseLevel::Intermediate),
+            ]),
+            style_preferences: StylePreferences {
+                conciseness: Conciseness::Terse,
+                code_first: true,
+                tone: "direct".to_owned(),
+                units: UnitSystem::Metric,
+            },
+            updated_at: "2026-12-16T09:30:00.000Z".to_owned(),
+        },
+        facts: vec![
+            TemporalFact {
+                id: "fact-editor".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                bucket: FactBucket::SavedMemory,
+                entity: "primary_editor".to_owned(),
+                statement: "Primary code editor is Zed.".to_owned(),
+                confidence: 0.96,
+                valid_from: "2026-12-10T09:00:00.000Z".to_owned(),
+                valid_to: None,
+                superseded_by_id: None,
+                source_turn_id: Some("turn-memory-uncited".to_owned()),
+                pinned: true,
+            },
+            TemporalFact {
+                id: "fact-units".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: None,
+                bucket: FactBucket::GeneralMemory,
+                entity: "units".to_owned(),
+                statement: "Prefers metric units for distances.".to_owned(),
+                confidence: 0.9,
+                valid_from: "2026-12-11T09:00:00.000Z".to_owned(),
+                valid_to: None,
+                superseded_by_id: None,
+                source_turn_id: None,
+                pinned: false,
+            },
+            TemporalFact {
+                id: "fact-old-editor".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                bucket: FactBucket::SavedMemory,
+                entity: "primary_editor".to_owned(),
+                statement: "Primary code editor was VS Code.".to_owned(),
+                confidence: 0.6,
+                valid_from: "2026-12-01T09:00:00.000Z".to_owned(),
+                valid_to: Some("2026-12-10T09:00:00.000Z".to_owned()),
+                superseded_by_id: Some("fact-editor".to_owned()),
+                source_turn_id: None,
+                pinned: false,
+            },
+        ],
+        episodes: vec![EpisodicSummaryMeta {
+            id: "epi_sources".to_owned(),
+            user_id: "local".to_owned(),
+            project_id: Some("project-1".to_owned()),
+            thread_id: "thread-memory-uncited".to_owned(),
+            topic_tags: vec!["citations".to_owned(), "sources".to_owned()],
+            summary: "Earlier session compared citation drawers and source highlights.".to_owned(),
+            created_at: "2026-12-15T12:00:00.000Z".to_owned(),
+        }],
+        feedback: Vec::new(),
+    };
+    let scope_key = "project:project-1".to_owned();
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![anvil, recall]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some("thread-memory-inspector".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        memory_inspector: MemoryInspectorUi::ready(
+            scope_key,
+            inspector_snapshot,
+            Some("fact-editor".to_owned()),
+            Some("turn-memory-cited".to_owned()),
+        ),
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -1940,4 +2112,5 @@ pub const SCENES: &[SceneEntry] = &[
     ("threads", threads),
     ("projects", projects),
     ("memory-mode", memory_mode),
+    ("memory", memory),
 ];
