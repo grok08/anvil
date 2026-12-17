@@ -83,6 +83,51 @@ struct PendingCompletion {
     error: Option<TurnError>,
 }
 
+/// Scoped expand/collapse UI state for one live turn's work section.
+///
+/// This is presentation-only state and deliberately lives beside the live turn rather than in
+/// protocol/global data. `auto_collapse_applied` records the one-time completion collapse so a
+/// later user re-expansion is never overridden by later unrelated updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkPanelState {
+    /// Explicit user choice; `None` follows the lifecycle default (open while active).
+    pub user_open: Option<bool>,
+    /// True once the single terminal completion auto-collapse was applied.
+    pub auto_collapse_applied: bool,
+}
+
+impl WorkPanelState {
+    /// Current open state for a live turn with `terminal` completion state.
+    pub fn is_open(&self, terminal: bool) -> bool {
+        match self.user_open {
+            Some(open) => open,
+            None => !terminal && !self.auto_collapse_applied,
+        }
+    }
+
+    /// Flips the user's visible toggle and returns the new open state.
+    pub fn toggle(&mut self, terminal: bool) -> bool {
+        let next = !self.is_open(terminal);
+        self.user_open = Some(next);
+        next
+    }
+
+    /// Sets an explicit open state (used by seeded deterministic scenes and user toggles).
+    pub fn set_open(&mut self, open: bool) {
+        self.user_open = Some(open);
+    }
+
+    /// Auto-collapses once when the turn first becomes terminal.
+    pub fn collapse_on_completion(&mut self) -> bool {
+        if self.auto_collapse_applied {
+            return false;
+        }
+        self.auto_collapse_applied = true;
+        self.user_open = Some(false);
+        true
+    }
+}
+
 /// Accepted user prompt waiting for its first server event to bind a turn ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingTurn {
@@ -122,6 +167,8 @@ pub struct LiveTurn {
     approval_index: HashMap<String, usize>,
     pub resolving_approvals: BTreeSet<String>,
     pub approval_errors: BTreeMap<String, ApprovalFailure>,
+    /// Scoped work-section expansion UI state (presentation-only, not protocol data).
+    pub work_panel: WorkPanelState,
     final_status_applied: bool,
     /// The reader failed locally without a server completion.
     pub(crate) stream_failed: bool,
@@ -157,6 +204,7 @@ impl LiveTurn {
             approval_index: HashMap::new(),
             resolving_approvals: BTreeSet::new(),
             approval_errors: BTreeMap::new(),
+            work_panel: WorkPanelState::default(),
             final_status_applied: false,
             stream_failed: false,
             pending_completion: None,
@@ -255,6 +303,27 @@ impl LiveTurn {
         self.resolving_approvals.remove(approval_id)
     }
 
+    /// True once the live turn has reached its terminal status (completion received or stream failed).
+    pub fn work_panel_terminal(&self) -> bool {
+        self.status != TurnStatus::Running || self.final_status_applied
+    }
+
+    /// Current open state of this live turn's work section.
+    pub fn work_panel_open(&self) -> bool {
+        self.work_panel.is_open(self.work_panel_terminal())
+    }
+
+    /// Flips the work section toggle for this live turn and returns the new open state.
+    pub fn toggle_work_panel(&mut self) -> bool {
+        let terminal = self.work_panel_terminal();
+        self.work_panel.toggle(terminal)
+    }
+
+    /// Sets an explicit work section open state for this live turn.
+    pub fn set_work_panel_open(&mut self, open: bool) {
+        self.work_panel.set_open(open);
+    }
+
     /// True once a terminal completion event was accepted, even while prose is still draining.
     pub fn completion_received(&self) -> bool {
         self.pending_completion.is_some() || self.final_status_applied
@@ -341,6 +410,7 @@ impl LiveTurn {
         self.usage = pending.usage;
         self.error = pending.error;
         self.final_status_applied = true;
+        self.work_panel.collapse_on_completion();
         self.pending_approvals.clear();
         self.approval_index.clear();
         self.resolving_approvals.clear();
@@ -602,6 +672,31 @@ impl TurnState {
     /// All live turns keyed by thread ID.
     pub fn turns(&self) -> &BTreeMap<String, LiveTurn> {
         &self.turns
+    }
+
+    /// Finds a mutable live turn for one thread/turn pair.
+    pub fn live_turn_mut(&mut self, thread_id: &str, turn_id: &str) -> Option<&mut LiveTurn> {
+        self.turns
+            .get_mut(thread_id)
+            .filter(|live| live.turn_id == turn_id)
+    }
+
+    /// Toggles the work section for the live turn matching `thread_id` and `turn_id`.
+    pub fn toggle_work_panel(&mut self, thread_id: &str, turn_id: &str) -> bool {
+        if let Some(live) = self.live_turn_mut(thread_id, turn_id) {
+            live.toggle_work_panel();
+            return true;
+        }
+        false
+    }
+
+    /// Sets an explicit work section open state for the live turn matching `thread_id`/`turn_id`.
+    pub fn set_work_panel_open(&mut self, thread_id: &str, turn_id: &str, open: bool) -> bool {
+        if let Some(live) = self.live_turn_mut(thread_id, turn_id) {
+            live.set_work_panel_open(open);
+            return true;
+        }
+        false
     }
 
     /// True when the thread has at least one unresolved approval request.
