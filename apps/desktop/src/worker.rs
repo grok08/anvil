@@ -208,6 +208,73 @@ impl Clock for FakeClock {
     }
 }
 
+/// Platform seam for opening validated external HTTP(S) links.
+///
+/// The desktop never shells out for citation destinations or unknown schemes; callers must
+/// validate the URL before invoking an opener, and tests inject [`RecordingOpener`] so no OS
+/// browser is launched.
+pub trait ExternalOpener: Send + Sync + fmt::Debug {
+    fn open_url(&self, url: &str) -> Result<(), String>;
+}
+
+/// Production browser opener backed by Windows' URL protocol handler.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemOpener;
+
+impl ExternalOpener for SystemOpener {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", url])
+                .spawn()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = url;
+            Err("external opener is unavailable on this platform".to_owned())
+        }
+    }
+}
+
+/// Test opener that records every validated URL without launching an OS process.
+#[derive(Clone, Debug, Default)]
+pub struct RecordingOpener {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingOpener {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub fn count(&self) -> usize {
+        self.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
+}
+
+impl ExternalOpener for RecordingOpener {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(url.to_owned());
+        Ok(())
+    }
+}
+
 /// Owned, movable byte stream for an accepted turn response.
 pub struct TurnStream {
     reader: Box<dyn Read + Send>,
@@ -1295,6 +1362,7 @@ pub struct RuntimeState {
     scheduled: Vec<ScheduledEntry>,
     next_schedule_id: u64,
     applied_messages: u64,
+    opener: Arc<dyn ExternalOpener>,
 }
 
 impl fmt::Debug for RuntimeState {
@@ -1331,6 +1399,7 @@ impl Default for RuntimeState {
             scheduled: Vec::new(),
             next_schedule_id: 0,
             applied_messages: 0,
+            opener: Arc::new(SystemOpener),
         }
     }
 }
@@ -1356,6 +1425,7 @@ impl Clone for RuntimeState {
             scheduled: self.scheduled.clone(),
             next_schedule_id: self.next_schedule_id,
             applied_messages: self.applied_messages,
+            opener: Arc::clone(&self.opener),
         }
     }
 }
@@ -1404,6 +1474,19 @@ impl RuntimeState {
 
     pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
         self.clock = clock;
+    }
+
+    pub fn with_opener(mut self, opener: Arc<dyn ExternalOpener>) -> Self {
+        self.opener = opener;
+        self
+    }
+
+    pub fn set_opener(&mut self, opener: Arc<dyn ExternalOpener>) {
+        self.opener = opener;
+    }
+
+    pub fn open_external_url(&self, url: &str) -> Result<(), String> {
+        self.opener.open_url(url)
     }
 
     pub fn set_transport(&mut self, transport: Arc<dyn Transport>) {
