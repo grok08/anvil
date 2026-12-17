@@ -10,13 +10,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anvil_client::protocol::api::{
-    CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
-    MemoryInspectorSnapshot, ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest,
-    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
-    UpdateThreadMemoryModeRequest, UpdateThreadRequest,
+    CreateProjectRequest, CreateTemporalFactRequest, CreateThreadRequest, ForkThreadRequest,
+    InterruptTurnRequest, MemoryInspectorSnapshot, ModelCatalog, ResolveToolApprovalRequest,
+    RevertThreadRequest, StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary,
+    UpdateProjectRequest, UpdateTemporalFactRequest, UpdateThreadMemoryModeRequest,
+    UpdateThreadRequest, UpdateUserProfileRequest,
 };
 use anvil_client::protocol::events::TurnEvent;
-use anvil_client::protocol::memory::Project;
+use anvil_client::protocol::memory::{Project, TemporalFact, UserProfile};
 use anvil_client::{AcceptedTurnStream, Client, ClientError, Health};
 use rune::Waker;
 
@@ -479,6 +480,44 @@ pub trait Transport: Send + Sync + fmt::Debug {
             reason: "unsupported in transport",
         })
     }
+
+    fn update_user_profile(
+        &self,
+        _request: &UpdateUserProfileRequest,
+    ) -> Result<UserProfile, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn create_temporal_fact(
+        &self,
+        _request: &CreateTemporalFactRequest,
+    ) -> Result<TemporalFact, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn update_temporal_fact(
+        &self,
+        _fact_id: &str,
+        _request: &UpdateTemporalFactRequest,
+    ) -> Result<TemporalFact, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn delete_temporal_fact(&self, _fact_id: &str) -> Result<(), ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
 }
 
 /// Production loopback HTTP transport backed by `anvil_client::Client`.
@@ -624,6 +663,32 @@ impl Transport for HttpTransport {
         self.client
             .get_memory_snapshot(project_id, wait_for_extraction)
     }
+
+    fn update_user_profile(
+        &self,
+        request: &UpdateUserProfileRequest,
+    ) -> Result<UserProfile, ClientError> {
+        self.client.update_user_profile(request)
+    }
+
+    fn create_temporal_fact(
+        &self,
+        request: &CreateTemporalFactRequest,
+    ) -> Result<TemporalFact, ClientError> {
+        self.client.create_temporal_fact(request)
+    }
+
+    fn update_temporal_fact(
+        &self,
+        fact_id: &str,
+        request: &UpdateTemporalFactRequest,
+    ) -> Result<TemporalFact, ClientError> {
+        self.client.update_temporal_fact(fact_id, request)
+    }
+
+    fn delete_temporal_fact(&self, fact_id: &str) -> Result<(), ClientError> {
+        self.client.delete_temporal_fact(fact_id)
+    }
 }
 
 /// Typed backend reply payloads.
@@ -663,6 +728,12 @@ pub enum BackendReply {
         thread_id: String,
     },
     MemorySnapshot(MemoryInspectorSnapshot),
+    UserProfileUpdated(UserProfile),
+    TemporalFactCreated(TemporalFact),
+    TemporalFactUpdated(TemporalFact),
+    TemporalFactDeleted {
+        fact_id: String,
+    },
 }
 
 /// Structured category attached to a backend or worker failure.
@@ -931,6 +1002,27 @@ pub enum Command {
         project_id: Option<String>,
         wait_for_extraction: bool,
     },
+    UpdateUserProfile {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        request: UpdateUserProfileRequest,
+    },
+    CreateTemporalFact {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        request: CreateTemporalFactRequest,
+    },
+    UpdateTemporalFact {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        fact_id: String,
+        request: UpdateTemporalFactRequest,
+    },
+    DeleteTemporalFact {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        fact_id: String,
+    },
 }
 
 fn validated_update_title(
@@ -985,7 +1077,11 @@ impl Command {
             | Self::UpdateThread { generation, .. }
             | Self::UpdateThreadMemoryMode { generation, .. }
             | Self::DeleteThread { generation, .. }
-            | Self::MemorySnapshot { generation, .. } => *generation,
+            | Self::MemorySnapshot { generation, .. }
+            | Self::UpdateUserProfile { generation, .. }
+            | Self::CreateTemporalFact { generation, .. }
+            | Self::UpdateTemporalFact { generation, .. }
+            | Self::DeleteTemporalFact { generation, .. } => *generation,
         }
     }
 
@@ -1009,7 +1105,11 @@ impl Command {
             | Self::UpdateThread { request_id, .. }
             | Self::UpdateThreadMemoryMode { request_id, .. }
             | Self::DeleteThread { request_id, .. }
-            | Self::MemorySnapshot { request_id, .. } => *request_id,
+            | Self::MemorySnapshot { request_id, .. }
+            | Self::UpdateUserProfile { request_id, .. }
+            | Self::CreateTemporalFact { request_id, .. }
+            | Self::UpdateTemporalFact { request_id, .. }
+            | Self::DeleteTemporalFact { request_id, .. } => *request_id,
         }
     }
 
@@ -1120,6 +1220,26 @@ impl Command {
             } => transport
                 .get_memory_snapshot(project_id.as_deref(), *wait_for_extraction)
                 .map(BackendReply::MemorySnapshot)
+                .map_err(BackendError::from),
+            Self::UpdateUserProfile { request, .. } => transport
+                .update_user_profile(request)
+                .map(BackendReply::UserProfileUpdated)
+                .map_err(BackendError::from),
+            Self::CreateTemporalFact { request, .. } => transport
+                .create_temporal_fact(request)
+                .map(BackendReply::TemporalFactCreated)
+                .map_err(BackendError::from),
+            Self::UpdateTemporalFact {
+                fact_id, request, ..
+            } => transport
+                .update_temporal_fact(fact_id, request)
+                .map(BackendReply::TemporalFactUpdated)
+                .map_err(BackendError::from),
+            Self::DeleteTemporalFact { fact_id, .. } => transport
+                .delete_temporal_fact(fact_id)
+                .map(|()| BackendReply::TemporalFactDeleted {
+                    fact_id: fact_id.clone(),
+                })
                 .map_err(BackendError::from),
             Self::OpenTurn { .. } | Self::OpenSteer { .. } => {
                 unreachable!("streaming opens are dispatched by worker_loop")
@@ -1344,6 +1464,10 @@ fn worker_loop(
                 | Command::UpdateThread { .. }
                 | Command::UpdateThreadMemoryMode { .. }
                 | Command::DeleteThread { .. }
+                | Command::UpdateUserProfile { .. }
+                | Command::CreateTemporalFact { .. }
+                | Command::UpdateTemporalFact { .. }
+                | Command::DeleteTemporalFact { .. }
         );
         let retired = || {
             generation
@@ -2194,6 +2318,54 @@ impl RuntimeState {
             request_id,
             project_id,
             wait_for_extraction,
+        })
+    }
+
+    pub fn request_update_user_profile(
+        &mut self,
+        request: UpdateUserProfileRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        self.request_with(move |generation, request_id| Command::UpdateUserProfile {
+            generation,
+            request_id,
+            request,
+        })
+    }
+
+    pub fn request_create_temporal_fact(
+        &mut self,
+        request: CreateTemporalFactRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        self.request_with(move |generation, request_id| Command::CreateTemporalFact {
+            generation,
+            request_id,
+            request,
+        })
+    }
+
+    pub fn request_update_temporal_fact(
+        &mut self,
+        fact_id: &str,
+        request: UpdateTemporalFactRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let fact_id = fact_id.to_owned();
+        self.request_with(move |generation, request_id| Command::UpdateTemporalFact {
+            generation,
+            request_id,
+            fact_id,
+            request,
+        })
+    }
+
+    pub fn request_delete_temporal_fact(
+        &mut self,
+        fact_id: &str,
+    ) -> Result<RequestId, RuntimeError> {
+        let fact_id = fact_id.to_owned();
+        self.request_with(move |generation, request_id| Command::DeleteTemporalFact {
+            generation,
+            request_id,
+            fact_id,
         })
     }
 

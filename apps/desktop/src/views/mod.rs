@@ -1,5 +1,6 @@
 pub mod answer;
 pub mod composer;
+pub mod facts;
 pub mod markdown;
 pub mod memory;
 pub mod probe;

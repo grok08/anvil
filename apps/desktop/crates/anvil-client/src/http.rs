@@ -18,12 +18,13 @@ use ureq::http::Uri;
 
 use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
 use crate::protocol::api::{
-    CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
-    MemoryInspectorSnapshot, ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest,
-    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
-    UpdateThreadMemoryModeRequest, UpdateThreadRequest,
+    CreateProjectRequest, CreateTemporalFactRequest, CreateThreadRequest, ForkThreadRequest,
+    InterruptTurnRequest, MemoryInspectorSnapshot, ModelCatalog, NullableField,
+    ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest, SteerTurnRequest,
+    ThreadSnapshot, ThreadSummary, UpdateProjectRequest, UpdateTemporalFactRequest,
+    UpdateThreadMemoryModeRequest, UpdateThreadRequest, UpdateUserProfileRequest,
 };
-use crate::protocol::memory::Project;
+use crate::protocol::memory::{Project, TemporalFact, UserProfile};
 
 /// Maximum accepted success response body size.
 pub const MAX_RESPONSE_BODY_BYTES: u64 = 8 * 1024 * 1024;
@@ -208,6 +209,97 @@ impl Client {
             with_query(display_path, &[("projectId", project_value)])
         };
         self.send_json("GET", &path, display_path, None)
+    }
+
+    /// `PUT /api/memory/profile` with a partial profile patch. Read-only profile fields
+    /// (`userId`, `updatedAt`) are never part of the request type.
+    pub fn update_user_profile(
+        &self,
+        request: &UpdateUserProfileRequest,
+    ) -> Result<UserProfile, ClientError> {
+        let custom_instructions = request
+            .custom_instructions
+            .as_deref()
+            .map(normalize_profile_instructions)
+            .transpose()?;
+        let normalized = UpdateUserProfileRequest {
+            custom_instructions,
+            expertise_map: request.expertise_map.clone(),
+            style_preferences: request.style_preferences.clone(),
+        };
+        let path = "/api/memory/profile";
+        let body = encode_json("PUT", path, &normalized)?;
+        let envelope: ProfileEnvelope = self.send_json("PUT", path, path, Some(&body))?;
+        Ok(envelope.profile)
+    }
+
+    /// `POST /api/memory/facts` with trimmed entity/statement and explicit project context.
+    pub fn create_temporal_fact(
+        &self,
+        request: &CreateTemporalFactRequest,
+    ) -> Result<TemporalFact, ClientError> {
+        let entity = normalize_fact_entity(&request.entity)?;
+        let statement = normalize_fact_statement(&request.statement)?;
+        validate_fact_confidence(request.confidence)?;
+        if matches!(&request.project_id, NullableField::Value(project_id) if project_id.is_empty())
+        {
+            return Err(ClientError::InvalidRequest {
+                parameter: "projectId",
+                reason: "must not be empty",
+            });
+        }
+        let normalized = CreateTemporalFactRequest {
+            bucket: request.bucket,
+            project_id: request.project_id.clone(),
+            entity,
+            statement,
+            confidence: request.confidence,
+            pinned: request.pinned,
+        };
+        let path = "/api/memory/facts";
+        let body = encode_json("POST", path, &normalized)?;
+        let envelope: FactEnvelope = self.send_json("POST", path, path, Some(&body))?;
+        Ok(envelope.fact)
+    }
+
+    /// `PATCH /api/memory/facts/:id` with only supplied mutable fields. Read-only fields
+    /// (`id`, `userId`, `validFrom`, `validTo`, `supersededById`, `sourceTurnId`) are never
+    /// part of the request type.
+    pub fn update_temporal_fact(
+        &self,
+        fact_id: &str,
+        request: &UpdateTemporalFactRequest,
+    ) -> Result<TemporalFact, ClientError> {
+        let path = fact_path(fact_id)?;
+        if let Some(confidence) = request.confidence {
+            validate_fact_confidence(confidence)?;
+        }
+        let normalized = UpdateTemporalFactRequest {
+            bucket: request.bucket,
+            entity: request
+                .entity
+                .as_deref()
+                .map(normalize_fact_entity)
+                .transpose()?,
+            statement: request
+                .statement
+                .as_deref()
+                .map(normalize_fact_statement)
+                .transpose()?,
+            confidence: request.confidence,
+            pinned: request.pinned,
+            archived: request.archived,
+        };
+        let body = encode_json("PATCH", &path, &normalized)?;
+        let envelope: FactEnvelope = self.send_json("PATCH", &path, &path, Some(&body))?;
+        Ok(envelope.fact)
+    }
+
+    /// `DELETE /api/memory/facts/:id` for a confirmed fact deletion.
+    pub fn delete_temporal_fact(&self, fact_id: &str) -> Result<(), ClientError> {
+        let path = fact_path(fact_id)?;
+        let _: DeletedEnvelope = self.send_json("DELETE", &path, &path, None)?;
+        Ok(())
     }
 
     /// `GET /api/threads`
@@ -490,6 +582,12 @@ impl Client {
                 .header("Accept", "application/json")
                 .header("Content-Type", "application/json")
                 .send(body.unwrap_or_default()),
+            "PUT" => self
+                .agent
+                .put(&url)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .send(body.unwrap_or_default()),
             "PATCH" => self
                 .agent
                 .patch(&url)
@@ -525,6 +623,16 @@ struct ProjectsEnvelope {
 #[derive(Deserialize)]
 struct ProjectEnvelope {
     project: Project,
+}
+
+#[derive(Deserialize)]
+struct ProfileEnvelope {
+    profile: UserProfile,
+}
+
+#[derive(Deserialize)]
+struct FactEnvelope {
+    fact: TemporalFact,
 }
 
 #[derive(Deserialize)]
@@ -672,6 +780,75 @@ fn normalize_project_instructions(raw: &str) -> Result<String, ClientError> {
         });
     }
     Ok(trimmed.to_owned())
+}
+
+fn fact_path(fact_id: &str) -> Result<String, ClientError> {
+    if fact_id.is_empty() {
+        return Err(ClientError::InvalidRequest {
+            parameter: "factId",
+            reason: "must not be empty",
+        });
+    }
+    Ok(format!(
+        "/api/memory/facts/{}",
+        encode_path_segment(fact_id)
+    ))
+}
+
+fn normalize_profile_instructions(raw: &str) -> Result<String, ClientError> {
+    if raw.chars().count() > 4_000 {
+        return Err(ClientError::InvalidRequest {
+            parameter: "customInstructions",
+            reason: "must not exceed 4000 characters",
+        });
+    }
+    Ok(raw.to_owned())
+}
+
+fn normalize_fact_entity(raw: &str) -> Result<String, ClientError> {
+    let trimmed = raw.trim();
+    let length = trimmed.chars().count();
+    if length == 0 {
+        return Err(ClientError::InvalidRequest {
+            parameter: "entity",
+            reason: "must not be blank",
+        });
+    }
+    if length > 120 {
+        return Err(ClientError::InvalidRequest {
+            parameter: "entity",
+            reason: "must not exceed 120 characters",
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_fact_statement(raw: &str) -> Result<String, ClientError> {
+    let trimmed = raw.trim();
+    let length = trimmed.chars().count();
+    if length == 0 {
+        return Err(ClientError::InvalidRequest {
+            parameter: "statement",
+            reason: "must not be blank",
+        });
+    }
+    if length > 1_000 {
+        return Err(ClientError::InvalidRequest {
+            parameter: "statement",
+            reason: "must not exceed 1000 characters",
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_fact_confidence(confidence: f64) -> Result<(), ClientError> {
+    if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+        return Err(ClientError::InvalidRequest {
+            parameter: "confidence",
+            reason: "must be between 0 and 1",
+        });
+    }
+    Ok(())
 }
 
 fn thread_path(thread_id: &str, suffix: Option<&str>) -> Result<String, ClientError> {

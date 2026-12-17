@@ -113,7 +113,8 @@ pub fn fact_bucket_label(bucket: FactBucket) -> &'static str {
     }
 }
 
-fn fact_bucket_wire(bucket: FactBucket) -> &'static str {
+/// Exact wire fact bucket name.
+pub fn fact_bucket_wire(bucket: FactBucket) -> &'static str {
     match bucket {
         FactBucket::SavedMemory => "SAVED_MEMORY",
         FactBucket::GeneralMemory => "GENERAL_MEMORY",
@@ -287,6 +288,7 @@ fn has_memory_record(snapshot: &MemoryInspectorSnapshot, memory_id: &str) -> boo
 }
 
 fn profile_section(
+    state: &AppState,
     snapshot: &MemoryInspectorSnapshot,
     highlighted: Option<&str>,
     kit: &Kit,
@@ -393,6 +395,7 @@ fn profile_section(
                 .w_full()
                 .min_w(0.0),
         )
+        .child(crate::views::facts::profile_editor(state, kit, tokens))
 }
 
 fn fact_card(
@@ -404,16 +407,25 @@ fn fact_card(
 ) -> El {
     let is_highlighted = highlighted == Some(fact.id.as_str());
     let active = fact.valid_to.is_none() && fact.superseded_by_id.is_none();
+    let superseded = fact.superseded_by_id.is_some();
+    let archived = !active && !superseded;
     let scope = match fact.project_id.as_deref() {
         Some(project_id) => project_name_or_id(state, project_id),
         None => "Global".to_owned(),
+    };
+    let status = if active {
+        "active"
+    } else if superseded {
+        "superseded"
+    } else {
+        "archived"
     };
     let description = format!(
         "Fact {}; bucket {} ({}); scope {scope}; {}{}",
         fact.id,
         fact_bucket_wire(fact.bucket),
         fact_bucket_label(fact.bucket),
-        if active { "active" } else { "superseded" },
+        status,
         if is_highlighted {
             "; highlighted cited memory"
         } else {
@@ -458,10 +470,18 @@ fn fact_card(
                 .truncate(),
         );
     }
-    if !active {
+    if superseded {
         header = header.child(
             text("Superseded")
                 .key(format!("{}-superseded", memory_fact_key(&fact.id)))
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .truncate(),
+        );
+    } else if archived {
+        header = header.child(
+            text("Archived")
+                .key(format!("{}-archived", memory_fact_key(&fact.id)))
                 .font(kit.ty.caption())
                 .color(kit.c.text_muted)
                 .truncate(),
@@ -514,6 +534,7 @@ fn fact_card(
                 .w_full()
                 .min_w(0.0),
         )
+        .child(crate::views::facts::fact_controls(state, fact, kit, tokens))
 }
 
 fn facts_section(
@@ -543,7 +564,8 @@ fn facts_section(
                 .color(kit.c.text_base)
                 .truncate()
                 .w_full(),
-        );
+        )
+        .child(crate::views::facts::facts_toolbar(state, kit, tokens));
     if snapshot.facts.is_empty() {
         return section.child(
             text("No temporal facts stored for this scope.")
@@ -1132,7 +1154,7 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens, width: f32) -> Op
             );
         }
         content = content
-            .child(profile_section(snapshot, highlighted, kit, tokens))
+            .child(profile_section(state, snapshot, highlighted, kit, tokens))
             .child(facts_section(state, snapshot, highlighted, kit, tokens))
             .child(episodes_section(snapshot, highlighted, kit, tokens))
             .child(turn_section(state, highlighted, kit, tokens));
@@ -1181,7 +1203,7 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens, width: f32) -> Op
             .key(MEMORY_INSPECTOR_PANEL_KEY)
             .role("region")
             .label("Memory inspector")
-            .description(format!("Read-only memory inspector for {scope}"))
+            .description(format!("Memory inspector for {scope}"))
             .w(width)
             .shrink_by(0.0)
             .h_full()

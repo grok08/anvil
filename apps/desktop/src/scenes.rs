@@ -18,8 +18,8 @@ use anvil_client::protocol::models::{
 };
 
 use crate::app::{
-    AppState, ConnectionStatus, LoadState, MemoryInspectorUi, ProjectEditor, ProjectEditorMode,
-    SceneMode, ScopedDiagnostic, SourcesUiState,
+    AppState, ConnectionStatus, LoadState, MemoryFactsUi, MemoryInspectorUi, ProjectEditor,
+    ProjectEditorMode, SceneMode, ScopedDiagnostic, SourcesUiState,
 };
 use crate::turn::TurnState;
 use crate::views::sidebar::{LocalDate, draft_key_for};
@@ -2057,6 +2057,7 @@ pub fn memory(state: &mut AppState) {
         feedback: Vec::new(),
     };
     let scope_key = "project:project-1".to_owned();
+    let memory_facts = MemoryFactsUi::ready(scope_key.clone(), &inspector_snapshot.profile);
     *state = AppState {
         scene: SceneMode::Workspace,
         math,
@@ -2083,6 +2084,169 @@ pub fn memory(state: &mut AppState) {
             Some("fact-editor".to_owned()),
             Some("turn-memory-cited".to_owned()),
         ),
+        memory_facts,
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic profile and temporal fact editing scene: a project-scoped inspector with the
+/// profile editor open, the scoped new-fact form populated, an inline fact statement editor and
+/// a confirmed delete step on an archived fact. Makes zero network requests and preserves
+/// `state.math` and `state.runtime`.
+pub fn facts(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let anvil = sidebar_project("project-1", "Anvil");
+    let recall = sidebar_project("project-2", "Recall");
+    let thread = sidebar_thread(
+        "thread-facts",
+        "Profile and fact editing review",
+        Some("project-1"),
+        Some("turn-facts-1"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let turn = timeline_turn(
+        "turn-facts-1",
+        "thread-facts",
+        None,
+        "Which profile and temporal facts can be edited?",
+        "Profile instructions, style, expertise and temporal facts are editable in the memory inspector.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![turn],
+        active_path_turn_ids: vec!["turn-facts-1".to_owned()],
+    };
+    let inspector_snapshot = MemoryInspectorSnapshot {
+        project_id: Some("project-1".to_owned()),
+        profile: UserProfile {
+            user_id: "local".to_owned(),
+            custom_instructions: "Lead with code and keep answers concise.".to_owned(),
+            expertise_map: BTreeMap::from([
+                ("rust".to_owned(), ExpertiseLevel::Expert),
+                ("typescript".to_owned(), ExpertiseLevel::Intermediate),
+            ]),
+            style_preferences: StylePreferences {
+                conciseness: Conciseness::Terse,
+                code_first: true,
+                tone: "direct".to_owned(),
+                units: UnitSystem::Metric,
+            },
+            updated_at: "2026-12-16T09:30:00.000Z".to_owned(),
+        },
+        facts: vec![
+            TemporalFact {
+                id: "fact-editor".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                bucket: FactBucket::SavedMemory,
+                entity: "primary_editor".to_owned(),
+                statement: "Primary code editor is Zed.".to_owned(),
+                confidence: 0.96,
+                valid_from: "2026-12-10T09:00:00.000Z".to_owned(),
+                valid_to: None,
+                superseded_by_id: None,
+                source_turn_id: Some("turn-facts-1".to_owned()),
+                pinned: true,
+            },
+            TemporalFact {
+                id: "fact-shell".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                bucket: FactBucket::GeneralMemory,
+                entity: "preferred_shell".to_owned(),
+                statement: "Uses PowerShell 5.1 for Windows scripts.".to_owned(),
+                confidence: 0.9,
+                valid_from: "2026-12-11T09:00:00.000Z".to_owned(),
+                valid_to: None,
+                superseded_by_id: None,
+                source_turn_id: None,
+                pinned: false,
+            },
+            TemporalFact {
+                id: "fact-archived".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                bucket: FactBucket::SavedMemory,
+                entity: "primary_editor".to_owned(),
+                statement: "Primary code editor was VS Code.".to_owned(),
+                confidence: 0.6,
+                valid_from: "2026-12-01T09:00:00.000Z".to_owned(),
+                valid_to: Some("2026-12-10T09:00:00.000Z".to_owned()),
+                superseded_by_id: None,
+                source_turn_id: None,
+                pinned: false,
+            },
+            TemporalFact {
+                id: "fact-units".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: None,
+                bucket: FactBucket::GeneralMemory,
+                entity: "units".to_owned(),
+                statement: "Prefers metric units for distances.".to_owned(),
+                confidence: 0.9,
+                valid_from: "2026-12-11T09:00:00.000Z".to_owned(),
+                valid_to: None,
+                superseded_by_id: None,
+                source_turn_id: None,
+                pinned: false,
+            },
+        ],
+        episodes: vec![EpisodicSummaryMeta {
+            id: "epi_facts".to_owned(),
+            user_id: "local".to_owned(),
+            project_id: Some("project-1".to_owned()),
+            thread_id: "thread-facts".to_owned(),
+            topic_tags: vec!["profile".to_owned(), "facts".to_owned()],
+            summary: "Earlier session reviewed profile and temporal fact editing.".to_owned(),
+            created_at: "2026-12-15T12:00:00.000Z".to_owned(),
+        }],
+        feedback: Vec::new(),
+    };
+    let scope_key = "project:project-1".to_owned();
+    let mut memory_facts = MemoryFactsUi::ready(scope_key.clone(), &inspector_snapshot.profile);
+    memory_facts.profile_editing = true;
+    memory_facts.new_fact_open = true;
+    memory_facts.new_entity.replace_text("preferred_shell");
+    memory_facts
+        .new_statement
+        .replace_text("Uses PowerShell 5.1 for scripts.");
+    memory_facts.new_bucket = FactBucket::GeneralMemory;
+    memory_facts.new_pinned = true;
+    memory_facts.editing_fact_id = Some("fact-editor".to_owned());
+    memory_facts
+        .editing_statement
+        .replace_text("Primary code editor is Zed.");
+    memory_facts.confirming_delete_fact_id = Some("fact-archived".to_owned());
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![anvil, recall]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some("thread-facts".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        memory_inspector: MemoryInspectorUi::ready(
+            scope_key,
+            inspector_snapshot,
+            Some("fact-editor".to_owned()),
+            Some("turn-facts-1".to_owned()),
+        ),
+        memory_facts,
         local_date: LocalDate::new(2026, 12, 16, 0),
         startup_suppressed: true,
         ..AppState::default()
@@ -2113,4 +2277,5 @@ pub const SCENES: &[SceneEntry] = &[
     ("projects", projects),
     ("memory-mode", memory_mode),
     ("memory", memory),
+    ("facts", facts),
 ];

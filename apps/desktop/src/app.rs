@@ -1,17 +1,21 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use anvil_client::Health;
 use anvil_client::dag::latest_leaf_in_subtree;
 use anvil_client::protocol::api::{
-    CreateProjectRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
-    MemoryInspectorSnapshot, ModelCatalog, NullableField, ParentTurnId, ResolveToolApprovalRequest,
-    RevertThreadRequest, StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary,
-    TurnStatus, UpdateProjectRequest, UpdateThreadMemoryModeRequest, UpdateThreadRequest,
+    CreateProjectRequest, CreateTemporalFactRequest, CreateThreadRequest, ForkThreadRequest,
+    InterruptTurnRequest, MemoryInspectorSnapshot, ModelCatalog, NullableField, ParentTurnId,
+    ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest, SteerTurnRequest,
+    ThreadSnapshot, ThreadSummary, TurnStatus, UpdateProjectRequest, UpdateTemporalFactRequest,
+    UpdateThreadMemoryModeRequest, UpdateThreadRequest, UpdateUserProfileRequest,
 };
 use anvil_client::protocol::events::{SourceRecord, ToolApprovalDecision};
 use anvil_client::protocol::flags::PartialExperimentFlags;
-use anvil_client::protocol::memory::{Project, ThreadMemoryMode};
+use anvil_client::protocol::memory::{
+    Conciseness, ExpertiseLevel, FactBucket, PartialStylePreferences, Project, StylePreferences,
+    TemporalFact, ThreadMemoryMode, UnitSystem, UserProfile,
+};
 use anvil_client::protocol::models::{AUTO_MODEL_ID, ModelSelection};
 use rune::tok::{TextStyle, type_};
 use rune::{App, AppSpec, Cx, El, Tx, Waker, col, el, row, text};
@@ -311,6 +315,198 @@ impl MemoryInspectorUi {
             trigger_key: None,
         }
     }
+}
+
+/// Baseline profile values used to compute partial `PUT /api/memory/profile` patches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileValues {
+    pub custom_instructions: String,
+    pub conciseness: Conciseness,
+    pub code_first: bool,
+    pub tone: String,
+    pub units: UnitSystem,
+    pub expertise_map: BTreeMap<String, ExpertiseLevel>,
+}
+
+impl Default for ProfileValues {
+    fn default() -> Self {
+        let style = StylePreferences::default();
+        Self {
+            custom_instructions: String::new(),
+            conciseness: style.conciseness,
+            code_first: style.code_first,
+            tone: style.tone,
+            units: style.units,
+            expertise_map: BTreeMap::new(),
+        }
+    }
+}
+
+impl ProfileValues {
+    pub fn from_profile(profile: &UserProfile) -> Self {
+        Self {
+            custom_instructions: profile.custom_instructions.clone(),
+            conciseness: profile.style_preferences.conciseness,
+            code_first: profile.style_preferences.code_first,
+            tone: profile.style_preferences.tone.clone(),
+            units: profile.style_preferences.units,
+            expertise_map: profile.expertise_map.clone(),
+        }
+    }
+}
+
+/// Editable profile form state. Draft text is preserved across validation and save failures.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileDraft {
+    pub custom_instructions: rune::TextEdit,
+    pub conciseness: Conciseness,
+    pub code_first: bool,
+    pub tone: rune::TextEdit,
+    pub units: UnitSystem,
+    pub expertise_map: BTreeMap<String, ExpertiseLevel>,
+    pub new_domain: rune::TextEdit,
+    pub new_level: ExpertiseLevel,
+}
+
+impl Default for ProfileDraft {
+    fn default() -> Self {
+        let values = ProfileValues::default();
+        Self {
+            custom_instructions: rune::TextEdit::default(),
+            conciseness: values.conciseness,
+            code_first: values.code_first,
+            tone: rune::TextEdit::new(values.tone),
+            units: values.units,
+            expertise_map: BTreeMap::new(),
+            new_domain: rune::TextEdit::default(),
+            new_level: ExpertiseLevel::Expert,
+        }
+    }
+}
+
+impl ProfileDraft {
+    pub fn from_values(values: &ProfileValues) -> Self {
+        let mut draft = Self::default();
+        draft.apply_values(values);
+        draft
+    }
+
+    pub fn values(&self) -> ProfileValues {
+        ProfileValues {
+            custom_instructions: self.custom_instructions.text.clone(),
+            conciseness: self.conciseness,
+            code_first: self.code_first,
+            tone: self.tone.text.clone(),
+            units: self.units,
+            expertise_map: self.expertise_map.clone(),
+        }
+    }
+
+    pub fn apply_values(&mut self, values: &ProfileValues) {
+        self.custom_instructions
+            .replace_text(values.custom_instructions.clone());
+        self.conciseness = values.conciseness;
+        self.code_first = values.code_first;
+        self.tone.replace_text(values.tone.clone());
+        self.units = values.units;
+        self.expertise_map = values.expertise_map.clone();
+    }
+}
+
+/// Editable profile/fact form state for the memory inspector, scoped to one memory scope.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryFactsUi {
+    pub scope_key: Option<String>,
+    pub profile_editing: bool,
+    pub profile: ProfileDraft,
+    pub profile_baseline: Option<ProfileValues>,
+    pub profile_error: Option<String>,
+    pub new_fact_open: bool,
+    pub new_entity: rune::TextEdit,
+    pub new_statement: rune::TextEdit,
+    pub new_bucket: FactBucket,
+    pub new_pinned: bool,
+    pub editing_fact_id: Option<String>,
+    pub editing_statement: rune::TextEdit,
+    pub confirming_delete_fact_id: Option<String>,
+    pub fact_error: Option<String>,
+}
+
+impl Default for MemoryFactsUi {
+    fn default() -> Self {
+        Self {
+            scope_key: None,
+            profile_editing: false,
+            profile: ProfileDraft::default(),
+            profile_baseline: None,
+            profile_error: None,
+            new_fact_open: false,
+            new_entity: rune::TextEdit::default(),
+            new_statement: rune::TextEdit::default(),
+            new_bucket: FactBucket::SavedMemory,
+            new_pinned: true,
+            editing_fact_id: None,
+            editing_statement: rune::TextEdit::default(),
+            confirming_delete_fact_id: None,
+            fact_error: None,
+        }
+    }
+}
+
+impl MemoryFactsUi {
+    /// Ready editor state seeded from a server profile for deterministic scenes and tests.
+    pub fn ready(scope_key: impl Into<String>, profile: &UserProfile) -> Self {
+        let values = ProfileValues::from_profile(profile);
+        let mut draft = ProfileDraft::default();
+        draft.apply_values(&values);
+        Self {
+            scope_key: Some(scope_key.into()),
+            profile: draft,
+            profile_baseline: Some(values),
+            ..Self::default()
+        }
+    }
+
+    pub fn profile_matches_baseline(&self) -> bool {
+        self.profile_baseline
+            .as_ref()
+            .is_some_and(|baseline| self.profile.values() == *baseline)
+    }
+}
+
+/// In-flight profile update awaiting the server-returned profile record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileUpdateTarget {
+    pub scope_key: String,
+    pub submitted: ProfileValues,
+}
+
+/// In-flight fact creation returning the created server record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactCreateTarget {
+    pub scope_key: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactUpdateKind {
+    Statement,
+    Pinned,
+    Archived,
+}
+
+/// In-flight fact update (statement, pin or archive) returning the server record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactUpdateTarget {
+    pub scope_key: String,
+    pub fact_id: String,
+    pub kind: FactUpdateKind,
+}
+
+/// In-flight confirmed fact delete awaiting the server's `deleted: true` response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactDeleteTarget {
+    pub scope_key: String,
+    pub fact_id: String,
 }
 
 /// Stage of an in-flight send request.
@@ -625,10 +821,17 @@ pub struct AppState {
     pub pending_memory_modes: HashMap<RequestId, MemoryModeTarget>,
     /// Latest desired mode for a thread while an earlier mode request is still in flight.
     pub queued_memory_modes: HashMap<String, ThreadMemoryMode>,
-    /// Scoped read-only memory inspector state.
+    /// Scoped memory inspector state.
     pub memory_inspector: MemoryInspectorUi,
     /// In-flight scoped memory snapshot reads, guarded by scope and generation.
     pub pending_memory_snapshots: HashMap<RequestId, MemorySnapshotTarget>,
+    /// Scoped editable profile and temporal fact forms.
+    pub memory_facts: MemoryFactsUi,
+    /// In-flight profile and fact mutations, guarded by their originating scope.
+    pub pending_profile_updates: HashMap<RequestId, ProfileUpdateTarget>,
+    pub pending_fact_creates: HashMap<RequestId, FactCreateTarget>,
+    pub pending_fact_updates: HashMap<RequestId, FactUpdateTarget>,
+    pub pending_fact_deletes: HashMap<RequestId, FactDeleteTarget>,
     pub project_editor: Option<ProjectEditor>,
     pub project_action_error: Option<String>,
     pub thread_project_menu_open: Option<String>,
@@ -750,6 +953,11 @@ impl Default for AppState {
             queued_memory_modes: HashMap::new(),
             memory_inspector: MemoryInspectorUi::default(),
             pending_memory_snapshots: HashMap::new(),
+            memory_facts: MemoryFactsUi::default(),
+            pending_profile_updates: HashMap::new(),
+            pending_fact_creates: HashMap::new(),
+            pending_fact_updates: HashMap::new(),
+            pending_fact_deletes: HashMap::new(),
             project_editor: None,
             project_action_error: None,
             thread_project_menu_open: None,
@@ -2212,6 +2420,10 @@ impl AppState {
         if self.memory_inspector.inspected_turn_id.take().is_some() {
             changed = true;
         }
+        if self.memory_facts != MemoryFactsUi::default() {
+            self.memory_facts = MemoryFactsUi::default();
+            changed = true;
+        }
         self.memory_inspector.request_generation =
             self.memory_inspector.request_generation.wrapping_add(1);
         if self.memory_inspector.open {
@@ -2234,10 +2446,11 @@ impl AppState {
         }
         match result {
             Ok(BackendReply::MemorySnapshot(snapshot)) => {
-                let changed = self.memory_inspector.status != LoadState::Ready
+                let mut changed = self.memory_inspector.status != LoadState::Ready
                     || self.memory_inspector.snapshot.as_ref() != Some(&snapshot)
                     || self.memory_inspector.loaded_scope_key.as_deref()
                         != Some(current_scope.as_str());
+                changed |= self.sync_memory_facts_snapshot(&current_scope, &snapshot);
                 self.memory_inspector.snapshot = Some(snapshot);
                 self.memory_inspector.loaded_scope_key = Some(current_scope.clone());
                 self.memory_inspector.status = LoadState::Ready;
@@ -2254,6 +2467,760 @@ impl AppState {
                 let changed = self.memory_inspector.status != LoadState::Failed(error.clone());
                 self.memory_inspector.status = LoadState::Failed(error);
                 changed
+            }
+        }
+    }
+
+    /// Adopts a freshly loaded snapshot into the scoped profile/fact editor without discarding
+    /// dirty form input for the same scope.
+    fn sync_memory_facts_snapshot(
+        &mut self,
+        scope_key: &str,
+        snapshot: &MemoryInspectorSnapshot,
+    ) -> bool {
+        let server_values = ProfileValues::from_profile(&snapshot.profile);
+        if self.memory_facts.scope_key.as_deref() != Some(scope_key) {
+            self.memory_facts = MemoryFactsUi::ready(scope_key, &snapshot.profile);
+            return true;
+        }
+        let mut changed = false;
+        let previous_baseline = self.memory_facts.profile_baseline.clone();
+        let draft_values = self.memory_facts.profile.values();
+        let draft_is_clean = previous_baseline
+            .as_ref()
+            .is_none_or(|baseline| draft_values == *baseline);
+        if draft_is_clean {
+            if draft_values != server_values {
+                self.memory_facts.profile = ProfileDraft::from_values(&server_values);
+                changed = true;
+            }
+        } else if let Some(baseline) = previous_baseline.as_ref() {
+            // Three-way merge: keep fields the user changed in the draft and adopt server-side
+            // changes for fields the draft never touched relative to its previous baseline.
+            let mut merged = draft_values.clone();
+            if draft_values.custom_instructions == baseline.custom_instructions {
+                merged.custom_instructions = server_values.custom_instructions.clone();
+            }
+            if draft_values.conciseness == baseline.conciseness {
+                merged.conciseness = server_values.conciseness;
+            }
+            if draft_values.code_first == baseline.code_first {
+                merged.code_first = server_values.code_first;
+            }
+            if draft_values.tone == baseline.tone {
+                merged.tone = server_values.tone.clone();
+            }
+            if draft_values.units == baseline.units {
+                merged.units = server_values.units;
+            }
+            if draft_values.expertise_map == baseline.expertise_map {
+                merged.expertise_map = server_values.expertise_map.clone();
+            }
+            if merged != draft_values {
+                let draft = &mut self.memory_facts.profile;
+                if merged.custom_instructions != draft_values.custom_instructions {
+                    draft
+                        .custom_instructions
+                        .replace_text(merged.custom_instructions);
+                }
+                if merged.conciseness != draft_values.conciseness {
+                    draft.conciseness = merged.conciseness;
+                }
+                if merged.code_first != draft_values.code_first {
+                    draft.code_first = merged.code_first;
+                }
+                if merged.tone != draft_values.tone {
+                    draft.tone.replace_text(merged.tone);
+                }
+                if merged.units != draft_values.units {
+                    draft.units = merged.units;
+                }
+                if merged.expertise_map != draft_values.expertise_map {
+                    draft.expertise_map = merged.expertise_map;
+                }
+                changed = true;
+            }
+        }
+        if self.memory_facts.profile_baseline.as_ref() != Some(&server_values) {
+            self.memory_facts.profile_baseline = Some(server_values);
+            changed = true;
+        }
+        if let Some(editing) = self.memory_facts.editing_fact_id.clone()
+            && !snapshot.facts.iter().any(|fact| fact.id == editing)
+        {
+            self.memory_facts.editing_fact_id = None;
+            self.memory_facts.editing_statement.replace_text("");
+            changed = true;
+        }
+        if let Some(confirming) = self.memory_facts.confirming_delete_fact_id.clone()
+            && !snapshot.facts.iter().any(|fact| fact.id == confirming)
+        {
+            self.memory_facts.confirming_delete_fact_id = None;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn profile_update_in_flight(&self) -> bool {
+        let scope = self.memory_scope_key();
+        self.pending_profile_updates
+            .values()
+            .any(|target| target.scope_key == scope)
+    }
+
+    pub fn fact_create_in_flight(&self) -> bool {
+        let scope = self.memory_scope_key();
+        self.pending_fact_creates
+            .values()
+            .any(|target| target.scope_key == scope)
+    }
+
+    pub fn fact_update_in_flight_for(&self, fact_id: &str) -> bool {
+        self.pending_fact_updates
+            .values()
+            .any(|target| target.fact_id == fact_id)
+    }
+
+    pub fn fact_delete_in_flight_for(&self, fact_id: &str) -> bool {
+        self.pending_fact_deletes
+            .values()
+            .any(|target| target.fact_id == fact_id)
+    }
+
+    pub fn fact_mutation_in_flight_for(&self, fact_id: &str) -> bool {
+        self.fact_update_in_flight_for(fact_id) || self.fact_delete_in_flight_for(fact_id)
+    }
+
+    pub fn profile_error(&self) -> Option<&str> {
+        self.memory_facts.profile_error.as_deref()
+    }
+
+    pub fn fact_error(&self) -> Option<&str> {
+        self.memory_facts.fact_error.as_deref()
+    }
+
+    fn set_profile_error(&mut self, message: impl Into<String>) -> bool {
+        let message = message.into();
+        let changed = self.memory_facts.profile_error.as_deref() != Some(message.as_str());
+        if changed {
+            self.memory_facts.profile_error = Some(message);
+        }
+        changed
+    }
+
+    fn clear_profile_error(&mut self) -> bool {
+        self.memory_facts.profile_error.take().is_some()
+    }
+
+    fn set_fact_error(&mut self, message: impl Into<String>) -> bool {
+        let message = message.into();
+        let changed = self.memory_facts.fact_error.as_deref() != Some(message.as_str());
+        if changed {
+            self.memory_facts.fact_error = Some(message);
+        }
+        changed
+    }
+
+    fn clear_fact_error(&mut self) -> bool {
+        self.memory_facts.fact_error.take().is_some()
+    }
+
+    pub fn open_profile_editor(&mut self) -> bool {
+        if self.memory_facts.profile_editing {
+            return false;
+        }
+        self.memory_facts.profile_editing = true;
+        let _ = self.clear_profile_error();
+        true
+    }
+
+    pub fn cancel_profile_editor(&mut self) -> bool {
+        let mut changed = self.memory_facts.profile_editing;
+        self.memory_facts.profile_editing = false;
+        if let Some(baseline) = self.memory_facts.profile_baseline.clone() {
+            self.memory_facts.profile = ProfileDraft::from_values(&baseline);
+            changed = true;
+        }
+        changed |= self.clear_profile_error();
+        changed
+    }
+
+    pub fn set_profile_conciseness(&mut self, value: Conciseness) -> bool {
+        if self.memory_facts.profile.conciseness == value {
+            return false;
+        }
+        self.memory_facts.profile.conciseness = value;
+        true
+    }
+
+    pub fn set_profile_units(&mut self, value: UnitSystem) -> bool {
+        if self.memory_facts.profile.units == value {
+            return false;
+        }
+        self.memory_facts.profile.units = value;
+        true
+    }
+
+    pub fn toggle_profile_code_first(&mut self) -> bool {
+        self.memory_facts.profile.code_first = !self.memory_facts.profile.code_first;
+        true
+    }
+
+    pub fn set_profile_new_level(&mut self, value: ExpertiseLevel) -> bool {
+        if self.memory_facts.profile.new_level == value {
+            return false;
+        }
+        self.memory_facts.profile.new_level = value;
+        true
+    }
+
+    pub fn add_profile_expertise(&mut self) -> bool {
+        let key = self
+            .memory_facts
+            .profile
+            .new_domain
+            .text
+            .trim()
+            .to_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        let level = self.memory_facts.profile.new_level;
+        self.memory_facts.profile.expertise_map.insert(key, level);
+        self.memory_facts.profile.new_domain.replace_text("");
+        true
+    }
+
+    pub fn remove_profile_expertise(&mut self, domain: &str) -> bool {
+        self.memory_facts
+            .profile
+            .expertise_map
+            .remove(domain)
+            .is_some()
+    }
+
+    /// Validates and dispatches a partial profile PUT containing only changed mutable fields.
+    pub fn save_profile(&mut self) -> bool {
+        if self.profile_update_in_flight() {
+            return false;
+        }
+        let scope_key = self.memory_scope_key();
+        let Some(snapshot) = self.memory_snapshot_for_current_scope().cloned() else {
+            let _ = self.set_profile_error("Profile is not loaded for this scope.");
+            return false;
+        };
+        let draft_values = self.memory_facts.profile.values();
+        if draft_values.custom_instructions.chars().count() > 4_000 {
+            let _ = self.set_profile_error("Custom instructions must be 4000 characters or fewer.");
+            return false;
+        }
+        let baseline = self
+            .memory_facts
+            .profile_baseline
+            .clone()
+            .unwrap_or_else(|| ProfileValues::from_profile(&snapshot.profile));
+        let mut style = PartialStylePreferences::default();
+        let mut style_changed = false;
+        if draft_values.conciseness != baseline.conciseness {
+            style.conciseness = Some(draft_values.conciseness);
+            style_changed = true;
+        }
+        if draft_values.code_first != baseline.code_first {
+            style.code_first = Some(draft_values.code_first);
+            style_changed = true;
+        }
+        if draft_values.tone != baseline.tone {
+            style.tone = Some(draft_values.tone.clone());
+            style_changed = true;
+        }
+        if draft_values.units != baseline.units {
+            style.units = Some(draft_values.units);
+            style_changed = true;
+        }
+        let request = UpdateUserProfileRequest {
+            custom_instructions: (draft_values.custom_instructions != baseline.custom_instructions)
+                .then(|| draft_values.custom_instructions.clone()),
+            expertise_map: (draft_values.expertise_map != baseline.expertise_map)
+                .then(|| draft_values.expertise_map.clone()),
+            style_preferences: style_changed.then_some(style),
+        };
+        if request.custom_instructions.is_none()
+            && request.expertise_map.is_none()
+            && request.style_preferences.is_none()
+        {
+            let _ = self.clear_profile_error();
+            return false;
+        }
+        match self.runtime.request_update_user_profile(request) {
+            Ok(request_id) => {
+                self.pending_profile_updates.insert(
+                    request_id,
+                    ProfileUpdateTarget {
+                        scope_key,
+                        submitted: draft_values,
+                    },
+                );
+                let _ = self.clear_profile_error();
+                true
+            }
+            Err(error) => {
+                let _ = self.set_profile_error(format!(
+                    "Could not save profile: {}",
+                    BackendError::from(error).message
+                ));
+                false
+            }
+        }
+    }
+
+    pub fn open_new_fact(&mut self) -> bool {
+        if self.memory_facts.new_fact_open {
+            return false;
+        }
+        self.memory_facts.new_fact_open = true;
+        let _ = self.clear_fact_error();
+        true
+    }
+
+    pub fn cancel_new_fact(&mut self) -> bool {
+        let mut changed = self.memory_facts.new_fact_open;
+        self.memory_facts.new_fact_open = false;
+        self.memory_facts.new_entity.replace_text("");
+        self.memory_facts.new_statement.replace_text("");
+        self.memory_facts.new_bucket = FactBucket::SavedMemory;
+        self.memory_facts.new_pinned = true;
+        changed |= self.clear_fact_error();
+        changed
+    }
+
+    pub fn set_new_fact_bucket(&mut self, bucket: FactBucket) -> bool {
+        if self.memory_facts.new_bucket == bucket {
+            return false;
+        }
+        self.memory_facts.new_bucket = bucket;
+        true
+    }
+
+    pub fn toggle_new_fact_pinned(&mut self) -> bool {
+        self.memory_facts.new_pinned = !self.memory_facts.new_pinned;
+        true
+    }
+
+    /// Validates and dispatches fact creation with the current project context.
+    pub fn create_fact(&mut self) -> bool {
+        if self.fact_create_in_flight() {
+            return false;
+        }
+        let entity = self.memory_facts.new_entity.text.trim().to_owned();
+        let statement = self.memory_facts.new_statement.text.trim().to_owned();
+        if entity.is_empty() {
+            let _ = self.set_fact_error("Entity must not be empty.");
+            return false;
+        }
+        if entity.chars().count() > 120 {
+            let _ = self.set_fact_error("Entity must be 120 characters or fewer.");
+            return false;
+        }
+        if statement.is_empty() {
+            let _ = self.set_fact_error("Statement must not be empty.");
+            return false;
+        }
+        if statement.chars().count() > 1_000 {
+            let _ = self.set_fact_error("Statement must be 1000 characters or fewer.");
+            return false;
+        }
+        let scope_key = self.memory_scope_key();
+        let project_id = match &self.selected_project_id {
+            Some(project_id) => NullableField::Value(project_id.clone()),
+            None => NullableField::Null,
+        };
+        let request = CreateTemporalFactRequest {
+            bucket: self.memory_facts.new_bucket,
+            project_id,
+            entity,
+            statement,
+            confidence: 0.95,
+            pinned: self.memory_facts.new_pinned,
+        };
+        match self.runtime.request_create_temporal_fact(request) {
+            Ok(request_id) => {
+                self.pending_fact_creates
+                    .insert(request_id, FactCreateTarget { scope_key });
+                let _ = self.clear_fact_error();
+                true
+            }
+            Err(error) => {
+                let _ = self.set_fact_error(format!(
+                    "Could not save fact: {}",
+                    BackendError::from(error).message
+                ));
+                false
+            }
+        }
+    }
+
+    pub fn begin_edit_fact(&mut self, fact_id: &str) -> bool {
+        let Some(fact) = self
+            .memory_snapshot_for_current_scope()
+            .and_then(|snapshot| snapshot.facts.iter().find(|fact| fact.id == fact_id))
+            .cloned()
+        else {
+            let _ = self.set_fact_error("Fact is no longer available.");
+            return false;
+        };
+        self.memory_facts.editing_fact_id = Some(fact.id);
+        self.memory_facts
+            .editing_statement
+            .replace_text(fact.statement);
+        self.memory_facts.confirming_delete_fact_id = None;
+        let _ = self.clear_fact_error();
+        true
+    }
+
+    pub fn cancel_edit_fact(&mut self) -> bool {
+        let mut changed = self.memory_facts.editing_fact_id.take().is_some();
+        if changed {
+            self.memory_facts.editing_statement.replace_text("");
+        }
+        changed |= self.clear_fact_error();
+        changed
+    }
+
+    /// Validates and dispatches a statement-only fact PATCH for the open editor.
+    pub fn save_fact_edit(&mut self, fact_id: &str) -> bool {
+        if self.fact_mutation_in_flight_for(fact_id) {
+            return false;
+        }
+        if self
+            .memory_snapshot_for_current_scope()
+            .is_none_or(|snapshot| !snapshot.facts.iter().any(|fact| fact.id == fact_id))
+        {
+            let _ = self.set_fact_error("Fact is no longer available.");
+            return false;
+        }
+        let statement = self.memory_facts.editing_statement.text.trim().to_owned();
+        if statement.is_empty() {
+            let _ = self.set_fact_error("Statement must not be empty.");
+            return false;
+        }
+        if statement.chars().count() > 1_000 {
+            let _ = self.set_fact_error("Statement must be 1000 characters or fewer.");
+            return false;
+        }
+        let request = UpdateTemporalFactRequest {
+            statement: Some(statement),
+            ..UpdateTemporalFactRequest::default()
+        };
+        self.dispatch_fact_update(fact_id, FactUpdateKind::Statement, request)
+    }
+
+    fn dispatch_fact_update(
+        &mut self,
+        fact_id: &str,
+        kind: FactUpdateKind,
+        request: UpdateTemporalFactRequest,
+    ) -> bool {
+        let scope_key = self.memory_scope_key();
+        match self.runtime.request_update_temporal_fact(fact_id, request) {
+            Ok(request_id) => {
+                self.pending_fact_updates.insert(
+                    request_id,
+                    FactUpdateTarget {
+                        scope_key,
+                        fact_id: fact_id.to_owned(),
+                        kind,
+                    },
+                );
+                let _ = self.clear_fact_error();
+                true
+            }
+            Err(error) => {
+                let _ = self.set_fact_error(format!(
+                    "Could not update fact: {}",
+                    BackendError::from(error).message
+                ));
+                false
+            }
+        }
+    }
+
+    pub fn toggle_fact_pinned(&mut self, fact_id: &str) -> bool {
+        if self.fact_mutation_in_flight_for(fact_id) {
+            return false;
+        }
+        let Some(fact) = self
+            .memory_snapshot_for_current_scope()
+            .and_then(|snapshot| snapshot.facts.iter().find(|fact| fact.id == fact_id))
+            .cloned()
+        else {
+            let _ = self.set_fact_error("Fact is no longer available.");
+            return false;
+        };
+        let request = UpdateTemporalFactRequest {
+            pinned: Some(!fact.pinned),
+            ..UpdateTemporalFactRequest::default()
+        };
+        self.dispatch_fact_update(fact_id, FactUpdateKind::Pinned, request)
+    }
+
+    pub fn archive_fact(&mut self, fact_id: &str) -> bool {
+        if self.fact_mutation_in_flight_for(fact_id) {
+            return false;
+        }
+        let Some(fact) = self
+            .memory_snapshot_for_current_scope()
+            .and_then(|snapshot| snapshot.facts.iter().find(|fact| fact.id == fact_id))
+            .cloned()
+        else {
+            let _ = self.set_fact_error("Fact is no longer available.");
+            return false;
+        };
+        if fact.valid_to.is_some() || fact.superseded_by_id.is_some() {
+            return false;
+        }
+        let request = UpdateTemporalFactRequest {
+            archived: Some(true),
+            ..UpdateTemporalFactRequest::default()
+        };
+        self.dispatch_fact_update(fact_id, FactUpdateKind::Archived, request)
+    }
+
+    pub fn begin_delete_fact(&mut self, fact_id: &str) -> bool {
+        if self
+            .memory_snapshot_for_current_scope()
+            .is_none_or(|snapshot| !snapshot.facts.iter().any(|fact| fact.id == fact_id))
+        {
+            let _ = self.set_fact_error("Fact is no longer available.");
+            return false;
+        }
+        self.memory_facts.confirming_delete_fact_id = Some(fact_id.to_owned());
+        let _ = self.clear_fact_error();
+        true
+    }
+
+    pub fn cancel_delete_fact(&mut self) -> bool {
+        let changed = self.memory_facts.confirming_delete_fact_id.take().is_some();
+        changed | self.clear_fact_error()
+    }
+
+    /// Dispatches a confirmed fact DELETE only after its confirmation panel is open.
+    pub fn confirm_delete_fact(&mut self, fact_id: &str) -> bool {
+        if self.memory_facts.confirming_delete_fact_id.as_deref() != Some(fact_id) {
+            let _ = self.set_fact_error("Confirm deletion before deleting this fact.");
+            return false;
+        }
+        if self.fact_mutation_in_flight_for(fact_id) {
+            return false;
+        }
+        if self
+            .memory_snapshot_for_current_scope()
+            .is_none_or(|snapshot| !snapshot.facts.iter().any(|fact| fact.id == fact_id))
+        {
+            let _ = self.set_fact_error("Fact is no longer available.");
+            return false;
+        }
+        let scope_key = self.memory_scope_key();
+        match self.runtime.request_delete_temporal_fact(fact_id) {
+            Ok(request_id) => {
+                self.pending_fact_deletes.insert(
+                    request_id,
+                    FactDeleteTarget {
+                        scope_key,
+                        fact_id: fact_id.to_owned(),
+                    },
+                );
+                let _ = self.clear_fact_error();
+                true
+            }
+            Err(error) => {
+                let _ = self.set_fact_error(format!(
+                    "Could not delete fact: {}",
+                    BackendError::from(error).message
+                ));
+                false
+            }
+        }
+    }
+
+    fn replace_fact_in_snapshot(&mut self, fact: &TemporalFact) -> bool {
+        let current_scope = self.memory_scope_key();
+        if self.memory_inspector.loaded_scope_key.as_deref() != Some(current_scope.as_str()) {
+            return false;
+        }
+        let Some(snapshot) = self.memory_inspector.snapshot.as_mut() else {
+            return false;
+        };
+        if let Some(existing) = snapshot.facts.iter_mut().find(|item| item.id == fact.id) {
+            if existing == fact {
+                return false;
+            }
+            *existing = fact.clone();
+            true
+        } else {
+            snapshot.facts.insert(0, fact.clone());
+            true
+        }
+    }
+
+    fn remove_fact_from_snapshot(&mut self, fact_id: &str) -> bool {
+        let current_scope = self.memory_scope_key();
+        if self.memory_inspector.loaded_scope_key.as_deref() != Some(current_scope.as_str()) {
+            return false;
+        }
+        let Some(snapshot) = self.memory_inspector.snapshot.as_mut() else {
+            return false;
+        };
+        let before = snapshot.facts.len();
+        snapshot.facts.retain(|fact| fact.id != fact_id);
+        snapshot.facts.len() != before
+    }
+
+    fn apply_profile_update_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_profile_updates.remove(&request_id) else {
+            return false;
+        };
+        if target.scope_key != self.memory_scope_key() {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::UserProfileUpdated(profile)) => {
+                let scope_key = self.memory_scope_key();
+                if self.memory_inspector.loaded_scope_key.as_deref() == Some(scope_key.as_str())
+                    && let Some(snapshot) = self.memory_inspector.snapshot.as_mut()
+                    && snapshot.profile != profile
+                {
+                    snapshot.profile = profile.clone();
+                }
+                let server_values = ProfileValues::from_profile(&profile);
+                let draft_matches_submitted =
+                    self.memory_facts.profile.values() == target.submitted;
+                if draft_matches_submitted {
+                    self.memory_facts.profile = ProfileDraft::from_values(&server_values);
+                }
+                self.memory_facts.profile_baseline = Some(server_values);
+                let _ = self.clear_profile_error();
+                let _ = self.dispatch_memory_snapshot(false);
+                true
+            }
+            Ok(_) => {
+                let _ =
+                    self.set_profile_error("Could not save profile: unexpected server response.");
+                true
+            }
+            Err(error) => {
+                let _ =
+                    self.set_profile_error(format!("Could not save profile: {}", error.message));
+                true
+            }
+        }
+    }
+
+    fn apply_fact_create_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_fact_creates.remove(&request_id) else {
+            return false;
+        };
+        if target.scope_key != self.memory_scope_key() {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::TemporalFactCreated(fact)) => {
+                let _ = self.replace_fact_in_snapshot(&fact);
+                self.memory_facts.new_fact_open = false;
+                self.memory_facts.new_entity.replace_text("");
+                self.memory_facts.new_statement.replace_text("");
+                self.memory_facts.new_bucket = FactBucket::SavedMemory;
+                self.memory_facts.new_pinned = true;
+                let _ = self.clear_fact_error();
+                let _ = self.dispatch_memory_snapshot(false);
+                true
+            }
+            Ok(_) => {
+                let _ = self.set_fact_error("Could not save fact: unexpected server response.");
+                true
+            }
+            Err(error) => {
+                let _ = self.set_fact_error(format!("Could not save fact: {}", error.message));
+                true
+            }
+        }
+    }
+
+    fn apply_fact_update_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_fact_updates.remove(&request_id) else {
+            return false;
+        };
+        if target.scope_key != self.memory_scope_key() {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::TemporalFactUpdated(fact)) if fact.id == target.fact_id => {
+                let _ = self.replace_fact_in_snapshot(&fact);
+                if target.kind == FactUpdateKind::Statement
+                    && self.memory_facts.editing_fact_id.as_deref() == Some(target.fact_id.as_str())
+                {
+                    self.memory_facts.editing_fact_id = None;
+                    self.memory_facts.editing_statement.replace_text("");
+                }
+                let _ = self.clear_fact_error();
+                let _ = self.dispatch_memory_snapshot(false);
+                true
+            }
+            Ok(_) => {
+                let _ = self.set_fact_error("Could not update fact: unexpected server response.");
+                true
+            }
+            Err(error) => {
+                let _ = self.set_fact_error(format!("Could not update fact: {}", error.message));
+                true
+            }
+        }
+    }
+
+    fn apply_fact_delete_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_fact_deletes.remove(&request_id) else {
+            return false;
+        };
+        if target.scope_key != self.memory_scope_key() {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::TemporalFactDeleted { fact_id }) if fact_id == target.fact_id => {
+                let _ = self.remove_fact_from_snapshot(&fact_id);
+                if self.memory_facts.confirming_delete_fact_id.as_deref() == Some(fact_id.as_str())
+                {
+                    self.memory_facts.confirming_delete_fact_id = None;
+                }
+                if self.memory_facts.editing_fact_id.as_deref() == Some(fact_id.as_str()) {
+                    self.memory_facts.editing_fact_id = None;
+                    self.memory_facts.editing_statement.replace_text("");
+                }
+                let _ = self.clear_fact_error();
+                let _ = self.dispatch_memory_snapshot(false);
+                true
+            }
+            Ok(_) => {
+                let _ = self.set_fact_error("Could not delete fact: unexpected server response.");
+                true
+            }
+            Err(error) => {
+                let _ = self.set_fact_error(format!("Could not delete fact: {}", error.message));
+                true
             }
         }
     }
@@ -2850,6 +3817,26 @@ impl AppState {
                     self.runtime.record_applied();
                     return self.apply_memory_snapshot_reply(target, result);
                 }
+                if self.pending_profile_updates.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_profile_update_reply(request_id, result);
+                }
+                if self.pending_fact_creates.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_fact_create_reply(request_id, result);
+                }
+                if self.pending_fact_updates.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_fact_update_reply(request_id, result);
+                }
+                if self.pending_fact_deletes.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_fact_delete_reply(request_id, result);
+                }
                 if self.pending_renames.contains_key(&request_id) {
                     self.runtime.take_request(request_id);
                     self.runtime.record_applied();
@@ -3009,7 +3996,11 @@ impl AppState {
                     | Ok(BackendReply::MemorySnapshot(_))
                     | Ok(BackendReply::ProjectCreated(_))
                     | Ok(BackendReply::ProjectUpdated(_))
-                    | Ok(BackendReply::ProjectDeleted { .. }) => false,
+                    | Ok(BackendReply::ProjectDeleted { .. })
+                    | Ok(BackendReply::UserProfileUpdated(_))
+                    | Ok(BackendReply::TemporalFactCreated(_))
+                    | Ok(BackendReply::TemporalFactUpdated(_))
+                    | Ok(BackendReply::TemporalFactDeleted { .. }) => false,
                     Err(error) => {
                         if pending
                             .as_ref()
@@ -6545,6 +7536,11 @@ impl AppState {
         self.queued_memory_modes.clear();
         self.memory_mode_errors.clear();
         self.pending_memory_snapshots.clear();
+        self.pending_profile_updates.clear();
+        self.pending_fact_creates.clear();
+        self.pending_fact_updates.clear();
+        self.pending_fact_deletes.clear();
+        self.memory_facts = MemoryFactsUi::default();
         self.memory_inspector.snapshot = None;
         self.memory_inspector.loaded_scope_key = None;
         self.memory_inspector.status = LoadState::Idle;
