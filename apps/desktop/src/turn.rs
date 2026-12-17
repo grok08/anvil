@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use anvil_client::protocol::api::TurnStatus;
+use anvil_client::protocol::api::{AttachmentRecord, TurnStatus};
 use anvil_client::protocol::events::{
     AttemptRecord, ItemDisplayRole, SourceRecord, TokenUsage, ToolApprovalRequiredEvent,
     TurnCompletionStatus, TurnError, TurnEvent, TurnItemKind, TurnStage,
@@ -129,11 +129,14 @@ impl WorkPanelState {
 }
 
 /// Accepted user prompt waiting for its first server event to bind a turn ID.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PendingTurn {
     pub thread_id: String,
     pub prompt: String,
     pub model_id: String,
+    /// Server attachment records accepted with this prompt (task 07.04),
+    /// shown once here and transferred to the live turn when it binds.
+    pub attachments: Vec<AttachmentRecord>,
 }
 
 /// Reduced live state for one thread's bound server turn.
@@ -158,6 +161,9 @@ pub struct LiveTurn {
     pub items: Vec<LiveItem>,
     item_index: HashMap<String, usize>,
     pub sources: BTreeMap<u32, SourceRecord>,
+    /// Attachment records accepted with this turn's prompt (task 07.04),
+    /// displayed until the saved snapshot turn renders them instead.
+    pub attachments: Vec<AttachmentRecord>,
     pub memory_citations: Vec<MemoryCitation>,
     pub attempts: Vec<AttemptRecord>,
     pub followups: Vec<String>,
@@ -195,6 +201,7 @@ impl LiveTurn {
             items: Vec::new(),
             item_index: HashMap::new(),
             sources: BTreeMap::new(),
+            attachments: Vec::new(),
             memory_citations: Vec::new(),
             attempts: Vec::new(),
             followups: Vec::new(),
@@ -784,6 +791,7 @@ impl TurnState {
             if let Some(pending) = self.pending_turns.remove(thread_id) {
                 live.user_text = pending.prompt;
                 live.requested_model_id = Some(pending.model_id);
+                live.attachments = pending.attachments;
             }
             self.turns.insert(thread_id.to_owned(), live);
             let mut runner = make_runner(&self.clock);
@@ -896,6 +904,19 @@ impl TurnState {
         model_id: impl Into<String>,
         start_seq: StreamSeq,
     ) -> bool {
+        self.accept_steer_with_attachments(thread_id, prompt, model_id, start_seq, Vec::new())
+    }
+
+    /// Like [`Self::accept_steer`], keeping the attachment records accepted with the steer so
+    /// the pending/live turn renders them once (task 07.04).
+    pub fn accept_steer_with_attachments(
+        &mut self,
+        thread_id: &str,
+        prompt: impl Into<String>,
+        model_id: impl Into<String>,
+        start_seq: StreamSeq,
+        attachments: Vec<AttachmentRecord>,
+    ) -> bool {
         self.last_sequences
             .insert(thread_id.to_owned(), start_seq.saturating_sub(1));
         if let Some(mut previous) = self.runners.remove(thread_id) {
@@ -908,6 +929,7 @@ impl TurnState {
                 thread_id: thread_id.to_owned(),
                 prompt: prompt.into(),
                 model_id: model_id.into(),
+                attachments,
             },
         );
         true
@@ -921,12 +943,25 @@ impl TurnState {
         prompt: impl Into<String>,
         model_id: impl Into<String>,
     ) -> bool {
+        self.accept_turn_with_attachments(thread_id, prompt, model_id, Vec::new())
+    }
+
+    /// Like [`Self::accept_turn`], keeping the attachment records accepted with the prompt so
+    /// the pending/live turn renders them once (task 07.04).
+    pub fn accept_turn_with_attachments(
+        &mut self,
+        thread_id: &str,
+        prompt: impl Into<String>,
+        model_id: impl Into<String>,
+        attachments: Vec<AttachmentRecord>,
+    ) -> bool {
         self.pending_turns.insert(
             thread_id.to_owned(),
             PendingTurn {
                 thread_id: thread_id.to_owned(),
                 prompt: prompt.into(),
                 model_id: model_id.into(),
+                attachments,
             },
         );
         true

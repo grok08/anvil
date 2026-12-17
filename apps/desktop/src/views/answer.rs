@@ -697,6 +697,19 @@ pub fn view(
                 .w_full(),
         );
 
+    // Stored attachment metadata after reload (task 07.04): the saved
+    // record's filename/size/type renders once here; bytes load only via the
+    // explicit Download action on each row.
+    if let Some(list) = crate::views::attachments::saved_attachment_list(
+        Some(state),
+        &turn.id,
+        &turn.attachments,
+        kit,
+        tokens,
+    ) {
+        turn_col = turn_col.child(list);
+    }
+
     if let Some(work) = crate::views::work::saved_view(turn, kit, tokens) {
         turn_col = turn_col.child(work);
     }
@@ -1142,6 +1155,16 @@ pub fn live_view(
         );
     }
 
+    if let Some(list) = crate::views::attachments::saved_attachment_list(
+        Some(state),
+        &live.turn_id,
+        &live.attachments,
+        kit,
+        tokens,
+    ) {
+        turn_col = turn_col.child(list);
+    }
+
     if let Some(work) = crate::views::work::live_view(live, kit, tokens) {
         turn_col = turn_col.child(work);
     }
@@ -1264,8 +1287,8 @@ pub fn live_view(
 }
 
 /// Renders an accepted prompt waiting for the first server event that binds its turn ID.
-pub fn pending_view(pending: &PendingTurn, kit: &Kit, _tokens: &AnvilTokens) -> El {
-    col()
+pub fn pending_view(pending: &PendingTurn, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let mut card = col()
         .key(format!("timeline-pending-turn-{}", pending.thread_id))
         .role("article")
         .label("Pending turn")
@@ -1284,14 +1307,25 @@ pub fn pending_view(pending: &PendingTurn, kit: &Kit, _tokens: &AnvilTokens) -> 
                 .color(kit.c.text_base)
                 .wrap()
                 .w_full(),
-        )
-        .child(
-            text("Turn running…")
-                .key(format!("timeline-pending-status-{}", pending.thread_id))
-                .role("status")
-                .font(kit.ty.caption())
-                .color(kit.c.text_accent)
-                .wrap()
-                .w_full(),
-        )
+        );
+    // Accepted attachment records render once here, then on the live turn,
+    // then from the saved snapshot — the timeline shows only one at a time.
+    if let Some(list) = crate::views::attachments::saved_attachment_list(
+        None,
+        &format!("pending-{}", pending.thread_id),
+        &pending.attachments,
+        kit,
+        tokens,
+    ) {
+        card = card.child(list);
+    }
+    card.child(
+        text("Turn running…")
+            .key(format!("timeline-pending-status-{}", pending.thread_id))
+            .role("status")
+            .font(kit.ty.caption())
+            .color(kit.c.text_accent)
+            .wrap()
+            .w_full(),
+    )
 }

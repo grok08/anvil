@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anvil_client::protocol::api::{
-    MemoryInspectorSnapshot, ModelCatalog, ParentTurnId, ThreadSnapshot, ThreadSummary,
-    TurnItemContent, TurnItemRecord, TurnRecord, TurnStatus,
+    AttachmentKind, AttachmentRecord, MemoryInspectorSnapshot, ModelCatalog, ParentTurnId,
+    ThreadSnapshot, ThreadSummary, TurnItemContent, TurnItemRecord, TurnRecord, TurnStatus,
 };
 use anvil_client::protocol::events::{
     AgentMessageDeltaEvent, ItemDisplayRole, ItemEnvelope, ItemStartedEvent, SourceKind,
@@ -2435,6 +2435,222 @@ pub fn feedback(state: &mut AppState) {
     };
 }
 
+/// Deterministic attachment-input scene (07.02): the composer holds a draft
+/// with four staged files bound to its scope — two ready `notes.txt` files
+/// with duplicate filenames but distinct local IDs/records, one still
+/// uploading `café-data.csv`, and one `big.bin` rejected over the 20 MiB cap.
+/// Isolated from network and persistence and preserves `state.math`/`runtime`.
+pub fn upload(state: &mut AppState) {
+    use crate::uploads::{AttachmentStageStatus, StagedAttachment};
+
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let server_origin = runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    let thread = sidebar_thread(
+        "thread-upload",
+        "Attachment input review",
+        Some("project-1"),
+        Some("turn-upload-1"),
+        "2026-12-17T10:00:00.000Z",
+    );
+    let turn = timeline_turn(
+        "turn-upload-1",
+        "thread-upload",
+        None,
+        "Summarize the attached notes.",
+        "Picker and dropped files stage with per-file progress before sending.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![turn],
+        active_path_turn_ids: vec!["turn-upload-1".to_owned()],
+    };
+    let draft_key = draft_key_for(&server_origin, Some("thread-upload"), None);
+    let record =
+        |id: &str, filename: &str, size_bytes: u64| anvil_client::protocol::api::AttachmentRecord {
+            id: id.to_owned(),
+            thread_id: Some("thread-upload".to_owned()),
+            turn_id: None,
+            filename: filename.to_owned(),
+            mime_type: "text/plain".to_owned(),
+            size_bytes,
+            kind: anvil_client::protocol::api::AttachmentKind::Text,
+            created_at: "2026-12-17T10:00:00.000Z".to_owned(),
+        };
+    let staged = |local_id: &str,
+                  filename: &str,
+                  mime_type: &str,
+                  size_bytes: u64,
+                  status: AttachmentStageStatus,
+                  record: Option<anvil_client::protocol::api::AttachmentRecord>,
+                  error: Option<&str>|
+     -> StagedAttachment {
+        StagedAttachment {
+            local_id: local_id.to_owned(),
+            draft_key: draft_key.clone(),
+            thread_id: Some("thread-upload".to_owned()),
+            path: std::path::PathBuf::from(filename),
+            filename: filename.to_owned(),
+            mime_type: mime_type.to_owned(),
+            size_bytes,
+            status,
+            record,
+            error: error.map(str::to_owned),
+            removing: false,
+            delete_error: None,
+        }
+    };
+    let entries = vec![
+        staged(
+            "local-att-1",
+            "notes.txt",
+            "text/plain",
+            12,
+            AttachmentStageStatus::Ready,
+            Some(record("att-upload-1", "notes.txt", 12)),
+            None,
+        ),
+        staged(
+            "local-att-2",
+            "notes.txt",
+            "text/plain",
+            34,
+            AttachmentStageStatus::Ready,
+            Some(record("att-upload-2", "notes.txt", 34)),
+            None,
+        ),
+        staged(
+            "local-att-3",
+            "café-data.csv",
+            "text/csv",
+            2048,
+            AttachmentStageStatus::Uploading,
+            None,
+            None,
+        ),
+        staged(
+            "local-att-4",
+            "big.bin",
+            "application/octet-stream",
+            0,
+            AttachmentStageStatus::Error,
+            None,
+            Some("big.bin exceeds the 20 MiB limit"),
+        ),
+    ];
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![
+            thread,
+            sidebar_thread(
+                "thread-upload-draft",
+                "Draft starter ideas",
+                Some("project-1"),
+                None,
+                "2026-12-17T08:00:00.000Z",
+            ),
+        ]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-upload".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        scoped_drafts: HashMap::from([(
+            draft_key.clone(),
+            "Summarize the attached notes and the CSV.".to_owned(),
+        )]),
+        draft: rune::TextEdit::new("Summarize the attached notes and the CSV."),
+        staged_attachments: HashMap::from([(draft_key, entries)]),
+        next_local_attachment_id: 4,
+        local_date: LocalDate::new(2026, 12, 17, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic chip-management scene (07.03): the `upload` composer with
+/// the second ready record already linked to a turn (remove disabled, linked
+/// error shown) and one ready unlinked record whose removal failed
+/// (`Could not remove…`). Together with the uploading and rejected chips
+/// from `upload`, the capture shows every chip state and action. Isolated
+/// from network and persistence; Send stays disabled while the uploading
+/// chip is unresolved.
+pub fn staging(state: &mut AppState) {
+    upload(state);
+    let draft_key = state.draft_key();
+    if let Some(entries) = state.staged_attachments.get_mut(&draft_key) {
+        // Index 1: ready but committed to turn-upload-1 — never deletable.
+        if let Some(linked) = entries.get_mut(1) {
+            if let Some(record) = linked.record.as_mut() {
+                record.turn_id = Some("turn-upload-1".to_owned());
+            }
+            linked.delete_error = Some("Already linked to a turn; it cannot be removed".to_owned());
+        }
+        // Index 0: ready unlinked record whose cleanup already failed once.
+        if let Some(failed) = entries.get_mut(0) {
+            failed.delete_error = Some("Could not remove: connection dropped".to_owned());
+        }
+    }
+}
+
+/// Deterministic sent-attachments scene (07.04): the `upload` composer (one
+/// ready chip still staged for the next message) under a saved turn carrying
+/// two stored attachments — metadata rendered once with filename, size and
+/// MIME type plus an explicit Download action per file. Isolated from
+/// network and persistence; no bytes are fetched for the capture.
+pub fn attachments(state: &mut AppState) {
+    upload(state);
+    let saved =
+        |id: &str, filename: &str, mime_type: &str, size_bytes: u64, kind: AttachmentKind| {
+            AttachmentRecord {
+                id: id.to_owned(),
+                thread_id: Some("thread-upload".to_owned()),
+                turn_id: Some("turn-upload-1".to_owned()),
+                filename: filename.to_owned(),
+                mime_type: mime_type.to_owned(),
+                size_bytes,
+                kind,
+                created_at: "2026-12-17T10:00:05.000Z".to_owned(),
+            }
+        };
+    if let Some(snapshot) = state.selected_snapshot.as_mut() {
+        for turn in &mut snapshot.turns {
+            if turn.id == "turn-upload-1" {
+                turn.attachments = vec![
+                    saved(
+                        "att-saved-notes",
+                        "notes.txt",
+                        "text/plain",
+                        12,
+                        AttachmentKind::Text,
+                    ),
+                    saved(
+                        "att-saved-budget",
+                        "budget.csv",
+                        "text/csv",
+                        2048,
+                        AttachmentKind::Csv,
+                    ),
+                ];
+            }
+        }
+    }
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -2461,4 +2677,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("memory", memory),
     ("facts", facts),
     ("feedback", feedback),
+    ("upload", upload),
+    ("staging", staging),
+    ("attachments", attachments),
 ];

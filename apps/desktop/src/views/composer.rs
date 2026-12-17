@@ -22,6 +22,11 @@ pub const COMPOSER_SEND_KEY: &str = "timeline-send";
 pub const COMPOSER_STOP_KEY: &str = "composer-stop";
 /// Hint and draft-persistence status key.
 pub const COMPOSER_NOTE_KEY: &str = "timeline-composer-note";
+/// Attach-files button key (native picker; drops land on the composer slot).
+pub const COMPOSER_ATTACH_KEY: &str = "composer-attach";
+/// Staged-attachment chip keys live with the chip view; re-exported here so
+/// existing composer-key callers keep one import path.
+pub use crate::views::attachments::{COMPOSER_ATTACHMENT_KEY_PREFIX, composer_attachment_key};
 
 fn branch_scope(thread_id: Option<&str>) -> String {
     let raw = thread_id.unwrap_or("local");
@@ -128,6 +133,16 @@ pub fn starter_card(index: usize, starter: &StarterPrompt, kit: &Kit, tokens: &A
 }
 
 fn composer_note(state: &AppState) -> String {
+    if state.has_uploading_attachments_for_current_scope() {
+        return "Uploading attachments… · Enter to send · Shift+Enter for a new line".to_owned();
+    }
+    if state
+        .staged_attachments_for_current_scope()
+        .iter()
+        .any(|entry| entry.removing)
+    {
+        return "Removing attachment… · Enter to send · Shift+Enter for a new line".to_owned();
+    }
     if state.is_draft_incognito() {
         return "Incognito draft · kept in memory only · server history is separate".to_owned();
     }
@@ -243,6 +258,10 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
     };
     let send_description = if reconcile_blocked {
         "Wait for server state reconciliation before sending"
+    } else if state.has_uploading_attachments_for_current_scope() {
+        "Wait for attachments to finish uploading"
+    } else if state.has_unresolved_attachments_for_current_scope() {
+        "Wait for the attachment removal to finish"
     } else if submission_busy || steering_pending {
         "Wait for the pending message or steering request"
     } else if streaming {
@@ -295,6 +314,41 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
             .truncate(),
     );
 
+    // Attach button: native multi-file picker whose answer (or cancellation)
+    // goes through the same staging path as drops. Cancellation is a no-op.
+    let attach_button = el()
+        .key(COMPOSER_ATTACH_KEY)
+        .role("button")
+        .label("Attach files")
+        .description("Attach files or images")
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .px(10.0)
+        .py(6.0)
+        .radius(kit.radius.md)
+        .fill(kit.c.bg_button_neutral)
+        .border(1.0, kit.c.border_base)
+        .on_press(|_state: &mut AppState, tx: &mut Tx| {
+            let options = rune::FileDialogOptions {
+                title: "Attach files".into(),
+                confirm_label: Some("Attach".into()),
+                ..rune::FileDialogOptions::default()
+            };
+            tx.open_files(options, |state: &mut AppState, result, _tx| {
+                if let Ok(Some(files)) = result {
+                    state.accept_attachment_files(&files);
+                }
+            });
+        })
+        .child(
+            text("Attach")
+                .font(kit.ty.small_medium)
+                .color(tokens.text_secondary)
+                .truncate(),
+        );
+
     let mut actions = row()
         .key("timeline-composer-actions")
         .w_full()
@@ -302,6 +356,7 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .min_h(0.0)
         .items_center()
         .gap(8.0)
+        .child(attach_button)
         .child(verify_button)
         .child(
             text(composer_note(state))
@@ -394,7 +449,18 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .pb(12.0)
         .gap(6.0)
         .items_center()
-        .fill(kit.c.page);
+        .fill(if state.attachment_drop_hover {
+            tokens.surface_sunken
+        } else {
+            kit.c.page
+        })
+        .on_drop_hover(|state: &mut AppState, over, _tx| {
+            state.attachment_drop_hover = over;
+        })
+        .on_drop_files(|state: &mut AppState, files, _tx| {
+            state.attachment_drop_hover = false;
+            state.accept_attachment_files(files);
+        });
     if let Some(parent) = state.branch_parent.as_ref() {
         let thread_id = state.selected_thread_id.as_deref();
         let (message, description) = match parent {
@@ -464,6 +530,13 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
                         ),
                 ),
         );
+    }
+    // Staged attachment chips for the current draft scope (07.03): filename,
+    // per-file progress, and accessible retry/remove actions.
+    if !state.staged_attachments_for_current_scope().is_empty() {
+        slot = slot.child(crate::views::attachments::attachment_bar(
+            state, kit, tokens,
+        ));
     }
     slot.child(card)
 }

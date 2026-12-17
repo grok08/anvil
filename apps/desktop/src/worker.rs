@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use anvil_client::protocol::api::AttachmentRecord;
 use anvil_client::protocol::api::{
     CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
     CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, MemoryInspectorSnapshot,
@@ -19,7 +20,9 @@ use anvil_client::protocol::api::{
 };
 use anvil_client::protocol::events::TurnEvent;
 use anvil_client::protocol::memory::{MemoryFeedback, Project, TemporalFact, UserProfile};
-use anvil_client::{AcceptedTurnStream, Client, ClientError, Health};
+use anvil_client::{
+    AcceptedTurnStream, AttachmentDownload, AttachmentUpload, Client, ClientError, Health,
+};
 use rune::Waker;
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:3001";
@@ -536,6 +539,31 @@ pub trait Transport: Send + Sync + fmt::Debug {
             reason: "unsupported in transport",
         })
     }
+
+    fn upload_attachment(
+        &self,
+        _upload: &AttachmentUpload,
+        _thread_id: Option<&str>,
+    ) -> Result<AttachmentRecord, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn delete_attachment(&self, _attachment_id: &str) -> Result<(), ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn download_attachment(&self, _attachment_id: &str) -> Result<AttachmentDownload, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
 }
 
 /// Production loopback HTTP transport backed by `anvil_client::Client`.
@@ -718,6 +746,22 @@ impl Transport for HttpTransport {
     ) -> Result<MemoryFeedback, ClientError> {
         self.client.submit_memory_feedback(request)
     }
+
+    fn upload_attachment(
+        &self,
+        upload: &AttachmentUpload,
+        thread_id: Option<&str>,
+    ) -> Result<AttachmentRecord, ClientError> {
+        self.client.upload_attachment(upload, thread_id)
+    }
+
+    fn delete_attachment(&self, attachment_id: &str) -> Result<(), ClientError> {
+        self.client.delete_attachment(attachment_id)
+    }
+
+    fn download_attachment(&self, attachment_id: &str) -> Result<AttachmentDownload, ClientError> {
+        self.client.download_attachment(attachment_id)
+    }
 }
 
 /// Typed backend reply payloads.
@@ -767,6 +811,17 @@ pub enum BackendReply {
         episode_id: String,
     },
     MemoryFeedbackSubmitted(MemoryFeedback),
+    AttachmentUploaded {
+        local_id: String,
+        record: AttachmentRecord,
+    },
+    AttachmentDeleted {
+        attachment_id: String,
+    },
+    AttachmentDownloaded {
+        attachment_id: String,
+        download: AttachmentDownload,
+    },
 }
 
 /// Structured category attached to a backend or worker failure.
@@ -1066,6 +1121,23 @@ pub enum Command {
         request_id: RequestId,
         request: CreateMemoryFeedbackRequest,
     },
+    UploadAttachment {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        local_id: String,
+        thread_id: Option<String>,
+        path: std::path::PathBuf,
+    },
+    DeleteAttachment {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        attachment_id: String,
+    },
+    DownloadAttachment {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        attachment_id: String,
+    },
 }
 
 fn validated_update_title(
@@ -1126,7 +1198,10 @@ impl Command {
             | Self::UpdateTemporalFact { generation, .. }
             | Self::DeleteTemporalFact { generation, .. }
             | Self::DeleteEpisode { generation, .. }
-            | Self::SubmitMemoryFeedback { generation, .. } => *generation,
+            | Self::SubmitMemoryFeedback { generation, .. }
+            | Self::UploadAttachment { generation, .. }
+            | Self::DeleteAttachment { generation, .. }
+            | Self::DownloadAttachment { generation, .. } => *generation,
         }
     }
 
@@ -1156,7 +1231,10 @@ impl Command {
             | Self::UpdateTemporalFact { request_id, .. }
             | Self::DeleteTemporalFact { request_id, .. }
             | Self::DeleteEpisode { request_id, .. }
-            | Self::SubmitMemoryFeedback { request_id, .. } => *request_id,
+            | Self::SubmitMemoryFeedback { request_id, .. }
+            | Self::UploadAttachment { request_id, .. }
+            | Self::DeleteAttachment { request_id, .. }
+            | Self::DownloadAttachment { request_id, .. } => *request_id,
         }
     }
 
@@ -1297,6 +1375,38 @@ impl Command {
             Self::SubmitMemoryFeedback { request, .. } => transport
                 .submit_memory_feedback(request)
                 .map(BackendReply::MemoryFeedbackSubmitted)
+                .map_err(BackendError::from),
+            Self::UploadAttachment {
+                local_id,
+                thread_id,
+                path,
+                ..
+            } => match crate::uploads::read_attachment_upload(path) {
+                Ok(upload) => transport
+                    .upload_attachment(&upload, thread_id.as_deref())
+                    .map(|record| BackendReply::AttachmentUploaded {
+                        local_id: local_id.clone(),
+                        record,
+                    })
+                    .map_err(BackendError::from),
+                Err(message) => Err(BackendError::with_kind(
+                    message,
+                    BackendFailureKind::Runtime,
+                    None,
+                )),
+            },
+            Self::DeleteAttachment { attachment_id, .. } => transport
+                .delete_attachment(attachment_id)
+                .map(|()| BackendReply::AttachmentDeleted {
+                    attachment_id: attachment_id.clone(),
+                })
+                .map_err(BackendError::from),
+            Self::DownloadAttachment { attachment_id, .. } => transport
+                .download_attachment(attachment_id)
+                .map(|download| BackendReply::AttachmentDownloaded {
+                    attachment_id: attachment_id.clone(),
+                    download,
+                })
                 .map_err(BackendError::from),
             Self::OpenTurn { .. } | Self::OpenSteer { .. } => {
                 unreachable!("streaming opens are dispatched by worker_loop")
@@ -1527,6 +1637,8 @@ fn worker_loop(
                 | Command::DeleteTemporalFact { .. }
                 | Command::DeleteEpisode { .. }
                 | Command::SubmitMemoryFeedback { .. }
+                | Command::UploadAttachment { .. }
+                | Command::DeleteAttachment { .. }
         );
         let retired = || {
             generation
@@ -2448,6 +2560,47 @@ impl RuntimeState {
                 request,
             },
         )
+    }
+
+    pub fn request_upload_attachment(
+        &mut self,
+        local_id: &str,
+        thread_id: Option<&str>,
+        path: std::path::PathBuf,
+    ) -> Result<RequestId, RuntimeError> {
+        let local_id = local_id.to_owned();
+        let thread_id = thread_id.map(str::to_owned);
+        self.request_with(move |generation, request_id| Command::UploadAttachment {
+            generation,
+            request_id,
+            local_id,
+            thread_id,
+            path,
+        })
+    }
+
+    pub fn request_delete_attachment(
+        &mut self,
+        attachment_id: &str,
+    ) -> Result<RequestId, RuntimeError> {
+        let attachment_id = attachment_id.to_owned();
+        self.request_with(move |generation, request_id| Command::DeleteAttachment {
+            generation,
+            request_id,
+            attachment_id,
+        })
+    }
+
+    pub fn request_download_attachment(
+        &mut self,
+        attachment_id: &str,
+    ) -> Result<RequestId, RuntimeError> {
+        let attachment_id = attachment_id.to_owned();
+        self.request_with(move |generation, request_id| Command::DownloadAttachment {
+            generation,
+            request_id,
+            attachment_id,
+        })
     }
 
     fn request_with(

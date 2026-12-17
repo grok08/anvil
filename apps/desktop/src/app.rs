@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use anvil_client::Health;
 use anvil_client::dag::latest_leaf_in_subtree;
 use anvil_client::protocol::api::{
-    CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
+    AttachmentRecord, CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
     CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, MemoryInspectorSnapshot,
     ModelCatalog, NullableField, ParentTurnId, ResolveToolApprovalRequest, RevertThreadRequest,
     StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, TurnStatus,
@@ -30,6 +30,11 @@ use crate::views::sidebar::{LocalDate, SIDEBAR_WIDTH, draft_key_for, thread_time
 use crate::scenes;
 use crate::theme::{self, AnvilKit};
 use crate::turn::{LiveTurn, TurnState};
+use crate::uploads::{
+    AttachmentDeleteTarget, AttachmentStageStatus, AttachmentSubmissionSnapshot, StagedAttachment,
+    UploadTarget, filename_for_path, mime_type_for_path, snapshot_ready_attachments,
+    validate_attachment_path,
+};
 use crate::worker::{
     BackendError, BackendFailureKind, BackendMsg, BackendPayload, BackendReply, Clock,
     ConnectionGen, DEFAULT_SERVER_URL, InboxPoll, MAX_MESSAGES_PER_POLL, RequestId, RuntimeError,
@@ -117,6 +122,11 @@ pub struct SubmitIntent {
     pub incognito: bool,
     pub memory_mode: ThreadMemoryMode,
     pub parent_turn_id: ParentTurnId,
+    /// Ready-attachment snapshot frozen at submission (task 07.04). Prompt-only
+    /// retries carry an empty snapshot instead of whatever is staged now.
+    pub attachment_ids: Vec<String>,
+    pub attachment_local_ids: Vec<String>,
+    pub attachment_records: Vec<AttachmentRecord>,
 }
 
 /// Submission that may still be acknowledged (accepted) or superseded by a newer submit/edit.
@@ -140,10 +150,14 @@ pub struct SteerIntent {
     pub model_id: String,
     pub verify: bool,
     pub incognito: bool,
+    /// Ready-attachment snapshot frozen at submission (task 07.04).
+    pub attachment_ids: Vec<String>,
+    pub attachment_local_ids: Vec<String>,
+    pub attachment_records: Vec<AttachmentRecord>,
 }
 
 /// In-flight steer open request awaiting HTTP 200 acceptance and sequence installation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActiveSteer {
     pub client_message_id: String,
     pub submit_id: u64,
@@ -156,6 +170,12 @@ pub struct ActiveSteer {
     pub verify: bool,
     pub start_seq: StreamSeq,
     pub navigation_seq: u64,
+    /// Attachment snapshot frozen at submission; chips are consumed only when
+    /// the steer is accepted (or confirmed accepted after an uncertain loss).
+    pub attachment_ids: Vec<String>,
+    pub attachment_local_ids: Vec<String>,
+    pub attachment_records: Vec<AttachmentRecord>,
+    pub attachment_draft_key: String,
 }
 
 /// Targeted interrupt request awaiting its HTTP 200 `interrupted` result.
@@ -554,7 +574,7 @@ pub enum SendStage {
 }
 
 /// In-flight create-thread or open-turn request owned by the UI thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActiveSend {
     pub client_message_id: String,
     pub submit_id: u64,
@@ -567,10 +587,17 @@ pub struct ActiveSend {
     pub parent_turn_id: ParentTurnId,
     pub stage: SendStage,
     pub navigation_seq: u64,
+    /// Attachment snapshot frozen at submission; chips are consumed only when
+    /// the turn is accepted (or confirmed accepted after an uncertain loss).
+    pub attachment_ids: Vec<String>,
+    pub attachment_local_ids: Vec<String>,
+    pub attachment_records: Vec<AttachmentRecord>,
+    /// Draft scope the chips were staged in before any new-chat migration.
+    pub attachment_draft_key: String,
 }
 
 /// Accepted turn stream request bound to its dedicated reader.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StreamBinding {
     pub client_message_id: String,
     pub thread_id: String,
@@ -578,6 +605,7 @@ pub struct StreamBinding {
     pub submit_id: u64,
     pub prompt: String,
     pub model_id: String,
+    pub attachment_records: Vec<AttachmentRecord>,
     /// Server turn bound to this reader once its first event applies. `None` while pending.
     pub turn_id: Option<String>,
 }
@@ -611,6 +639,21 @@ pub struct ReconcileRequest {
     pub scope_key: String,
     pub kind: ReconcileKind,
     pub order: u64,
+}
+
+/// Attachment chips whose send outcome is uncertain (task 07.04). They stay
+/// staged — and the scope stays reconcile-blocked — until a fresh snapshot
+/// proves whether the server accepted the turn carrying them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAttachmentReconcile {
+    pub client_message_id: String,
+    /// Scopes the chips may live in (current and pre-migration draft keys).
+    pub scopes: Vec<String>,
+    pub local_ids: Vec<String>,
+    /// Current draft scope and sent prompt so a snapshot that proves
+    /// acceptance also clears the unchanged draft like a normal acknowledgement.
+    pub draft_key: String,
+    pub prompt: String,
 }
 
 /// Independent scroll state for one conversation/scope transcript.
@@ -902,6 +945,34 @@ pub struct AppState {
     pub awaiting_approval_thread_ids: HashSet<String>,
     pub sidebar_pane: PaneState,
     pub local_date: LocalDate,
+    /// Files accepted from the picker/drop target, keyed by the draft scope
+    /// they were bound to at acceptance time (task 07.02).
+    pub staged_attachments: HashMap<String, Vec<StagedAttachment>>,
+    /// In-flight upload requests routed back to their staged entry.
+    pub pending_uploads: HashMap<RequestId, UploadTarget>,
+    /// In-flight attachment removals routed back to their staged entry (or to
+    /// cleanup bookkeeping when the chip was already removed locally).
+    pub pending_attachment_deletes: HashMap<RequestId, AttachmentDeleteTarget>,
+    /// Server attachment IDs for which a `DELETE` cleanup has been issued.
+    /// Automatic cleanup is issued at most once per ID: duplicate presses,
+    /// delayed replies and failure replies never re-issue it.
+    pub attachment_cleanup_issued: HashSet<String>,
+    /// Cleanup failures for server IDs whose chip is already gone locally
+    /// (delayed upload success after removal), keyed by server ID.
+    pub attachment_cleanup_failures: HashMap<String, String>,
+    /// In-flight explicit attachment downloads routed by server ID (task 07.04).
+    pub pending_attachment_downloads: HashMap<RequestId, String>,
+    /// Bytes fetched through an explicit download action, keyed by server ID.
+    /// Bytes are never fetched automatically when a turn renders.
+    pub downloaded_attachments: HashMap<String, Vec<u8>>,
+    /// Latest explicit-download failure per server ID (`404` renders as
+    /// missing content, anything else as a download failure).
+    pub attachment_download_errors: HashMap<String, String>,
+    /// Uncertain attachment sends awaiting snapshot reconciliation, by scope.
+    pub pending_attachment_reconciliations: HashMap<String, PendingAttachmentReconcile>,
+    pub next_local_attachment_id: u64,
+    /// True while a file drag hovers the composer drop target.
+    pub attachment_drop_hover: bool,
 }
 
 impl Default for AppState {
@@ -1030,6 +1101,17 @@ impl Default for AppState {
             awaiting_approval_thread_ids: HashSet::new(),
             sidebar_pane: PaneState::new(SIDEBAR_WIDTH),
             local_date: LocalDate::default(),
+            staged_attachments: HashMap::new(),
+            pending_uploads: HashMap::new(),
+            pending_attachment_deletes: HashMap::new(),
+            attachment_cleanup_issued: HashSet::new(),
+            attachment_cleanup_failures: HashMap::new(),
+            pending_attachment_downloads: HashMap::new(),
+            downloaded_attachments: HashMap::new(),
+            attachment_download_errors: HashMap::new(),
+            pending_attachment_reconciliations: HashMap::new(),
+            next_local_attachment_id: 0,
+            attachment_drop_hover: false,
         }
     }
 }
@@ -1069,7 +1151,9 @@ fn build_start_turn_request_from(send: &ActiveSend) -> StartTurnRequest {
         flags: send
             .verify
             .then(PartialExperimentFlags::selective_verify_only),
-        attachment_ids: None,
+        // Send the submission-time snapshot exactly once; never re-read the
+        // staged chips when the create-thread stage advances to open-turn.
+        attachment_ids: (!send.attachment_ids.is_empty()).then(|| send.attachment_ids.clone()),
     }
 }
 
@@ -1090,6 +1174,7 @@ fn build_steer_turn_request_from(
     expected_turn_id: &str,
     model_id: &str,
     verify: bool,
+    attachment_ids: &[String],
 ) -> SteerTurnRequest {
     SteerTurnRequest {
         expected_turn_id: expected_turn_id.to_owned(),
@@ -1097,7 +1182,7 @@ fn build_steer_turn_request_from(
         client_message_id: Some(client_message_id.to_owned()),
         model_id: Some(model_selection_from_wire(model_id)),
         flags: verify.then(PartialExperimentFlags::selective_verify_only),
-        attachment_ids: None,
+        attachment_ids: (!attachment_ids.is_empty()).then(|| attachment_ids.to_owned()),
     }
 }
 
@@ -4113,6 +4198,38 @@ impl AppState {
             }
         }
         if current {
+            // Uncertain attachment send (task 07.04): every authoritative
+            // snapshot path (reconciliation fetch, thread re-selection/reload,
+            // refresh, fork/revert) must check the watch before
+            // `resolve_reconcile_blocks_for_thread` below can drop it. Only a
+            // turn carrying our client message proves the server accepted the
+            // chips; then — and only then — they are consumed so they can
+            // never be reused, and the unchanged draft is acknowledged.
+            // Without such a turn they stay staged for an explicit retry.
+            let entries: Vec<PendingAttachmentReconcile> = self
+                .pending_attachment_reconciliations
+                .iter()
+                .filter(|(key, _)| {
+                    key.as_str() == scope.as_str()
+                        || matches!(
+                            self.reconcile_kinds.get(*key),
+                            Some(ReconcileKind::ThreadSnapshot(id)) if id == &thread_id
+                        )
+                })
+                .filter(|(key, _)| self.reconcile_order_allows_resolution(key, order))
+                .map(|(_, entry)| entry.clone())
+                .collect();
+            for entry in entries {
+                let accepted = snapshot
+                    .turns
+                    .iter()
+                    .any(|turn| turn.client_message_id == entry.client_message_id);
+                if accepted {
+                    changed |= self.consume_accepted_attachments(&entry.scopes, &entry.local_ids);
+                    changed |=
+                        self.acknowledge_reconciled_submission(&entry.draft_key, &entry.prompt);
+                }
+            }
             if let Some(id) = remote {
                 changed |= self.protect_running_turn(&thread_id, &id);
             } else {
@@ -4272,6 +4389,21 @@ impl AppState {
                     self.runtime.take_request(request_id);
                     self.runtime.record_applied();
                     return self.apply_memory_feedback_reply(request_id, result);
+                }
+                if self.pending_uploads.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_upload_reply(request_id, result);
+                }
+                if self.pending_attachment_deletes.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_attachment_delete_reply(request_id, result);
+                }
+                if self.pending_attachment_downloads.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_attachment_download_reply(request_id, result);
                 }
                 if self.pending_renames.contains_key(&request_id) {
                     self.runtime.take_request(request_id);
@@ -4438,6 +4570,9 @@ impl AppState {
                     | Ok(BackendReply::TemporalFactUpdated(_))
                     | Ok(BackendReply::TemporalFactDeleted { .. })
                     | Ok(BackendReply::EpisodeDeleted { .. })
+                    | Ok(BackendReply::AttachmentUploaded { .. })
+                    | Ok(BackendReply::AttachmentDeleted { .. })
+                    | Ok(BackendReply::AttachmentDownloaded { .. })
                     | Ok(BackendReply::MemoryFeedbackSubmitted(_)) => false,
                     Err(error) => {
                         if pending
@@ -4738,6 +4873,30 @@ impl AppState {
                 self.refresh_effective_incognito(&old_key);
                 self.refresh_effective_incognito(&created_key);
                 self.unresolved_thread_scopes.remove(&old_key);
+                // Staged attachments follow the new-chat scope into the created
+                // thread (task 07.04), so the chips stay visible — and can be
+                // consumed by local ID — under the thread's own scope. In-flight
+                // upload/delete targets captured the old key and are remapped.
+                if let Some(mut entries) = self.staged_attachments.remove(&old_key) {
+                    for entry in &mut entries {
+                        entry.draft_key = created_key.clone();
+                        entry.thread_id = Some(thread.id.clone());
+                    }
+                    self.staged_attachments
+                        .entry(created_key.clone())
+                        .or_default()
+                        .extend(entries);
+                }
+                for target in self.pending_uploads.values_mut() {
+                    if target.draft_key == old_key {
+                        target.draft_key = created_key.clone();
+                    }
+                }
+                for target in self.pending_attachment_deletes.values_mut() {
+                    if target.draft_key.as_deref() == Some(old_key.as_str()) {
+                        target.draft_key = Some(created_key.clone());
+                    }
+                }
                 if let Some(pending) = self.pending_submissions.get_mut(&send.submit_id) {
                     pending.draft_key = created_key.clone();
                 }
@@ -4827,18 +4986,28 @@ impl AppState {
             StreamBinding {
                 thread_id: thread_id.clone(),
                 draft_key: send.draft_key.clone(),
-                client_message_id: send.client_message_id,
+                client_message_id: send.client_message_id.clone(),
                 submit_id: send.submit_id,
                 prompt: send.prompt.clone(),
                 model_id: send.model_id.clone(),
+                attachment_records: send.attachment_records.clone(),
                 turn_id: None,
             },
         );
+        // Definite acceptance is the only prompt-path boundary that consumes
+        // chips: exactly the snapshot's local IDs leave the composer, while
+        // anything staged/uploaded since the snapshot stays behind.
+        let scopes = vec![send.attachment_draft_key.clone(), send.draft_key.clone()];
+        self.consume_accepted_attachments(&scopes, &send.attachment_local_ids.clone());
         let _ = self.acknowledge_submission(send.submit_id);
         self.turn_state.set_clock(self.runtime.clock());
         self.note_stream_acceptance(&thread_id);
-        self.turn_state
-            .accept_turn(&thread_id, send.prompt, send.model_id);
+        self.turn_state.accept_turn_with_attachments(
+            &thread_id,
+            send.prompt.clone(),
+            send.model_id.clone(),
+            send.attachment_records.clone(),
+        );
         self.correlate_pending(&thread_id, None);
         // Clear stale submission diagnostics for this conversation when a new open is accepted.
         let scope = self.thread_scope_key(&thread_id);
@@ -4865,25 +5034,31 @@ impl AppState {
         self.runtime
             .record_stream_sequence(thread_id.clone(), steer.start_seq.saturating_sub(1));
         self.turn_state.set_clock(self.runtime.clock());
-        self.turn_state.accept_steer(
+        self.turn_state.accept_steer_with_attachments(
             &thread_id,
             steer.prompt.clone(),
             steer.model_id.clone(),
             steer.start_seq,
+            steer.attachment_records.clone(),
         );
         if let Some(previous) = previous_terminal {
             self.archive_terminal_turn(&thread_id, previous);
         }
+        // Acceptance boundary (task 07.04): consume exactly the steered
+        // snapshot's chips; a 409 rejection never reaches this point.
+        let scopes = vec![steer.attachment_draft_key.clone(), steer.draft_key.clone()];
+        self.consume_accepted_attachments(&scopes, &steer.attachment_local_ids.clone());
         let recovery_scope = self.recovery_scope_for_thread(&thread_id);
         self.active_streams.insert(
             request_id,
             StreamBinding {
                 thread_id: thread_id.clone(),
                 draft_key: steer.draft_key.clone(),
-                client_message_id: steer.client_message_id,
+                client_message_id: steer.client_message_id.clone(),
                 submit_id: steer.submit_id,
                 prompt: steer.prompt.clone(),
                 model_id: steer.model_id.clone(),
+                attachment_records: steer.attachment_records.clone(),
                 turn_id: None,
             },
         );
@@ -5109,7 +5284,14 @@ impl AppState {
     }
 
     fn resolve_reconcile_scope(&mut self, scope_key: &str) -> bool {
-        let mut changed = self.reconcile_blocked_scopes.remove(scope_key);
+        // A resolved scope no longer needs its uncertain-attachment watch:
+        // either the snapshot already consumed accepted chips, or it proved
+        // the write never landed and the chips stay for an explicit retry.
+        let mut changed = self
+            .pending_attachment_reconciliations
+            .remove(scope_key)
+            .is_some();
+        changed |= self.reconcile_blocked_scopes.remove(scope_key);
         if self.reconcile_kinds.remove(scope_key).is_some() {
             changed = true;
         }
@@ -5191,6 +5373,26 @@ impl AppState {
         let mut changed = self.fail_submission(send.submit_id, &recovery_scope, error);
         if ambiguous {
             let kind = Self::reconcile_kind_for_send(&send);
+            // Uncertain outcome (task 07.04): chips stay staged and the scope
+            // stays blocked until a fresh thread snapshot proves whether the
+            // server accepted this client message carrying them. A thread
+            // list cannot prove that, so create-stage losses keep their chips
+            // for an explicit retry instead.
+            if matches!(kind, ReconcileKind::ThreadSnapshot(_))
+                && !send.attachment_local_ids.is_empty()
+            {
+                let entry = PendingAttachmentReconcile {
+                    client_message_id: send.client_message_id.clone(),
+                    scopes: vec![send.attachment_draft_key.clone(), send.draft_key.clone()],
+                    local_ids: send.attachment_local_ids.clone(),
+                    draft_key: send.draft_key.clone(),
+                    prompt: send.prompt.clone(),
+                };
+                changed |= self
+                    .pending_attachment_reconciliations
+                    .insert(recovery_scope.clone(), entry)
+                    .is_none();
+            }
             changed |= self.schedule_reconciliation(&recovery_scope, kind);
         }
         changed
@@ -5201,6 +5403,19 @@ impl AppState {
         let recovery_scope = self.recovery_scope_for_steer(steer);
         let mut changed = self.fail_submission(steer.submit_id, &recovery_scope, error);
         if ambiguous {
+            if !steer.attachment_local_ids.is_empty() {
+                let entry = PendingAttachmentReconcile {
+                    client_message_id: steer.client_message_id.clone(),
+                    scopes: vec![steer.attachment_draft_key.clone(), steer.draft_key.clone()],
+                    local_ids: steer.attachment_local_ids.clone(),
+                    draft_key: steer.draft_key.clone(),
+                    prompt: steer.prompt.clone(),
+                };
+                changed |= self
+                    .pending_attachment_reconciliations
+                    .insert(recovery_scope.clone(), entry)
+                    .is_none();
+            }
             let kind = ReconcileKind::ThreadSnapshot(steer.thread_id.clone());
             changed |= self.schedule_reconciliation(&recovery_scope, kind);
         }
@@ -5264,6 +5479,9 @@ impl AppState {
                         return true;
                     }
                 }
+                // Uncertain attachment consumption happens inside
+                // `install_snapshot`, so this reconciliation fetch and every
+                // other authoritative snapshot path behave identically.
                 self.install_snapshot(snapshot, reconcile.order, false);
                 true
             }
@@ -5412,6 +5630,7 @@ impl AppState {
             &intent.expected_turn_id,
             &intent.model_id,
             intent.verify,
+            &intent.attachment_ids,
         );
         match self
             .runtime
@@ -5432,6 +5651,10 @@ impl AppState {
                         verify: intent.verify,
                         start_seq,
                         navigation_seq: self.navigation_seq,
+                        attachment_ids: intent.attachment_ids.clone(),
+                        attachment_local_ids: intent.attachment_local_ids.clone(),
+                        attachment_records: intent.attachment_records.clone(),
+                        attachment_draft_key: intent.draft_key.clone(),
                     },
                 );
             }
@@ -5494,6 +5717,10 @@ impl AppState {
                 SendStage::CreatingThread
             },
             navigation_seq: self.navigation_seq,
+            attachment_ids: intent.attachment_ids.clone(),
+            attachment_local_ids: intent.attachment_local_ids.clone(),
+            attachment_records: intent.attachment_records.clone(),
+            attachment_draft_key: intent.draft_key.clone(),
         };
         if origin != intent.server_origin {
             return self.fail_send_values(
@@ -5889,6 +6116,535 @@ impl AppState {
     /// Stable element key for the active conversation's timeline scroll viewport.
     pub fn timeline_scroll_key(&self) -> String {
         crate::views::timeline::scroll_key_for_scope(&self.timeline_scope())
+    }
+
+    /// Single staging path for native picker selections and drop-target files
+    /// (task 07.02). Each path gets a fresh local ID bound to the current
+    /// draft scope before any asynchronous read; directories, unavailable
+    /// paths and files over the 20 MiB server cap become error entries and
+    /// never reach a worker. Valid files are read and uploaded on a worker.
+    /// Returns whether visible state changed. Picker cancellation never
+    /// reaches this method (the dialog callback is a no-op for `Ok(None)`).
+    pub fn accept_attachment_files(&mut self, paths: &[std::path::PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let draft_key = self.draft_key();
+        let thread_id = self.selected_thread_id.clone();
+        let mut changed = false;
+        for path in paths {
+            self.next_local_attachment_id = self.next_local_attachment_id.saturating_add(1);
+            let local_id = format!("local-att-{}", self.next_local_attachment_id);
+            let filename = filename_for_path(path);
+            let (status, size_bytes, error) = match validate_attachment_path(path) {
+                Ok(size) => (AttachmentStageStatus::Uploading, size, None),
+                Err(message) => (AttachmentStageStatus::Error, 0, Some(message)),
+            };
+            let entry = StagedAttachment {
+                local_id: local_id.clone(),
+                draft_key: draft_key.clone(),
+                thread_id: thread_id.clone(),
+                path: path.clone(),
+                filename,
+                mime_type: mime_type_for_path(path).to_owned(),
+                size_bytes,
+                status,
+                record: None,
+                error,
+                removing: false,
+                delete_error: None,
+            };
+            let dispatch = entry.status == AttachmentStageStatus::Uploading;
+            self.staged_attachments
+                .entry(draft_key.clone())
+                .or_default()
+                .push(entry);
+            changed = true;
+            if dispatch {
+                match self.runtime.request_upload_attachment(
+                    &local_id,
+                    thread_id.as_deref(),
+                    path.clone(),
+                ) {
+                    Ok(request_id) => {
+                        self.pending_uploads.insert(
+                            request_id,
+                            UploadTarget {
+                                local_id: local_id.clone(),
+                                draft_key: draft_key.clone(),
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        let message = format!(
+                            "Could not start upload: {}",
+                            BackendError::from(error).message
+                        );
+                        if let Some(staged) =
+                            self.staged_attachments
+                                .get_mut(&draft_key)
+                                .and_then(|entries| {
+                                    entries.iter_mut().find(|item| item.local_id == local_id)
+                                })
+                        {
+                            staged.status = AttachmentStageStatus::Error;
+                            staged.error = Some(message);
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Staged attachments bound to the currently selected draft scope.
+    pub fn staged_attachments_for_current_scope(&self) -> &[StagedAttachment] {
+        self.staged_attachments
+            .get(&self.draft_key())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// True while any attachment in the current scope is still uploading.
+    pub fn has_uploading_attachments_for_current_scope(&self) -> bool {
+        self.staged_attachments_for_current_scope()
+            .iter()
+            .any(|entry| entry.status == AttachmentStageStatus::Uploading)
+    }
+
+    /// True while any attachment in the current scope is unresolved: still
+    /// uploading, or a removal whose server reply is still in flight. Failed
+    /// uploads are resolved as errors (retryable/removable) and do not block
+    /// submit, matching the web composer gate.
+    pub fn has_unresolved_attachments_for_current_scope(&self) -> bool {
+        self.staged_attachments_for_current_scope()
+            .iter()
+            .any(|entry| entry.status == AttachmentStageStatus::Uploading || entry.removing)
+    }
+
+    /// Freezes the sendable ready attachments of `draft_key` for one
+    /// submission to `target_thread_id` (task 07.04). Called once at submit
+    /// time; later uploads never join an in-flight snapshot.
+    pub fn submission_attachment_snapshot(
+        &self,
+        draft_key: &str,
+        target_thread_id: Option<&str>,
+    ) -> AttachmentSubmissionSnapshot {
+        let empty: &[StagedAttachment] = &[];
+        let entries = self
+            .staged_attachments
+            .get(draft_key)
+            .map_or(empty, Vec::as_slice);
+        snapshot_ready_attachments(entries, target_thread_id)
+    }
+
+    /// Snapshot for the currently selected composer scope/thread.
+    pub fn current_scope_attachment_snapshot(&self) -> AttachmentSubmissionSnapshot {
+        self.submission_attachment_snapshot(&self.draft_key(), self.selected_thread_id.as_deref())
+    }
+
+    /// Removes exactly the chips named by an accepted submission snapshot
+    /// from any of `scopes` (the pre-migration scope first, then the current
+    /// one). Chips staged or uploaded after the snapshot are untouched, and
+    /// a server ID is never consumed twice because its chip is gone.
+    pub fn consume_accepted_attachments(
+        &mut self,
+        scopes: &[String],
+        local_ids: &[String],
+    ) -> bool {
+        if local_ids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut previous: Option<&str> = None;
+        for scope in scopes {
+            if previous == Some(scope.as_str()) {
+                continue;
+            }
+            previous = Some(scope.as_str());
+            if let Some(entries) = self.staged_attachments.get_mut(scope) {
+                let before = entries.len();
+                entries.retain(|entry| !local_ids.contains(&entry.local_id));
+                changed |= entries.len() != before;
+            }
+        }
+        changed
+    }
+
+    fn staged_entry_mut(
+        &mut self,
+        draft_key: &str,
+        local_id: &str,
+    ) -> Option<&mut StagedAttachment> {
+        self.staged_attachments
+            .get_mut(draft_key)
+            .and_then(|entries| entries.iter_mut().find(|item| item.local_id == local_id))
+    }
+
+    /// Re-uploads one failed chip in the current scope. The path is
+    /// re-validated first, so a file deleted or grown past the cap since
+    /// staging stays an error and never reaches a worker. Ready/uploading
+    /// chips and chips from other scopes are untouched.
+    pub fn retry_staged_attachment(&mut self, local_id: &str) -> bool {
+        let draft_key = self.draft_key();
+        let Some(entry) = self.staged_entry_mut(&draft_key, local_id) else {
+            return false;
+        };
+        if entry.status != AttachmentStageStatus::Error || entry.removing {
+            return false;
+        }
+        let path = entry.path.clone();
+        let thread_id = entry.thread_id.clone();
+        match validate_attachment_path(&path) {
+            Err(message) => {
+                entry.error = Some(message);
+                entry.delete_error = None;
+                true
+            }
+            Ok(size) => {
+                entry.status = AttachmentStageStatus::Uploading;
+                entry.size_bytes = size;
+                entry.record = None;
+                entry.error = None;
+                entry.delete_error = None;
+                match self
+                    .runtime
+                    .request_upload_attachment(local_id, thread_id.as_deref(), path)
+                {
+                    Ok(request_id) => {
+                        self.pending_uploads.insert(
+                            request_id,
+                            UploadTarget {
+                                local_id: local_id.to_owned(),
+                                draft_key,
+                            },
+                        );
+                        true
+                    }
+                    Err(error) => {
+                        let message = format!(
+                            "Could not start upload: {}",
+                            BackendError::from(error).message
+                        );
+                        if let Some(entry) = self.staged_entry_mut(&draft_key, local_id) {
+                            entry.status = AttachmentStageStatus::Error;
+                            entry.error = Some(message);
+                        }
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes one chip from the current scope (task 07.03).
+    ///
+    /// Ready, unlinked records stay visible as `Removing…` until the API
+    /// `DELETE` reply lands: a linked-file 409 or a failed cleanup keeps the
+    /// chip with a visible removal error instead of silently dropping it.
+    /// A record already committed to a turn is never sent to `DELETE`.
+    /// Uploading/error chips have no server record yet and are removed
+    /// locally at once; for an uploading chip the pending-upload mapping is
+    /// deliberately kept so a delayed success can still issue the cleanup
+    /// for the record the server created (see `apply_upload_reply`).
+    pub fn remove_staged_attachment(&mut self, local_id: &str) -> bool {
+        let draft_key = self.draft_key();
+        let Some(entry) = self.staged_attachments.get(&draft_key).and_then(|entries| {
+            entries
+                .iter()
+                .find(|item| item.local_id == local_id)
+                .cloned()
+        }) else {
+            return false;
+        };
+        if entry.removing {
+            return false;
+        }
+        let Some(record) = entry.record.clone() else {
+            if let Some(entries) = self.staged_attachments.get_mut(&draft_key) {
+                entries.retain(|item| item.local_id != local_id);
+            }
+            return true;
+        };
+        if record.turn_id.is_some() {
+            let message = "Already linked to a turn; it cannot be removed".to_owned();
+            let Some(entry) = self.staged_entry_mut(&draft_key, local_id) else {
+                return false;
+            };
+            if entry.delete_error.as_ref() == Some(&message) {
+                return false;
+            }
+            entry.delete_error = Some(message);
+            return true;
+        }
+        if self.attachment_cleanup_issued.contains(&record.id) {
+            // The single allowed cleanup was already sent for this ID
+            // (delayed reply, 409 or another failure): never toggle the chip
+            // into `Removing…` without an in-flight request, or it would be
+            // stuck until reconnect. Keep the chip and its last error.
+            return false;
+        }
+        if let Some(entry) = self.staged_entry_mut(&draft_key, local_id) {
+            entry.removing = true;
+            entry.delete_error = None;
+        }
+        self.issue_attachment_cleanup(
+            &record.id,
+            AttachmentDeleteTarget {
+                local_id: Some(local_id.to_owned()),
+                draft_key: Some(draft_key),
+                attachment_id: record.id.clone(),
+            },
+        )
+    }
+
+    /// Issues the single allowed `DELETE` cleanup for one server ID.
+    /// Returns whether visible/bookkeeping state changed. An ID already in
+    /// `attachment_cleanup_issued` never issues a second automatic cleanup,
+    /// whatever the earlier outcome was.
+    fn issue_attachment_cleanup(
+        &mut self,
+        attachment_id: &str,
+        target: AttachmentDeleteTarget,
+    ) -> bool {
+        if self.attachment_cleanup_issued.contains(attachment_id) {
+            return false;
+        }
+        match self.runtime.request_delete_attachment(attachment_id) {
+            Ok(request_id) => {
+                self.attachment_cleanup_issued
+                    .insert(attachment_id.to_owned());
+                self.pending_attachment_deletes.insert(request_id, target);
+                true
+            }
+            Err(error) => {
+                // Nothing was sent, so the ID is not marked issued; surface
+                // the failure on the chip (or in the failure log when the
+                // chip is already gone) instead of dropping the record.
+                let message = format!("Could not remove: {}", BackendError::from(error).message);
+                match (&target.draft_key, &target.local_id) {
+                    (Some(draft_key), Some(local_id)) => {
+                        if let Some(entry) = self.staged_entry_mut(draft_key, local_id) {
+                            entry.removing = false;
+                            entry.delete_error = Some(message);
+                            return true;
+                        }
+                        false
+                    }
+                    _ => {
+                        self.attachment_cleanup_failures
+                            .insert(attachment_id.to_owned(), message);
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    /// Explicitly downloads one saved attachment's bytes (task 07.04).
+    /// Rendering never fetches bytes; only this action (the saved-attachment
+    /// Download button) issues a request. Duplicate presses while one is in
+    /// flight are ignored.
+    pub fn request_attachment_download(&mut self, attachment_id: &str) -> bool {
+        if attachment_id.trim().is_empty()
+            || self
+                .pending_attachment_downloads
+                .values()
+                .any(|pending| pending == attachment_id)
+        {
+            return false;
+        }
+        match self.runtime.request_download_attachment(attachment_id) {
+            Ok(request_id) => {
+                self.pending_attachment_downloads
+                    .insert(request_id, attachment_id.to_owned());
+                self.attachment_download_errors.remove(attachment_id);
+                true
+            }
+            Err(error) => {
+                self.attachment_download_errors.insert(
+                    attachment_id.to_owned(),
+                    format!("Could not download: {}", BackendError::from(error).message),
+                );
+                true
+            }
+        }
+    }
+
+    /// True while an explicit download for `attachment_id` is in flight.
+    pub fn attachment_download_pending(&self, attachment_id: &str) -> bool {
+        self.pending_attachment_downloads
+            .values()
+            .any(|pending| pending == attachment_id)
+    }
+
+    fn apply_attachment_download_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(attachment_id) = self.pending_attachment_downloads.remove(&request_id) else {
+            return false;
+        };
+        match result {
+            Ok(BackendReply::AttachmentDownloaded {
+                attachment_id: replied_id,
+                download,
+            }) if replied_id == attachment_id => {
+                self.downloaded_attachments
+                    .insert(attachment_id.clone(), download.bytes);
+                self.attachment_download_errors.remove(&attachment_id);
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                let message = if error.is_http_status(404) {
+                    "Attachment content is missing".to_owned()
+                } else {
+                    format!("Could not download: {}", error.message)
+                };
+                let changed = self.attachment_download_errors.get(&attachment_id) != Some(&message);
+                self.attachment_download_errors
+                    .insert(attachment_id, message);
+                changed
+            }
+        }
+    }
+
+    fn remove_staged_chip(&mut self, draft_key: &str, local_id: &str) -> bool {
+        let Some(entries) = self.staged_attachments.get_mut(draft_key) else {
+            return false;
+        };
+        let before = entries.len();
+        entries.retain(|item| item.local_id != local_id);
+        entries.len() != before
+    }
+
+    /// Applies one removal reply. Success (including a 404: the record is
+    /// already gone) retires the chip; a 409 keeps the chip with an explicit
+    /// linked-file error; any other failure keeps the chip with a removal
+    /// error. Failures for chips already removed locally are logged in
+    /// `attachment_cleanup_failures` and never resurrect a chip.
+    fn apply_attachment_delete_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_attachment_deletes.remove(&request_id) else {
+            return false;
+        };
+        match result {
+            Ok(BackendReply::AttachmentDeleted { attachment_id })
+                if attachment_id == target.attachment_id =>
+            {
+                match (&target.draft_key, &target.local_id) {
+                    (Some(draft_key), Some(local_id)) => {
+                        self.remove_staged_chip(draft_key, local_id)
+                    }
+                    _ => true,
+                }
+            }
+            Ok(_) => false,
+            Err(error) => {
+                if error.is_http_status(404) {
+                    return match (&target.draft_key, &target.local_id) {
+                        (Some(draft_key), Some(local_id)) => {
+                            self.remove_staged_chip(draft_key, local_id)
+                        }
+                        _ => true,
+                    };
+                }
+                let message = if error.is_http_status(409) {
+                    "Already linked to a turn; it cannot be removed".to_owned()
+                } else {
+                    format!("Could not remove: {}", error.message)
+                };
+                match (&target.draft_key, &target.local_id) {
+                    (Some(draft_key), Some(local_id)) => {
+                        let Some(entry) = self.staged_entry_mut(draft_key, local_id) else {
+                            self.attachment_cleanup_failures
+                                .insert(target.attachment_id.clone(), message);
+                            return true;
+                        };
+                        entry.removing = false;
+                        entry.delete_error = Some(message);
+                        true
+                    }
+                    _ => {
+                        self.attachment_cleanup_failures
+                            .insert(target.attachment_id.clone(), message);
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies one upload reply to the entry captured in its `UploadTarget`,
+    /// even if the user has since switched conversations (the entry stays in
+    /// its original scope and only renders when that scope is selected again).
+    /// A delayed success for a chip removed locally while uploading issues
+    /// the one allowed cleanup for the new server record instead of
+    /// resurrecting the chip; a linked record is never deleted.
+    fn apply_upload_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_uploads.remove(&request_id) else {
+            return false;
+        };
+        let present = self
+            .staged_attachments
+            .get(&target.draft_key)
+            .is_some_and(|entries| entries.iter().any(|item| item.local_id == target.local_id));
+        if !present {
+            if let Ok(BackendReply::AttachmentUploaded { local_id, record }) = result
+                && local_id == target.local_id
+            {
+                if record.turn_id.is_some() {
+                    self.attachment_cleanup_failures.insert(
+                        record.id,
+                        "Already linked to a turn; it cannot be removed".to_owned(),
+                    );
+                    return true;
+                }
+                let attachment_id = record.id.clone();
+                return self.issue_attachment_cleanup(
+                    &attachment_id,
+                    AttachmentDeleteTarget {
+                        local_id: None,
+                        draft_key: None,
+                        attachment_id: attachment_id.clone(),
+                    },
+                );
+            }
+            return false;
+        }
+        let Some(staged) = self.staged_entry_mut(&target.draft_key, &target.local_id) else {
+            return false;
+        };
+        if staged.status != AttachmentStageStatus::Uploading {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::AttachmentUploaded { local_id, record })
+                if local_id == target.local_id =>
+            {
+                staged.size_bytes = record.size_bytes;
+                staged.record = Some(record);
+                staged.status = AttachmentStageStatus::Ready;
+                staged.error = None;
+                staged.delete_error = None;
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                staged.status = AttachmentStageStatus::Error;
+                staged.error = Some(error.message);
+                true
+            }
+        }
     }
 
     fn effective_incognito_scope(&self, key: &str) -> bool {
@@ -6359,9 +7115,15 @@ impl AppState {
         true
     }
 
-    /// Whether the composer may submit: non-empty trimmed text and no active IME preedit.
+    /// Whether the composer may submit: non-empty trimmed text, no active IME
+    /// preedit, and no unresolved attachment (uploading or removing) in the
+    /// current draft scope. A ready snapshot is frozen at submit time (07.04);
+    /// a failed chip stays retryable without blocking a text-only send,
+    /// matching the web composer.
     pub fn can_submit_composer(&self) -> bool {
-        !self.draft.is_composing() && !self.draft.text.trim().is_empty()
+        !self.draft.is_composing()
+            && !self.draft.text.trim().is_empty()
+            && !self.has_unresolved_attachments_for_current_scope()
     }
 
     /// Emits one submit intent with the selected model and Verify setting. While the selected
@@ -6385,9 +7147,14 @@ impl AppState {
     }
 
     fn emit_submit_intent(&mut self, prompt: String) -> bool {
+        // Freeze the ready-attachment snapshot now (task 07.04): the intent
+        // carries these exact IDs/records through create-thread and open-turn,
+        // so a file uploaded after submission is never swept into this send.
+        let snapshot = self.current_scope_attachment_snapshot();
         self.emit_submit_intent_with_parent(
             prompt,
             self.branch_parent.clone().unwrap_or(ParentTurnId::Omitted),
+            snapshot,
         )
     }
 
@@ -6395,6 +7162,7 @@ impl AppState {
         &mut self,
         prompt: String,
         parent_turn_id: ParentTurnId,
+        snapshot: AttachmentSubmissionSnapshot,
     ) -> bool {
         self.next_submit_id = self.next_submit_id.saturating_add(1);
         let submit_id = self.next_submit_id;
@@ -6415,6 +7183,9 @@ impl AppState {
             incognito: self.is_draft_incognito(),
             memory_mode: self.active_memory_mode(),
             parent_turn_id,
+            attachment_ids: snapshot.ids(),
+            attachment_local_ids: snapshot.local_ids,
+            attachment_records: snapshot.records,
         };
         self.last_submit_intent = Some(intent.clone());
         self.submit_intents.push(intent);
@@ -6446,7 +7217,13 @@ impl AppState {
             return false;
         }
         // Retry resends the failed prompt under the current leaf, not an unrelated branch parent.
-        self.emit_submit_intent_with_parent(prompt.to_owned(), ParentTurnId::Omitted)
+        // It is prompt-only: whatever is staged in the composer now must not be
+        // attached to a retry of an older prompt (task 07.04).
+        self.emit_submit_intent_with_parent(
+            prompt.to_owned(),
+            ParentTurnId::Omitted,
+            AttachmentSubmissionSnapshot::default(),
+        )
     }
 
     /// Sends a follow-up suggestion through the normal composer path: replace the active draft
@@ -6457,6 +7234,7 @@ impl AppState {
             return false;
         }
         let can_submit = !self.draft.is_composing()
+            && !self.has_unresolved_attachments_for_current_scope()
             && !self.submission_busy_for_selected()
             && !self.is_reconcile_blocked_for_selected()
             && if self.is_selected_streaming() {
@@ -6492,6 +7270,7 @@ impl AppState {
         self.next_submit_id = self.next_submit_id.saturating_add(1);
         let submit_id = self.next_submit_id;
         let draft_key = self.draft_key();
+        let snapshot = self.submission_attachment_snapshot(&draft_key, Some(thread_id.as_str()));
         let intent = SteerIntent {
             submit_id,
             server_origin: self
@@ -6507,6 +7286,9 @@ impl AppState {
             model_id: self.selected_model_request_id(),
             verify: self.verify,
             incognito: self.is_draft_incognito(),
+            attachment_ids: snapshot.ids(),
+            attachment_local_ids: snapshot.local_ids,
+            attachment_records: snapshot.records,
         };
         self.last_steer_intent = Some(intent.clone());
         self.steer_intents.push(intent);
@@ -7606,6 +8388,33 @@ impl AppState {
         changed
     }
 
+    /// Clears the unchanged draft for a submission proven accepted by the
+    /// reconciliation snapshot (task 07.04), mirroring `acknowledge_submission`.
+    /// Newer edits in that scope are preserved.
+    fn acknowledge_reconciled_submission(&mut self, draft_key: &str, prompt: &str) -> bool {
+        let active_key = self.draft_key();
+        let current = if active_key == draft_key {
+            self.draft.text.trim().to_owned()
+        } else {
+            self.scoped_drafts
+                .get(draft_key)
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_default()
+        };
+        if current.is_empty() || current != prompt.trim() {
+            return false;
+        }
+        if active_key == draft_key {
+            self.draft.replace_text("");
+            self.record_active_draft();
+        } else {
+            self.scoped_drafts.remove(draft_key);
+            self.session_draft_scopes.remove(draft_key);
+        }
+        self.sync_draft_persistence();
+        true
+    }
+
     /// Restores a submitted prompt after a stream fails before its first turn event binds,
     /// only when the draft scope has no newer edit.
     fn restore_submitted_prompt(&mut self, binding: &StreamBinding) -> bool {
@@ -7956,6 +8765,53 @@ impl AppState {
         let mut changed = self.turn_state.retire_all_live();
         self.turn_state.cancel_approval_resolutions();
         self.pending_requests.clear();
+        // Task 07.04: downloads never survive a generation change (their old
+        // replies are dropped), and in-flight uncertain sends keep their
+        // attachment watch so the reconciling snapshot can still consume
+        // chips the server accepted. An origin change drops server-specific
+        // bytes and watches entirely.
+        self.pending_attachment_downloads.clear();
+        if origin_changed {
+            self.downloaded_attachments.clear();
+            self.attachment_download_errors.clear();
+            self.pending_attachment_reconciliations.clear();
+        } else {
+            for send in self.active_sends.values() {
+                if matches!(
+                    Self::reconcile_kind_for_send(send),
+                    ReconcileKind::ThreadSnapshot(_)
+                ) && !send.attachment_local_ids.is_empty()
+                {
+                    self.pending_attachment_reconciliations.insert(
+                        self.recovery_scope_for_send(send),
+                        PendingAttachmentReconcile {
+                            client_message_id: send.client_message_id.clone(),
+                            scopes: vec![send.attachment_draft_key.clone(), send.draft_key.clone()],
+                            local_ids: send.attachment_local_ids.clone(),
+                            draft_key: send.draft_key.clone(),
+                            prompt: send.prompt.clone(),
+                        },
+                    );
+                }
+            }
+            for steer in self.active_steers.values() {
+                if !steer.attachment_local_ids.is_empty() {
+                    self.pending_attachment_reconciliations.insert(
+                        self.recovery_scope_for_steer(steer),
+                        PendingAttachmentReconcile {
+                            client_message_id: steer.client_message_id.clone(),
+                            scopes: vec![
+                                steer.attachment_draft_key.clone(),
+                                steer.draft_key.clone(),
+                            ],
+                            local_ids: steer.attachment_local_ids.clone(),
+                            draft_key: steer.draft_key.clone(),
+                            prompt: steer.prompt.clone(),
+                        },
+                    );
+                }
+            }
+        }
         self.active_sends.clear();
         self.active_steers.clear();
         self.active_streams.clear();
@@ -7980,6 +8836,48 @@ impl AppState {
         self.pending_fact_deletes.clear();
         self.pending_episode_deletes.clear();
         self.pending_memory_feedback.clear();
+        self.pending_uploads.clear();
+        if origin_changed {
+            self.staged_attachments.clear();
+            self.pending_attachment_deletes.clear();
+            self.attachment_cleanup_issued.clear();
+            self.attachment_cleanup_failures.clear();
+            self.attachment_drop_hover = false;
+        } else {
+            // Old-generation removal replies are dropped too: chips stuck in
+            // `Removing…` become removable again with a visible error, and
+            // their IDs leave the issued set so an explicit retry may send
+            // the cleanup the interrupted attempt never confirmed.
+            let interrupted_deletes: Vec<String> = self
+                .pending_attachment_deletes
+                .values()
+                .map(|target| target.attachment_id.clone())
+                .collect();
+            self.pending_attachment_deletes.clear();
+            for attachment_id in &interrupted_deletes {
+                self.attachment_cleanup_issued.remove(attachment_id);
+            }
+            for entries in self.staged_attachments.values_mut() {
+                for entry in entries.iter_mut() {
+                    if entry.removing {
+                        entry.removing = false;
+                        entry.delete_error =
+                            Some("Removal interrupted by connection restart".to_owned());
+                    }
+                }
+            }
+            // The old generation's upload replies are dropped; never leave
+            // in-flight staged files stuck in `Uploading` or let a stale
+            // reply flip them to Ready after the connection restarted.
+            for entries in self.staged_attachments.values_mut() {
+                for entry in entries.iter_mut() {
+                    if entry.status == AttachmentStageStatus::Uploading {
+                        entry.status = AttachmentStageStatus::Error;
+                        entry.error = Some("Upload interrupted by connection restart".to_owned());
+                    }
+                }
+            }
+        }
         self.memory_facts = MemoryFactsUi::default();
         self.memory_manage = MemoryManageUi::default();
         self.memory_inspector.snapshot = None;
