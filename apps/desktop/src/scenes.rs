@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anvil_client::protocol::api::{
-    ModelCatalog, ThreadSnapshot, ThreadSummary, TurnItemContent, TurnItemRecord, TurnRecord,
-    TurnStatus,
+    ModelCatalog, ParentTurnId, ThreadSnapshot, ThreadSummary, TurnItemContent, TurnItemRecord,
+    TurnRecord, TurnStatus,
 };
 use anvil_client::protocol::events::{
     AgentMessageDeltaEvent, ItemDisplayRole, ItemEnvelope, ItemStartedEvent, SourceKind,
@@ -1483,6 +1483,272 @@ data: {"type":"turn/completed","threadId":"thread-answer","turnId":"turn-answer-
     };
 }
 
+/// Deterministic branch history scene with nested sibling counters and a selected branch parent.
+pub fn branches(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-branches",
+        "Branch history review",
+        Some("project-1"),
+        Some("turn-branches-a1"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let root = timeline_turn(
+        "turn-branches-root",
+        "thread-branches",
+        None,
+        "How should branch history look?",
+        "Root answer before the conversation splits into sibling branches.",
+    );
+    let branch_a = timeline_turn(
+        "turn-branches-a",
+        "thread-branches",
+        Some("turn-branches-root"),
+        "Explain the first sibling path.",
+        "First sibling answer stays available under the branch counter.",
+    );
+    let branch_a1 = timeline_turn(
+        "turn-branches-a1",
+        "thread-branches",
+        Some("turn-branches-a"),
+        "Continue along the first sibling.",
+        "First sibling leaf answer is on the server's active path.",
+    );
+    let branch_a2 = timeline_turn(
+        "turn-branches-a2",
+        "thread-branches",
+        Some("turn-branches-a"),
+        "Try the alternate nested sibling.",
+        "Alternate nested sibling answer for the second branch position.",
+    );
+    let branch_b = timeline_turn(
+        "turn-branches-b",
+        "thread-branches",
+        Some("turn-branches-root"),
+        "Explain the second sibling path.",
+        "Second sibling answer is off the initial active path.",
+    );
+    let branch_b1 = timeline_turn(
+        "turn-branches-b1",
+        "thread-branches",
+        Some("turn-branches-b"),
+        "Continue along the second sibling.",
+        "Second sibling latest leaf answer is reachable by switching branches.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![root, branch_a, branch_a1, branch_a2, branch_b, branch_b1],
+        active_path_turn_ids: vec![
+            "turn-branches-root".to_owned(),
+            "turn-branches-a".to_owned(),
+            "turn-branches-a1".to_owned(),
+        ],
+    };
+
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-branches".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        branch_parent: Some(ParentTurnId::turn("turn-branches-a")),
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic fork scene: a selected fork with copied ancestry plus an appended leaf, the
+/// original conversation still in the rail, and the original draft kept in its own scope.
+pub fn fork(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let server_origin = runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    let original = sidebar_thread(
+        "thread-fork-original",
+        "Fork history review",
+        Some("project-1"),
+        Some("turn-fork-original-leaf"),
+        "2026-12-16T09:55:00.000Z",
+    );
+    let forked = sidebar_thread(
+        "thread-forked",
+        "Forked history review",
+        Some("project-1"),
+        Some("turn-forked-leaf"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let root = timeline_turn(
+        "turn-forked-root",
+        "thread-forked",
+        None,
+        "How should a fork preserve history?",
+        "The fork copies ancestor turns with fresh turn IDs while the original stays unchanged.",
+    );
+    let mut middle = timeline_turn(
+        "turn-forked-middle",
+        "thread-forked",
+        Some("turn-forked-root"),
+        "What is copied up to the middle turn?",
+        "Middle answer cites [1] and is copied into the fork without sharing the original drawer.",
+    );
+    middle.sources = vec![SourceRecord {
+        id: 1,
+        url: "https://example.com/fork-source".to_owned(),
+        title: "Fork Source Note".to_owned(),
+        domain: "example.com".to_owned(),
+        published_at: Some("2026-12-16".to_owned()),
+        snippet: "Copied source link belongs to the forked turn.".to_owned(),
+        extracted_chars: 800,
+        kind: SourceKind::Doc,
+    }];
+    let leaf = timeline_turn(
+        "turn-forked-leaf",
+        "thread-forked",
+        Some("turn-forked-middle"),
+        "What happened after forking?",
+        "A new follow-up was appended in the fork while the original conversation stayed untouched.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: forked.clone(),
+        turns: vec![root, middle, leaf],
+        active_path_turn_ids: vec![
+            "turn-forked-root".to_owned(),
+            "turn-forked-middle".to_owned(),
+            "turn-forked-leaf".to_owned(),
+        ],
+    };
+    let original_draft_key = draft_key_for(&server_origin, Some("thread-fork-original"), None);
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![forked, original]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-forked".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        scoped_drafts: HashMap::from([(
+            original_draft_key,
+            "Draft stays with the original conversation.".to_owned(),
+        )]),
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic thread-management scene: a selected conversation's inline rename editor, a
+/// running conversation's disabled delete confirmation with its guard reason, and another row's
+/// rename/delete action menu. Isolated from network and persistence.
+pub fn threads(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let server_origin = runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    let selected = sidebar_thread(
+        "thread-manage-selected",
+        "Rename and delete safety",
+        Some("project-1"),
+        Some("turn-manage-selected"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let running = sidebar_thread(
+        "thread-manage-running",
+        "Active turn guard",
+        Some("project-1"),
+        Some("turn-manage-running"),
+        "2026-12-16T09:50:00.000Z",
+    );
+    let ready = sidebar_thread(
+        "thread-manage-ready",
+        "Rail actions review",
+        Some("project-1"),
+        Some("turn-manage-ready"),
+        "2026-12-16T09:40:00.000Z",
+    );
+    let turn = timeline_turn(
+        "turn-manage-selected",
+        "thread-manage-selected",
+        None,
+        "How should thread rename and delete behave?",
+        "Renaming refreshes the rail from the server response while delete waits for confirmation and an idle turn.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: selected.clone(),
+        turns: vec![turn],
+        active_path_turn_ids: vec!["turn-manage-selected".to_owned()],
+    };
+    let selected_draft_key = draft_key_for(&server_origin, Some("thread-manage-selected"), None);
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![selected, running, ready]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-manage-selected".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        scoped_drafts: HashMap::from([(
+            selected_draft_key,
+            "Draft preserved through rename.".to_owned(),
+        )]),
+        running_thread_ids: HashSet::from(["thread-manage-running".to_owned()]),
+        authoritative_running_turns: HashMap::from([(
+            "thread-manage-running".to_owned(),
+            "turn-manage-running".to_owned(),
+        )]),
+        renaming_thread_id: Some("thread-manage-selected".to_owned()),
+        delete_confirmation_thread_id: Some("thread-manage-running".to_owned()),
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+    state.draft.replace_text("Draft preserved through rename.");
+    state
+        .rename_title
+        .replace_text("Renamed conversation title");
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -1501,4 +1767,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("sources", sources),
     ("work", work),
     ("answer", answer),
+    ("branches", branches),
+    ("fork", fork),
+    ("threads", threads),
 ];
