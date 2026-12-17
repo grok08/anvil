@@ -11,15 +11,16 @@ use anvil_client::protocol::events::{
 };
 use anvil_client::protocol::memory::{
     Conciseness, EpisodicSummaryMeta, ExpertiseLevel, FactBucket, MemoryBucket, MemoryCitation,
-    Project, StylePreferences, TemporalFact, ThreadMemoryMode, UnitSystem, UserProfile,
+    MemoryFeedback, MemoryFeedbackVerdict, Project, StylePreferences, TemporalFact,
+    ThreadMemoryMode, UnitSystem, UserProfile,
 };
 use anvil_client::protocol::models::{
     ModelCalibration, ModelCapabilities, ModelProfile, ModelSelection, ModelTier, VerbosityBias,
 };
 
 use crate::app::{
-    AppState, ConnectionStatus, LoadState, MemoryFactsUi, MemoryInspectorUi, ProjectEditor,
-    ProjectEditorMode, SceneMode, ScopedDiagnostic, SourcesUiState,
+    AppState, ConnectionStatus, FeedbackTarget, LoadState, MemoryFactsUi, MemoryInspectorUi,
+    MemoryManageUi, ProjectEditor, ProjectEditorMode, SceneMode, ScopedDiagnostic, SourcesUiState,
 };
 use crate::turn::TurnState;
 use crate::views::sidebar::{LocalDate, draft_key_for};
@@ -2253,6 +2254,187 @@ pub fn facts(state: &mut AppState) {
     };
 }
 
+/// Deterministic episode deletion and feedback scene: a project-scoped inspector with a
+/// confirmed episode deletion step, all four feedback verdicts on cited memories, an active
+/// feedback draft with a note targeting a deleted episode, saved feedback on another citation,
+/// and a historic citation whose episode target is missing. Zero network requests.
+pub fn feedback(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let anvil = sidebar_project("project-1", "Anvil");
+    let recall = sidebar_project("project-2", "Recall");
+    let thread = sidebar_thread(
+        "thread-feedback",
+        "Episode and feedback review",
+        Some("project-1"),
+        Some("turn-feedback-cited"),
+        "2026-12-16T10:00:00.000Z",
+    );
+    let earlier = timeline_turn(
+        "turn-feedback-earlier",
+        "thread-feedback",
+        None,
+        "What did the earlier session cover?",
+        "An earlier answer without applied memory.",
+    );
+    let mut cited = timeline_turn(
+        "turn-feedback-cited",
+        "thread-feedback",
+        Some("turn-feedback-earlier"),
+        "Which memories were applied and how can I correct them?",
+        "The answer applied a saved fact, a past conversation episode and a general memory. Feedback settles against the original cited IDs.",
+    );
+    cited.memory_citations = vec![
+        MemoryCitation {
+            memory_id: "fact-editor".to_owned(),
+            bucket: MemoryBucket::SavedMemory,
+            summary: "Primary code editor is Zed.".to_owned(),
+            confidence: 0.96,
+        },
+        MemoryCitation {
+            memory_id: "epi_removed".to_owned(),
+            bucket: MemoryBucket::PastConversation,
+            summary: "Earlier session about deleted episodes.".to_owned(),
+            confidence: 0.82,
+        },
+        MemoryCitation {
+            memory_id: "fact-units".to_owned(),
+            bucket: MemoryBucket::GeneralMemory,
+            summary: "Prefers metric units for distances.".to_owned(),
+            confidence: 0.9,
+        },
+    ];
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![earlier, cited],
+        active_path_turn_ids: vec![
+            "turn-feedback-earlier".to_owned(),
+            "turn-feedback-cited".to_owned(),
+        ],
+    };
+    let inspector_snapshot = MemoryInspectorSnapshot {
+        project_id: Some("project-1".to_owned()),
+        profile: UserProfile {
+            user_id: "local".to_owned(),
+            custom_instructions: "Lead with code and keep answers concise.".to_owned(),
+            expertise_map: BTreeMap::from([("rust".to_owned(), ExpertiseLevel::Expert)]),
+            style_preferences: StylePreferences {
+                conciseness: Conciseness::Terse,
+                code_first: true,
+                tone: "direct".to_owned(),
+                units: UnitSystem::Metric,
+            },
+            updated_at: "2026-12-16T09:30:00.000Z".to_owned(),
+        },
+        facts: vec![
+            TemporalFact {
+                id: "fact-editor".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                bucket: FactBucket::SavedMemory,
+                entity: "primary_editor".to_owned(),
+                statement: "Primary code editor is Zed.".to_owned(),
+                confidence: 0.96,
+                valid_from: "2026-12-10T09:00:00.000Z".to_owned(),
+                valid_to: None,
+                superseded_by_id: None,
+                source_turn_id: Some("turn-feedback-earlier".to_owned()),
+                pinned: true,
+            },
+            TemporalFact {
+                id: "fact-units".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: None,
+                bucket: FactBucket::GeneralMemory,
+                entity: "units".to_owned(),
+                statement: "Prefers metric units for distances.".to_owned(),
+                confidence: 0.9,
+                valid_from: "2026-12-11T09:00:00.000Z".to_owned(),
+                valid_to: None,
+                superseded_by_id: None,
+                source_turn_id: None,
+                pinned: false,
+            },
+        ],
+        episodes: vec![
+            EpisodicSummaryMeta {
+                id: "epi_keep".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                thread_id: "thread-feedback".to_owned(),
+                topic_tags: vec!["palette".to_owned(), "theme".to_owned()],
+                summary: "Kept episode about the Anvil palette review.".to_owned(),
+                created_at: "2026-12-14T12:00:00.000Z".to_owned(),
+            },
+            EpisodicSummaryMeta {
+                id: "epi_delete".to_owned(),
+                user_id: "local".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                thread_id: "thread-feedback".to_owned(),
+                topic_tags: vec!["cleanup".to_owned()],
+                summary: "Episode queued for confirmed deletion.".to_owned(),
+                created_at: "2026-12-15T12:00:00.000Z".to_owned(),
+            },
+        ],
+        feedback: vec![MemoryFeedback {
+            id: "fb-feedback-scene-1".to_owned(),
+            user_id: "local".to_owned(),
+            memory_id: "fact-editor".to_owned(),
+            turn_id: Some("turn-feedback-cited".to_owned()),
+            verdict: MemoryFeedbackVerdict::Helpful,
+            note: Some("Explained the editor choice.".to_owned()),
+            created_at: "2026-12-16T10:05:00.000Z".to_owned(),
+        }],
+    };
+    let scope_key = "project:project-1".to_owned();
+    let memory_facts = MemoryFactsUi::ready(scope_key.clone(), &inspector_snapshot.profile);
+    let mut memory_manage = MemoryManageUi {
+        confirming_delete_episode_id: Some("epi_delete".to_owned()),
+        feedback_target: Some(FeedbackTarget {
+            scope_key: scope_key.clone(),
+            memory_id: "epi_removed".to_owned(),
+            turn_id: Some("turn-feedback-cited".to_owned()),
+        }),
+        feedback_verdict: Some(MemoryFeedbackVerdict::Wrong),
+        ..MemoryManageUi::default()
+    };
+    memory_manage
+        .feedback_note
+        .replace_text("This episode is gone, but feedback still targets epi_removed.");
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![anvil, recall]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some("thread-feedback".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        memory_inspector: MemoryInspectorUi::ready(
+            scope_key,
+            inspector_snapshot,
+            Some("epi_removed".to_owned()),
+            Some("turn-feedback-cited".to_owned()),
+        ),
+        memory_facts,
+        memory_manage,
+        local_date: LocalDate::new(2026, 12, 16, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -2278,4 +2460,5 @@ pub const SCENES: &[SceneEntry] = &[
     ("memory-mode", memory_mode),
     ("memory", memory),
     ("facts", facts),
+    ("feedback", feedback),
 ];

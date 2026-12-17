@@ -10,14 +10,15 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anvil_client::protocol::api::{
-    CreateProjectRequest, CreateTemporalFactRequest, CreateThreadRequest, ForkThreadRequest,
-    InterruptTurnRequest, MemoryInspectorSnapshot, ModelCatalog, ResolveToolApprovalRequest,
-    RevertThreadRequest, StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary,
-    UpdateProjectRequest, UpdateTemporalFactRequest, UpdateThreadMemoryModeRequest,
-    UpdateThreadRequest, UpdateUserProfileRequest,
+    CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
+    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, MemoryInspectorSnapshot,
+    ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
+    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
+    UpdateTemporalFactRequest, UpdateThreadMemoryModeRequest, UpdateThreadRequest,
+    UpdateUserProfileRequest,
 };
 use anvil_client::protocol::events::TurnEvent;
-use anvil_client::protocol::memory::{Project, TemporalFact, UserProfile};
+use anvil_client::protocol::memory::{MemoryFeedback, Project, TemporalFact, UserProfile};
 use anvil_client::{AcceptedTurnStream, Client, ClientError, Health};
 use rune::Waker;
 
@@ -518,6 +519,23 @@ pub trait Transport: Send + Sync + fmt::Debug {
             reason: "unsupported in transport",
         })
     }
+
+    fn delete_episode(&self, _episode_id: &str) -> Result<(), ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn submit_memory_feedback(
+        &self,
+        _request: &CreateMemoryFeedbackRequest,
+    ) -> Result<MemoryFeedback, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
 }
 
 /// Production loopback HTTP transport backed by `anvil_client::Client`.
@@ -689,6 +707,17 @@ impl Transport for HttpTransport {
     fn delete_temporal_fact(&self, fact_id: &str) -> Result<(), ClientError> {
         self.client.delete_temporal_fact(fact_id)
     }
+
+    fn delete_episode(&self, episode_id: &str) -> Result<(), ClientError> {
+        self.client.delete_episode(episode_id)
+    }
+
+    fn submit_memory_feedback(
+        &self,
+        request: &CreateMemoryFeedbackRequest,
+    ) -> Result<MemoryFeedback, ClientError> {
+        self.client.submit_memory_feedback(request)
+    }
 }
 
 /// Typed backend reply payloads.
@@ -734,6 +763,10 @@ pub enum BackendReply {
     TemporalFactDeleted {
         fact_id: String,
     },
+    EpisodeDeleted {
+        episode_id: String,
+    },
+    MemoryFeedbackSubmitted(MemoryFeedback),
 }
 
 /// Structured category attached to a backend or worker failure.
@@ -1023,6 +1056,16 @@ pub enum Command {
         request_id: RequestId,
         fact_id: String,
     },
+    DeleteEpisode {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        episode_id: String,
+    },
+    SubmitMemoryFeedback {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        request: CreateMemoryFeedbackRequest,
+    },
 }
 
 fn validated_update_title(
@@ -1081,7 +1124,9 @@ impl Command {
             | Self::UpdateUserProfile { generation, .. }
             | Self::CreateTemporalFact { generation, .. }
             | Self::UpdateTemporalFact { generation, .. }
-            | Self::DeleteTemporalFact { generation, .. } => *generation,
+            | Self::DeleteTemporalFact { generation, .. }
+            | Self::DeleteEpisode { generation, .. }
+            | Self::SubmitMemoryFeedback { generation, .. } => *generation,
         }
     }
 
@@ -1109,7 +1154,9 @@ impl Command {
             | Self::UpdateUserProfile { request_id, .. }
             | Self::CreateTemporalFact { request_id, .. }
             | Self::UpdateTemporalFact { request_id, .. }
-            | Self::DeleteTemporalFact { request_id, .. } => *request_id,
+            | Self::DeleteTemporalFact { request_id, .. }
+            | Self::DeleteEpisode { request_id, .. }
+            | Self::SubmitMemoryFeedback { request_id, .. } => *request_id,
         }
     }
 
@@ -1240,6 +1287,16 @@ impl Command {
                 .map(|()| BackendReply::TemporalFactDeleted {
                     fact_id: fact_id.clone(),
                 })
+                .map_err(BackendError::from),
+            Self::DeleteEpisode { episode_id, .. } => transport
+                .delete_episode(episode_id)
+                .map(|()| BackendReply::EpisodeDeleted {
+                    episode_id: episode_id.clone(),
+                })
+                .map_err(BackendError::from),
+            Self::SubmitMemoryFeedback { request, .. } => transport
+                .submit_memory_feedback(request)
+                .map(BackendReply::MemoryFeedbackSubmitted)
                 .map_err(BackendError::from),
             Self::OpenTurn { .. } | Self::OpenSteer { .. } => {
                 unreachable!("streaming opens are dispatched by worker_loop")
@@ -1468,6 +1525,8 @@ fn worker_loop(
                 | Command::CreateTemporalFact { .. }
                 | Command::UpdateTemporalFact { .. }
                 | Command::DeleteTemporalFact { .. }
+                | Command::DeleteEpisode { .. }
+                | Command::SubmitMemoryFeedback { .. }
         );
         let retired = || {
             generation
@@ -2367,6 +2426,28 @@ impl RuntimeState {
             request_id,
             fact_id,
         })
+    }
+
+    pub fn request_delete_episode(&mut self, episode_id: &str) -> Result<RequestId, RuntimeError> {
+        let episode_id = episode_id.to_owned();
+        self.request_with(move |generation, request_id| Command::DeleteEpisode {
+            generation,
+            request_id,
+            episode_id,
+        })
+    }
+
+    pub fn request_submit_memory_feedback(
+        &mut self,
+        request: CreateMemoryFeedbackRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        self.request_with(
+            move |generation, request_id| Command::SubmitMemoryFeedback {
+                generation,
+                request_id,
+                request,
+            },
+        )
     }
 
     fn request_with(

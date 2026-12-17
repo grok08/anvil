@@ -18,13 +18,14 @@ use ureq::http::Uri;
 
 use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
 use crate::protocol::api::{
-    CreateProjectRequest, CreateTemporalFactRequest, CreateThreadRequest, ForkThreadRequest,
-    InterruptTurnRequest, MemoryInspectorSnapshot, ModelCatalog, NullableField,
-    ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest, SteerTurnRequest,
-    ThreadSnapshot, ThreadSummary, UpdateProjectRequest, UpdateTemporalFactRequest,
-    UpdateThreadMemoryModeRequest, UpdateThreadRequest, UpdateUserProfileRequest,
+    CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
+    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, MemoryInspectorSnapshot,
+    ModelCatalog, NullableField, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
+    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
+    UpdateTemporalFactRequest, UpdateThreadMemoryModeRequest, UpdateThreadRequest,
+    UpdateUserProfileRequest,
 };
-use crate::protocol::memory::{Project, TemporalFact, UserProfile};
+use crate::protocol::memory::{MemoryFeedback, Project, TemporalFact, UserProfile};
 
 /// Maximum accepted success response body size.
 pub const MAX_RESPONSE_BODY_BYTES: u64 = 8 * 1024 * 1024;
@@ -300,6 +301,66 @@ impl Client {
         let path = fact_path(fact_id)?;
         let _: DeletedEnvelope = self.send_json("DELETE", &path, &path, None)?;
         Ok(())
+    }
+
+    /// `DELETE /api/memory/episodes/:id` for a confirmed episode deletion.
+    pub fn delete_episode(&self, episode_id: &str) -> Result<(), ClientError> {
+        let path = episode_path(episode_id)?;
+        let _: DeletedEnvelope = self.send_json("DELETE", &path, &path, None)?;
+        Ok(())
+    }
+
+    /// `POST /api/memory/feedback` with a required verdict, optional turn context and a
+    /// trimmed note of at most 500 characters.
+    pub fn submit_memory_feedback(
+        &self,
+        request: &CreateMemoryFeedbackRequest,
+    ) -> Result<MemoryFeedback, ClientError> {
+        if request.memory_id.trim().is_empty() {
+            return Err(ClientError::InvalidRequest {
+                parameter: "memoryId",
+                reason: "must not be empty",
+            });
+        }
+        let turn_id = match &request.turn_id {
+            NullableField::Omitted => NullableField::Omitted,
+            NullableField::Null => NullableField::Null,
+            NullableField::Value(value) if value.trim().is_empty() => {
+                return Err(ClientError::InvalidRequest {
+                    parameter: "turnId",
+                    reason: "must not be empty",
+                });
+            }
+            NullableField::Value(value) => NullableField::Value(value.clone()),
+        };
+        let note = match &request.note {
+            NullableField::Omitted => NullableField::Omitted,
+            NullableField::Null => NullableField::Null,
+            NullableField::Value(value) => {
+                let trimmed = value.trim();
+                if trimmed.chars().count() > 500 {
+                    return Err(ClientError::InvalidRequest {
+                        parameter: "note",
+                        reason: "must not exceed 500 characters",
+                    });
+                }
+                if trimmed.is_empty() {
+                    NullableField::Null
+                } else {
+                    NullableField::Value(trimmed.to_owned())
+                }
+            }
+        };
+        let normalized = CreateMemoryFeedbackRequest {
+            memory_id: request.memory_id.clone(),
+            turn_id,
+            verdict: request.verdict,
+            note,
+        };
+        let path = "/api/memory/feedback";
+        let body = encode_json("POST", path, &normalized)?;
+        let envelope: FeedbackEnvelope = self.send_json("POST", path, path, Some(&body))?;
+        Ok(envelope.feedback)
     }
 
     /// `GET /api/threads`
@@ -636,6 +697,11 @@ struct FactEnvelope {
 }
 
 #[derive(Deserialize)]
+struct FeedbackEnvelope {
+    feedback: MemoryFeedback,
+}
+
+#[derive(Deserialize)]
 struct DeletedEnvelope {
     #[serde(deserialize_with = "expect_true")]
     #[allow(dead_code)]
@@ -792,6 +858,19 @@ fn fact_path(fact_id: &str) -> Result<String, ClientError> {
     Ok(format!(
         "/api/memory/facts/{}",
         encode_path_segment(fact_id)
+    ))
+}
+
+fn episode_path(episode_id: &str) -> Result<String, ClientError> {
+    if episode_id.trim().is_empty() {
+        return Err(ClientError::InvalidRequest {
+            parameter: "episodeId",
+            reason: "must not be empty",
+        });
+    }
+    Ok(format!(
+        "/api/memory/episodes/{}",
+        encode_path_segment(episode_id)
     ))
 }
 

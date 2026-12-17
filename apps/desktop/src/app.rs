@@ -4,17 +4,19 @@ use std::sync::{Arc, Mutex};
 use anvil_client::Health;
 use anvil_client::dag::latest_leaf_in_subtree;
 use anvil_client::protocol::api::{
-    CreateProjectRequest, CreateTemporalFactRequest, CreateThreadRequest, ForkThreadRequest,
-    InterruptTurnRequest, MemoryInspectorSnapshot, ModelCatalog, NullableField, ParentTurnId,
-    ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest, SteerTurnRequest,
-    ThreadSnapshot, ThreadSummary, TurnStatus, UpdateProjectRequest, UpdateTemporalFactRequest,
-    UpdateThreadMemoryModeRequest, UpdateThreadRequest, UpdateUserProfileRequest,
+    CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
+    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, MemoryInspectorSnapshot,
+    ModelCatalog, NullableField, ParentTurnId, ResolveToolApprovalRequest, RevertThreadRequest,
+    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, TurnStatus,
+    UpdateProjectRequest, UpdateTemporalFactRequest, UpdateThreadMemoryModeRequest,
+    UpdateThreadRequest, UpdateUserProfileRequest,
 };
 use anvil_client::protocol::events::{SourceRecord, ToolApprovalDecision};
 use anvil_client::protocol::flags::PartialExperimentFlags;
 use anvil_client::protocol::memory::{
-    Conciseness, ExpertiseLevel, FactBucket, PartialStylePreferences, Project, StylePreferences,
-    TemporalFact, ThreadMemoryMode, UnitSystem, UserProfile,
+    Conciseness, ExpertiseLevel, FactBucket, MemoryFeedback, MemoryFeedbackVerdict,
+    PartialStylePreferences, Project, StylePreferences, TemporalFact, ThreadMemoryMode, UnitSystem,
+    UserProfile,
 };
 use anvil_client::protocol::models::{AUTO_MODEL_ID, ModelSelection};
 use rune::tok::{TextStyle, type_};
@@ -509,6 +511,41 @@ pub struct FactDeleteTarget {
     pub fact_id: String,
 }
 
+/// In-flight confirmed episode delete awaiting the server's `deleted: true` response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpisodeDeleteTarget {
+    pub scope_key: String,
+    pub episode_id: String,
+}
+
+/// In-flight feedback submission bound to the original memory and optional cited turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryFeedbackTarget {
+    pub scope_key: String,
+    pub memory_id: String,
+    pub turn_id: Option<String>,
+    pub verdict: MemoryFeedbackVerdict,
+}
+
+/// Feedback draft target: memory ID plus optional cited turn context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedbackTarget {
+    pub scope_key: String,
+    pub memory_id: String,
+    pub turn_id: Option<String>,
+}
+
+/// Episode deletion confirmation and feedback draft state for the memory inspector.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemoryManageUi {
+    pub confirming_delete_episode_id: Option<String>,
+    pub episode_error: Option<String>,
+    pub feedback_target: Option<FeedbackTarget>,
+    pub feedback_verdict: Option<MemoryFeedbackVerdict>,
+    pub feedback_note: rune::TextEdit,
+    pub feedback_error: Option<String>,
+}
+
 /// Stage of an in-flight send request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendStage {
@@ -827,11 +864,15 @@ pub struct AppState {
     pub pending_memory_snapshots: HashMap<RequestId, MemorySnapshotTarget>,
     /// Scoped editable profile and temporal fact forms.
     pub memory_facts: MemoryFactsUi,
+    /// Episode deletion confirmation and feedback draft state.
+    pub memory_manage: MemoryManageUi,
     /// In-flight profile and fact mutations, guarded by their originating scope.
     pub pending_profile_updates: HashMap<RequestId, ProfileUpdateTarget>,
     pub pending_fact_creates: HashMap<RequestId, FactCreateTarget>,
     pub pending_fact_updates: HashMap<RequestId, FactUpdateTarget>,
     pub pending_fact_deletes: HashMap<RequestId, FactDeleteTarget>,
+    pub pending_episode_deletes: HashMap<RequestId, EpisodeDeleteTarget>,
+    pub pending_memory_feedback: HashMap<RequestId, MemoryFeedbackTarget>,
     pub project_editor: Option<ProjectEditor>,
     pub project_action_error: Option<String>,
     pub thread_project_menu_open: Option<String>,
@@ -954,10 +995,13 @@ impl Default for AppState {
             memory_inspector: MemoryInspectorUi::default(),
             pending_memory_snapshots: HashMap::new(),
             memory_facts: MemoryFactsUi::default(),
+            memory_manage: MemoryManageUi::default(),
             pending_profile_updates: HashMap::new(),
             pending_fact_creates: HashMap::new(),
             pending_fact_updates: HashMap::new(),
             pending_fact_deletes: HashMap::new(),
+            pending_episode_deletes: HashMap::new(),
+            pending_memory_feedback: HashMap::new(),
             project_editor: None,
             project_action_error: None,
             thread_project_menu_open: None,
@@ -2424,6 +2468,10 @@ impl AppState {
             self.memory_facts = MemoryFactsUi::default();
             changed = true;
         }
+        if self.memory_manage != MemoryManageUi::default() {
+            self.memory_manage = MemoryManageUi::default();
+            changed = true;
+        }
         self.memory_inspector.request_generation =
             self.memory_inspector.request_generation.wrapping_add(1);
         if self.memory_inspector.open {
@@ -2451,6 +2499,12 @@ impl AppState {
                     || self.memory_inspector.loaded_scope_key.as_deref()
                         != Some(current_scope.as_str());
                 changed |= self.sync_memory_facts_snapshot(&current_scope, &snapshot);
+                if let Some(confirming) = self.memory_manage.confirming_delete_episode_id.clone()
+                    && !snapshot.episodes.iter().any(|item| item.id == confirming)
+                {
+                    self.memory_manage.confirming_delete_episode_id = None;
+                    changed = true;
+                }
                 self.memory_inspector.snapshot = Some(snapshot);
                 self.memory_inspector.loaded_scope_key = Some(current_scope.clone());
                 self.memory_inspector.status = LoadState::Ready;
@@ -3225,6 +3279,378 @@ impl AppState {
         }
     }
 
+    pub fn episode_delete_in_flight_for(&self, episode_id: &str) -> bool {
+        let scope = self.memory_scope_key();
+        self.pending_episode_deletes
+            .values()
+            .any(|target| target.episode_id == episode_id && target.scope_key == scope)
+    }
+
+    pub fn memory_feedback_in_flight(&self) -> bool {
+        let scope = self.memory_scope_key();
+        self.pending_memory_feedback
+            .values()
+            .any(|target| target.scope_key == scope)
+    }
+
+    pub fn episode_error(&self) -> Option<&str> {
+        self.memory_manage.episode_error.as_deref()
+    }
+
+    pub fn feedback_error(&self) -> Option<&str> {
+        self.memory_manage.feedback_error.as_deref()
+    }
+
+    /// Currently recorded feedback verdict for one citation context, if any.
+    pub fn recorded_feedback_verdict_for(
+        &self,
+        memory_id: &str,
+        turn_id: Option<&str>,
+    ) -> Option<MemoryFeedbackVerdict> {
+        let snapshot = self.memory_snapshot_for_current_scope()?;
+        snapshot
+            .feedback
+            .iter()
+            .find(|feedback| {
+                feedback.memory_id == memory_id && feedback.turn_id.as_deref() == turn_id
+            })
+            .map(|feedback| feedback.verdict)
+    }
+
+    /// True when the active feedback draft targets this citation context.
+    pub fn feedback_draft_targets(&self, memory_id: &str, turn_id: Option<&str>) -> bool {
+        self.memory_manage
+            .feedback_target
+            .as_ref()
+            .is_some_and(|target| {
+                target.scope_key == self.memory_scope_key()
+                    && target.memory_id == memory_id
+                    && target.turn_id.as_deref() == turn_id
+            })
+    }
+
+    fn set_episode_error(&mut self, message: impl Into<String>) -> bool {
+        let message = message.into();
+        let changed = self.memory_manage.episode_error.as_deref() != Some(message.as_str());
+        if changed {
+            self.memory_manage.episode_error = Some(message);
+        }
+        changed
+    }
+
+    fn clear_episode_error(&mut self) -> bool {
+        self.memory_manage.episode_error.take().is_some()
+    }
+
+    fn set_feedback_error(&mut self, message: impl Into<String>) -> bool {
+        let message = message.into();
+        let changed = self.memory_manage.feedback_error.as_deref() != Some(message.as_str());
+        if changed {
+            self.memory_manage.feedback_error = Some(message);
+        }
+        changed
+    }
+
+    fn clear_feedback_error(&mut self) -> bool {
+        self.memory_manage.feedback_error.take().is_some()
+    }
+
+    /// Opens the confirmed episode deletion step. Cancel/confirm are separate actions.
+    pub fn begin_delete_episode(&mut self, episode_id: &str) -> bool {
+        if self.episode_delete_in_flight_for(episode_id) {
+            return false;
+        }
+        if self
+            .memory_snapshot_for_current_scope()
+            .is_none_or(|snapshot| {
+                !snapshot
+                    .episodes
+                    .iter()
+                    .any(|episode| episode.id == episode_id)
+            })
+        {
+            let _ = self.set_episode_error("Episode is no longer available.");
+            return false;
+        }
+        self.memory_manage.confirming_delete_episode_id = Some(episode_id.to_owned());
+        let _ = self.clear_episode_error();
+        true
+    }
+
+    /// Closes the episode deletion confirmation without touching the network.
+    pub fn cancel_delete_episode(&mut self) -> bool {
+        if let Some(episode_id) = self.memory_manage.confirming_delete_episode_id.clone()
+            && self.episode_delete_in_flight_for(&episode_id)
+        {
+            return false;
+        }
+        let changed = self
+            .memory_manage
+            .confirming_delete_episode_id
+            .take()
+            .is_some();
+        changed | self.clear_episode_error()
+    }
+
+    /// Dispatches a confirmed episode DELETE only after its confirmation panel is open.
+    pub fn confirm_delete_episode(&mut self, episode_id: &str) -> bool {
+        if self.memory_manage.confirming_delete_episode_id.as_deref() != Some(episode_id) {
+            let _ = self.set_episode_error("Confirm deletion before deleting this episode.");
+            return false;
+        }
+        if self.episode_delete_in_flight_for(episode_id) {
+            return false;
+        }
+        if self
+            .memory_snapshot_for_current_scope()
+            .is_none_or(|snapshot| {
+                !snapshot
+                    .episodes
+                    .iter()
+                    .any(|episode| episode.id == episode_id)
+            })
+        {
+            let _ = self.set_episode_error("Episode is no longer available.");
+            return false;
+        }
+        let scope_key = self.memory_scope_key();
+        match self.runtime.request_delete_episode(episode_id) {
+            Ok(request_id) => {
+                self.pending_episode_deletes.insert(
+                    request_id,
+                    EpisodeDeleteTarget {
+                        scope_key,
+                        episode_id: episode_id.to_owned(),
+                    },
+                );
+                let _ = self.clear_episode_error();
+                true
+            }
+            Err(error) => {
+                let _ = self.set_episode_error(format!(
+                    "Could not delete episode: {}",
+                    BackendError::from(error).message
+                ));
+                false
+            }
+        }
+    }
+
+    /// Selects a verdict for one cited memory and preserves any note for the same target.
+    pub fn select_memory_feedback_verdict(
+        &mut self,
+        memory_id: &str,
+        turn_id: Option<&str>,
+        verdict: MemoryFeedbackVerdict,
+    ) -> bool {
+        if self.memory_feedback_in_flight() {
+            return false;
+        }
+        if memory_id.trim().is_empty() {
+            let _ = self.set_feedback_error("Memory ID must not be empty.");
+            return false;
+        }
+        let target = FeedbackTarget {
+            scope_key: self.memory_scope_key(),
+            memory_id: memory_id.to_owned(),
+            turn_id: turn_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+        };
+        let mut changed = false;
+        if self.memory_manage.feedback_target.as_ref() != Some(&target) {
+            self.memory_manage.feedback_target = Some(target);
+            self.memory_manage.feedback_note.replace_text("");
+            changed = true;
+        }
+        if self.memory_manage.feedback_verdict != Some(verdict) {
+            self.memory_manage.feedback_verdict = Some(verdict);
+            changed = true;
+        }
+        changed |= self.clear_feedback_error();
+        changed
+    }
+
+    /// Validates and submits feedback for the original draft target. The target record need not
+    /// still exist in the snapshot, so historic citations stay actionable after deletion.
+    pub fn submit_memory_feedback(&mut self) -> bool {
+        if self.memory_feedback_in_flight() {
+            return false;
+        }
+        let Some(target) = self.memory_manage.feedback_target.clone() else {
+            let _ = self.set_feedback_error("Select a citation verdict before saving feedback.");
+            return false;
+        };
+        if target.scope_key != self.memory_scope_key() {
+            let _ = self.set_feedback_error("Feedback target is not in the current memory scope.");
+            return false;
+        }
+        if target.memory_id.trim().is_empty() {
+            let _ = self.set_feedback_error("Memory ID must not be empty.");
+            return false;
+        }
+        let Some(verdict) = self.memory_manage.feedback_verdict else {
+            let _ =
+                self.set_feedback_error("Choose a helpful, unhelpful, wrong or creepy verdict.");
+            return false;
+        };
+        let note_text = self.memory_manage.feedback_note.text.trim().to_owned();
+        if note_text.chars().count() > 500 {
+            let _ = self.set_feedback_error("Note must be 500 characters or fewer.");
+            return false;
+        }
+        let turn_id = match target.turn_id.as_deref().map(str::trim) {
+            Some(id) if !id.is_empty() => NullableField::Value(id.to_owned()),
+            _ => NullableField::Null,
+        };
+        let note = if note_text.is_empty() {
+            NullableField::Null
+        } else {
+            NullableField::Value(note_text)
+        };
+        let request = CreateMemoryFeedbackRequest {
+            memory_id: target.memory_id.clone(),
+            turn_id,
+            verdict,
+            note,
+        };
+        match self.runtime.request_submit_memory_feedback(request) {
+            Ok(request_id) => {
+                self.pending_memory_feedback.insert(
+                    request_id,
+                    MemoryFeedbackTarget {
+                        scope_key: target.scope_key,
+                        memory_id: target.memory_id,
+                        turn_id: target.turn_id,
+                        verdict,
+                    },
+                );
+                let _ = self.clear_feedback_error();
+                true
+            }
+            Err(error) => {
+                let _ = self.set_feedback_error(format!(
+                    "Could not save feedback: {}",
+                    BackendError::from(error).message
+                ));
+                false
+            }
+        }
+    }
+
+    fn remove_episode_from_snapshot(&mut self, episode_id: &str) -> bool {
+        let current_scope = self.memory_scope_key();
+        if self.memory_inspector.loaded_scope_key.as_deref() != Some(current_scope.as_str()) {
+            return false;
+        }
+        let Some(snapshot) = self.memory_inspector.snapshot.as_mut() else {
+            return false;
+        };
+        let before = snapshot.episodes.len();
+        snapshot.episodes.retain(|episode| episode.id != episode_id);
+        snapshot.episodes.len() != before
+    }
+
+    fn record_feedback_in_snapshot(&mut self, feedback: &MemoryFeedback) -> bool {
+        let current_scope = self.memory_scope_key();
+        if self.memory_inspector.loaded_scope_key.as_deref() != Some(current_scope.as_str()) {
+            return false;
+        }
+        let Some(snapshot) = self.memory_inspector.snapshot.as_mut() else {
+            return false;
+        };
+        if let Some(existing) = snapshot
+            .feedback
+            .iter_mut()
+            .find(|item| item.id == feedback.id)
+        {
+            if existing == feedback {
+                return false;
+            }
+            *existing = feedback.clone();
+            true
+        } else {
+            snapshot.feedback.insert(0, feedback.clone());
+            true
+        }
+    }
+
+    fn apply_episode_delete_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_episode_deletes.remove(&request_id) else {
+            return false;
+        };
+        if target.scope_key != self.memory_scope_key() {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::EpisodeDeleted { episode_id }) if episode_id == target.episode_id => {
+                let _ = self.remove_episode_from_snapshot(&episode_id);
+                if self.memory_manage.confirming_delete_episode_id.as_deref()
+                    == Some(episode_id.as_str())
+                {
+                    self.memory_manage.confirming_delete_episode_id = None;
+                }
+                let _ = self.clear_episode_error();
+                let _ = self.dispatch_memory_snapshot(false);
+                true
+            }
+            Ok(_) => {
+                let _ =
+                    self.set_episode_error("Could not delete episode: unexpected server response.");
+                true
+            }
+            Err(error) => {
+                let _ =
+                    self.set_episode_error(format!("Could not delete episode: {}", error.message));
+                true
+            }
+        }
+    }
+
+    fn apply_memory_feedback_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(target) = self.pending_memory_feedback.remove(&request_id) else {
+            return false;
+        };
+        if target.scope_key != self.memory_scope_key() {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::MemoryFeedbackSubmitted(feedback))
+                if feedback.memory_id == target.memory_id =>
+            {
+                let _ = self.record_feedback_in_snapshot(&feedback);
+                if self.feedback_draft_targets(target.memory_id.as_str(), target.turn_id.as_deref())
+                {
+                    self.memory_manage.feedback_target = None;
+                    self.memory_manage.feedback_verdict = None;
+                    self.memory_manage.feedback_note.replace_text("");
+                }
+                let _ = self.clear_feedback_error();
+                let _ = self.dispatch_memory_snapshot(false);
+                true
+            }
+            Ok(_) => {
+                let _ =
+                    self.set_feedback_error("Could not save feedback: unexpected server response.");
+                true
+            }
+            Err(error) => {
+                let _ =
+                    self.set_feedback_error(format!("Could not save feedback: {}", error.message));
+                true
+            }
+        }
+    }
+
     /// Current sources for a rendered saved, live or archived turn, ordered by numeric ID.
     ///
     /// Mirrors the timeline's preference: the live turn wins over any snapshot record with the
@@ -3837,6 +4263,16 @@ impl AppState {
                     self.runtime.record_applied();
                     return self.apply_fact_delete_reply(request_id, result);
                 }
+                if self.pending_episode_deletes.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_episode_delete_reply(request_id, result);
+                }
+                if self.pending_memory_feedback.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_memory_feedback_reply(request_id, result);
+                }
                 if self.pending_renames.contains_key(&request_id) {
                     self.runtime.take_request(request_id);
                     self.runtime.record_applied();
@@ -4000,7 +4436,9 @@ impl AppState {
                     | Ok(BackendReply::UserProfileUpdated(_))
                     | Ok(BackendReply::TemporalFactCreated(_))
                     | Ok(BackendReply::TemporalFactUpdated(_))
-                    | Ok(BackendReply::TemporalFactDeleted { .. }) => false,
+                    | Ok(BackendReply::TemporalFactDeleted { .. })
+                    | Ok(BackendReply::EpisodeDeleted { .. })
+                    | Ok(BackendReply::MemoryFeedbackSubmitted(_)) => false,
                     Err(error) => {
                         if pending
                             .as_ref()
@@ -7540,7 +7978,10 @@ impl AppState {
         self.pending_fact_creates.clear();
         self.pending_fact_updates.clear();
         self.pending_fact_deletes.clear();
+        self.pending_episode_deletes.clear();
+        self.pending_memory_feedback.clear();
         self.memory_facts = MemoryFactsUi::default();
+        self.memory_manage = MemoryManageUi::default();
         self.memory_inspector.snapshot = None;
         self.memory_inspector.loaded_scope_key = None;
         self.memory_inspector.status = LoadState::Idle;

@@ -1,16 +1,17 @@
-//! Read-only memory inspector drawer and applied-memory citation pills.
+//! Memory inspector drawer, applied-memory citation pills, confirmed episode deletion and
+//! feedback controls for cited memories.
 //!
-//! The inspector renders only server snapshots for the current project/global scope. It never
-//! mutates memory, never invents record content, and guards stale or out-of-scope replies in
-//! `AppState`.
+//! The inspector renders server snapshots for the current project/global scope and guards stale
+//! or out-of-scope replies in `AppState`. Destructive episode deletion requires confirmation, and
+//! feedback always targets the original cited memory ID with an optional turn context and note.
 
 use anvil_client::protocol::api::{MemoryInspectorSnapshot, TurnStatus};
 use anvil_client::protocol::memory::{
     Conciseness, EpisodicSummaryMeta, ExpertiseLevel, FactBucket, MemoryBucket, MemoryCitation,
-    StylePreferences, TemporalFact, UnitSystem,
+    MemoryFeedbackVerdict, StylePreferences, TemporalFact, UnitSystem,
 };
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::Kit;
+use rune_kit::{Kit, TextInput};
 
 use crate::app::{AppState, LoadState};
 use crate::theme::AnvilTokens;
@@ -83,6 +84,102 @@ pub fn memory_fact_key(fact_id: &str) -> String {
 /// Stable key for one episodic summary card.
 pub fn memory_episode_key(episode_id: &str) -> String {
     format!("memory-episode-{}", sanitize_key(episode_id))
+}
+
+/// Stable key for an episode's delete trigger.
+pub fn episode_delete_key(episode_id: &str) -> String {
+    format!("memory-episode-delete-{}", sanitize_key(episode_id))
+}
+
+/// Stable key for the confirmed episode deletion panel.
+pub fn episode_delete_panel_key(episode_id: &str) -> String {
+    format!("memory-episode-delete-panel-{}", sanitize_key(episode_id))
+}
+
+/// Stable key for an episode's confirm-delete action.
+pub fn episode_delete_confirm_key(episode_id: &str) -> String {
+    format!("memory-episode-delete-confirm-{}", sanitize_key(episode_id))
+}
+
+/// Stable key for an episode's cancel-delete action.
+pub fn episode_delete_cancel_key(episode_id: &str) -> String {
+    format!("memory-episode-delete-cancel-{}", sanitize_key(episode_id))
+}
+
+/// Stable key for an episode's pending-deletion status.
+pub fn episode_delete_pending_key(episode_id: &str) -> String {
+    format!("memory-episode-delete-pending-{}", sanitize_key(episode_id))
+}
+
+/// Stable key for the shared scoped episode error line.
+pub const MEMORY_EPISODE_ERROR_KEY: &str = "memory-episode-error";
+
+fn feedback_context_key(turn_id: Option<&str>, memory_id: &str) -> String {
+    let turn = turn_id
+        .filter(|id| !id.is_empty())
+        .map(sanitize_key)
+        .unwrap_or_else(|| "no-turn".to_owned());
+    format!("memory-feedback-{}-{turn}", sanitize_key(memory_id))
+}
+
+pub fn feedback_group_key(turn_id: Option<&str>, memory_id: &str) -> String {
+    format!("{}-group", feedback_context_key(turn_id, memory_id))
+}
+
+pub fn feedback_verdict_key(
+    turn_id: Option<&str>,
+    memory_id: &str,
+    verdict: MemoryFeedbackVerdict,
+) -> String {
+    format!(
+        "{}-verdict-{}",
+        feedback_context_key(turn_id, memory_id),
+        feedback_verdict_wire(verdict)
+    )
+}
+
+pub fn feedback_note_key(turn_id: Option<&str>, memory_id: &str) -> String {
+    format!("{}-note", feedback_context_key(turn_id, memory_id))
+}
+
+pub fn feedback_submit_key(turn_id: Option<&str>, memory_id: &str) -> String {
+    format!("{}-submit", feedback_context_key(turn_id, memory_id))
+}
+
+pub fn feedback_error_key(turn_id: Option<&str>, memory_id: &str) -> String {
+    format!("{}-error", feedback_context_key(turn_id, memory_id))
+}
+
+pub fn feedback_saved_key(turn_id: Option<&str>, memory_id: &str) -> String {
+    format!("{}-saved", feedback_context_key(turn_id, memory_id))
+}
+
+pub fn feedback_turn_context_key(turn_id: Option<&str>, memory_id: &str) -> String {
+    format!("{}-turn-context", feedback_context_key(turn_id, memory_id))
+}
+
+pub fn feedback_pending_key(turn_id: Option<&str>, memory_id: &str) -> String {
+    format!("{}-pending", feedback_context_key(turn_id, memory_id))
+}
+
+/// Human-readable verdict label.
+pub fn feedback_verdict_label(verdict: MemoryFeedbackVerdict) -> &'static str {
+    match verdict {
+        MemoryFeedbackVerdict::Helpful => "Helpful",
+        MemoryFeedbackVerdict::Unhelpful => "Unhelpful",
+        MemoryFeedbackVerdict::Wrong => "Wrong",
+        MemoryFeedbackVerdict::Creepy => "Creepy",
+    }
+}
+
+/// Exact wire verdict value.
+pub fn feedback_verdict_wire(verdict: MemoryFeedbackVerdict) -> &'static str {
+    match verdict {
+        MemoryFeedbackVerdict::Helpful => "helpful",
+        MemoryFeedbackVerdict::Unhelpful => "unhelpful",
+        MemoryFeedbackVerdict::Wrong => "wrong",
+        MemoryFeedbackVerdict::Creepy => "creepy",
+    }
 }
 
 /// Label used on turn pills and inspector citations for each memory bucket.
@@ -583,13 +680,238 @@ fn facts_section(
     section
 }
 
+#[allow(clippy::too_many_arguments)]
+fn manage_action_button(
+    key: String,
+    label: String,
+    description: String,
+    text_label: &'static str,
+    destructive: bool,
+    disabled: bool,
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let mut button = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .description(description)
+        .min_w(0.0)
+        .px(8.0)
+        .py(4.0)
+        .radius(kit.radius.md)
+        .fill(if disabled {
+            kit.c.surface_disabled
+        } else {
+            kit.c.bg_button_neutral
+        })
+        .border(1.0, kit.c.border_base);
+    if disabled {
+        button = button.disabled(true).focusable(false);
+    } else {
+        button = button
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .on_press(on_press);
+    }
+    button.child(
+        text(text_label)
+            .font(kit.ty.small_medium)
+            .color(if !disabled && destructive {
+                kit.c.danger.fg
+            } else {
+                tokens.text_secondary
+            })
+            .truncate(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feedback_choice_button(
+    key: String,
+    label: String,
+    description: String,
+    text_label: &'static str,
+    selected: bool,
+    disabled: bool,
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let marker = if selected { "✓ " } else { "" };
+    let mut button = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .description(format!(
+            "{}{}",
+            if selected { "Selected. " } else { "" },
+            description
+        ))
+        .min_w(0.0)
+        .px(7.0)
+        .py(3.0)
+        .radius(kit.radius.md)
+        .fill(if selected {
+            tokens.accent
+        } else {
+            kit.c.bg_button_neutral
+        })
+        .border(
+            1.0,
+            if selected {
+                kit.c.text_accent
+            } else {
+                kit.c.border_base
+            },
+        )
+        .checked(selected)
+        .a11y_selected(selected);
+    if disabled {
+        button = button.disabled(true).focusable(false);
+    } else {
+        button = button
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .on_press(on_press);
+    }
+    button.child(
+        text(format!("{marker}{text_label}"))
+            .font(if selected {
+                kit.ty.ui_medium
+            } else {
+                kit.ty.ui
+            })
+            .color(if selected {
+                kit.c.text_base
+            } else {
+                kit.c.text_muted
+            })
+            .truncate(),
+    )
+}
+
+fn episode_delete_panel(
+    state: &AppState,
+    episode: &EpisodicSummaryMeta,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let pending = state.episode_delete_in_flight_for(&episode.id);
+    let confirm_id = episode.id.clone();
+    let confirm = manage_action_button(
+        episode_delete_confirm_key(&episode.id),
+        format!("Confirm delete episode {}", episode.id),
+        if pending {
+            "Deleting the episode…".to_owned()
+        } else {
+            format!("Permanently delete episode {}", episode.id)
+        },
+        "Delete episode",
+        true,
+        pending,
+        move |state, _tx| {
+            state.confirm_delete_episode(&confirm_id);
+        },
+        kit,
+        tokens,
+    );
+    let cancel_id = episode.id.clone();
+    let cancel = manage_action_button(
+        episode_delete_cancel_key(&episode.id),
+        format!("Cancel delete episode {}", episode.id),
+        "Keep this episode and close the confirmation".to_owned(),
+        "Cancel",
+        false,
+        pending,
+        move |state, tx| {
+            if state.cancel_delete_episode() {
+                tx.focus(episode_delete_key(&cancel_id), true);
+            }
+        },
+        kit,
+        tokens,
+    );
+    let mut panel = col()
+        .key(episode_delete_panel_key(&episode.id))
+        .role("group")
+        .label(format!("Delete episode {}", episode.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .padding(5.0)
+        .radius(kit.radius.md)
+        .fill(kit.c.bg_deep)
+        .border(1.0, kit.c.border_base)
+        .child(
+            text(format!(
+                "Delete episode from {}?",
+                short_date(&episode.created_at)
+            ))
+            .key(format!(
+                "memory-episode-delete-prompt-{}",
+                sanitize_key(&episode.id)
+            ))
+            .font(kit.ty.small_medium)
+            .color(kit.c.text_base)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        )
+        .child(
+            text("This permanently deletes the episodic summary. Historic citations stay readable but point to a missing record.")
+                .key(format!(
+                    "memory-episode-delete-detail-{}",
+                    sanitize_key(&episode.id)
+                ))
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    if pending {
+        panel = panel.child(
+            text("Deleting episode…")
+                .key(episode_delete_pending_key(&episode.id))
+                .role("status")
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .truncate()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    panel.child(
+        row()
+            .key(format!(
+                "memory-episode-delete-actions-{}",
+                sanitize_key(&episode.id)
+            ))
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .justify_end()
+            .flex_wrap()
+            .child(cancel)
+            .child(confirm),
+    )
+}
+
 fn episode_card(
+    state: &AppState,
     episode: &EpisodicSummaryMeta,
     highlighted: Option<&str>,
     kit: &Kit,
     tokens: &AnvilTokens,
 ) -> El {
     let is_highlighted = highlighted == Some(episode.id.as_str());
+    let pending = state.episode_delete_in_flight_for(&episode.id);
     let mut header = row()
         .key(format!("{}-header", memory_episode_key(&episode.id)))
         .w_full()
@@ -612,6 +934,24 @@ fn episode_card(
                 .truncate(),
         );
     }
+    let delete_id = episode.id.clone();
+    let confirm_focus_key = episode_delete_confirm_key(&delete_id);
+    let delete_button = manage_action_button(
+        episode_delete_key(&episode.id),
+        format!("Delete episode {}", episode.id),
+        "Open the confirmed delete step for this episode".to_owned(),
+        "Delete",
+        true,
+        pending,
+        move |state, tx| {
+            if state.begin_delete_episode(&delete_id) {
+                tx.focus(confirm_focus_key.clone(), true);
+            }
+        },
+        kit,
+        tokens,
+    );
+    header = header.child(delete_button);
     let tags = if episode.topic_tags.is_empty() {
         String::new()
     } else {
@@ -674,10 +1014,14 @@ fn episode_card(
                 .min_w(0.0),
         );
     }
+    if state.memory_manage.confirming_delete_episode_id.as_deref() == Some(episode.id.as_str()) {
+        card = card.child(episode_delete_panel(state, episode, kit, tokens));
+    }
     card
 }
 
 fn episodes_section(
+    state: &AppState,
     snapshot: &MemoryInspectorSnapshot,
     highlighted: Option<&str>,
     kit: &Kit,
@@ -699,6 +1043,18 @@ fn episodes_section(
                 .truncate()
                 .w_full(),
         );
+    if let Some(error) = state.episode_error() {
+        section = section.child(
+            text(error.to_owned())
+                .key(MEMORY_EPISODE_ERROR_KEY)
+                .role("status")
+                .font(kit.ty.caption())
+                .color(kit.c.danger.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
     if snapshot.episodes.is_empty() {
         return section.child(
             text("No episodic summaries stored yet.")
@@ -711,7 +1067,7 @@ fn episodes_section(
         );
     }
     for episode in &snapshot.episodes {
-        section = section.child(episode_card(episode, highlighted, kit, tokens));
+        section = section.child(episode_card(state, episode, highlighted, kit, tokens));
     }
     section
 }
@@ -808,6 +1164,190 @@ fn selected_turn_citations(state: &AppState) -> (Option<String>, Vec<MemoryCitat
     (target_id, citations, is_latest)
 }
 
+fn feedback_controls(
+    state: &AppState,
+    turn_id: Option<&str>,
+    citation: &MemoryCitation,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    let pending = state.memory_feedback_in_flight();
+    let draft_active = state.feedback_draft_targets(&citation.memory_id, turn_id);
+    let recorded = state.recorded_feedback_verdict_for(&citation.memory_id, turn_id);
+    let selected = if draft_active {
+        state.memory_manage.feedback_verdict
+    } else {
+        recorded
+    };
+    let group_key = feedback_group_key(turn_id, &citation.memory_id);
+    let mut verdicts = row()
+        .key(format!("{group_key}-verdicts"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .flex_wrap();
+    for verdict in [
+        MemoryFeedbackVerdict::Helpful,
+        MemoryFeedbackVerdict::Unhelpful,
+        MemoryFeedbackVerdict::Wrong,
+        MemoryFeedbackVerdict::Creepy,
+    ] {
+        let label = feedback_verdict_label(verdict);
+        let memory_id = citation.memory_id.clone();
+        let turn = turn_id.map(str::to_owned);
+        let is_selected = selected == Some(verdict);
+        let description = match verdict {
+            MemoryFeedbackVerdict::Helpful => "Mark this cited memory as helpful",
+            MemoryFeedbackVerdict::Unhelpful => "Mark this cited memory as unhelpful",
+            MemoryFeedbackVerdict::Wrong => "Mark this cited memory as wrong",
+            MemoryFeedbackVerdict::Creepy => "Mark this cited memory as creepy",
+        };
+        verdicts = verdicts.child(feedback_choice_button(
+            feedback_verdict_key(turn_id, &citation.memory_id, verdict),
+            format!("{} feedback for cited memory", label),
+            description.to_owned(),
+            label,
+            is_selected,
+            pending,
+            move |state, _tx| {
+                state.select_memory_feedback_verdict(&memory_id, turn.as_deref(), verdict);
+            },
+            kit,
+            tokens,
+        ));
+    }
+    let mut group = col()
+        .key(group_key)
+        .role("group")
+        .label(format!("Memory feedback for {}", citation.summary))
+        .description(format!(
+            "Feedback for cited memory {} on {}",
+            citation.memory_id,
+            turn_id.unwrap_or("no turn context")
+        ))
+        .w_full()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(
+            text("Was this memory useful on this turn?")
+                .key(format!(
+                    "{}-label",
+                    feedback_context_key(turn_id, &citation.memory_id)
+                ))
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .truncate()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            text(match turn_id.map(str::trim).filter(|id| !id.is_empty()) {
+                Some(id) => format!("Turn context: {id} (sent with feedback)"),
+                None => "Turn context: none (optional; sent as null)".to_owned(),
+            })
+            .key(feedback_turn_context_key(turn_id, &citation.memory_id))
+            .font(kit.ty.caption())
+            .color(kit.c.text_muted)
+            .truncate()
+            .w_full()
+            .min_w(0.0),
+        )
+        .child(verdicts);
+    if let Some(verdict) = recorded {
+        group = group.child(
+            text(format!(
+                "Saved feedback: {}",
+                feedback_verdict_label(verdict)
+            ))
+            .key(feedback_saved_key(turn_id, &citation.memory_id))
+            .role("status")
+            .font(kit.ty.caption())
+            .color(tokens.brand)
+            .truncate()
+            .w_full()
+            .min_w(0.0),
+        );
+    }
+    if draft_active {
+        let note = TextInput::new(&state.memory_manage.feedback_note)
+            .label("Feedback note")
+            .description(if pending {
+                "Saving feedback…"
+            } else {
+                "Optional note explaining this verdict. Up to 500 characters."
+            })
+            .placeholder("Optional note (max 500 characters)")
+            .width(None)
+            .read_only(pending)
+            .on_edit(|state: &mut AppState| &mut state.memory_manage.feedback_note)
+            .build(kit)
+            .key(feedback_note_key(turn_id, &citation.memory_id));
+        let submit = manage_action_button(
+            feedback_submit_key(turn_id, &citation.memory_id),
+            format!("Save feedback for {}", citation.memory_id),
+            if pending {
+                "Saving feedback…".to_owned()
+            } else {
+                format!(
+                    "Save {} feedback for the original cited memory",
+                    state
+                        .memory_manage
+                        .feedback_verdict
+                        .map(feedback_verdict_label)
+                        .unwrap_or("selected")
+                        .to_lowercase()
+                )
+            },
+            "Save feedback",
+            false,
+            pending,
+            |state, _tx| {
+                state.submit_memory_feedback();
+            },
+            kit,
+            tokens,
+        );
+        group = group.child(note).child(
+            row()
+                .key(format!(
+                    "{}-actions",
+                    feedback_context_key(turn_id, &citation.memory_id)
+                ))
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .justify_end()
+                .flex_wrap()
+                .child(submit),
+        );
+        if pending {
+            group = group.child(
+                text("Saving feedback…")
+                    .key(feedback_pending_key(turn_id, &citation.memory_id))
+                    .role("status")
+                    .font(kit.ty.caption())
+                    .color(kit.c.text_muted)
+                    .truncate()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        if let Some(error) = state.feedback_error() {
+            group = group.child(
+                text(error.to_owned())
+                    .key(feedback_error_key(turn_id, &citation.memory_id))
+                    .role("status")
+                    .font(kit.ty.caption())
+                    .color(kit.c.danger.fg)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+    }
+    group
+}
+
 fn turn_section(
     state: &AppState,
     highlighted: Option<&str>,
@@ -847,7 +1387,7 @@ fn turn_section(
                 .min_w(0.0),
         );
     }
-    let turn_prefix = turn_id.unwrap_or_else(|| "turn".to_owned());
+    let turn_prefix = turn_id.clone().unwrap_or_else(|| "turn".to_owned());
     for (index, citation) in citations.iter().enumerate() {
         let key = format!(
             "memory-turn-citation-{}-{index}",
@@ -929,6 +1469,13 @@ fn turn_section(
                     .w_full(),
             );
         }
+        card = card.child(feedback_controls(
+            state,
+            turn_id.as_deref(),
+            citation,
+            kit,
+            tokens,
+        ));
         section = section.child(card);
     }
     section
@@ -1156,7 +1703,7 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens, width: f32) -> Op
         content = content
             .child(profile_section(state, snapshot, highlighted, kit, tokens))
             .child(facts_section(state, snapshot, highlighted, kit, tokens))
-            .child(episodes_section(snapshot, highlighted, kit, tokens))
+            .child(episodes_section(state, snapshot, highlighted, kit, tokens))
             .child(turn_section(state, highlighted, kit, tokens));
     } else if matches!(status, LoadState::Idle) {
         content = content.child(
