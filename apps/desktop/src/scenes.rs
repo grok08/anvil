@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anvil_client::protocol::api::{
-    AttachmentKind, AttachmentRecord, MemoryInspectorSnapshot, ModelCatalog, ParentTurnId,
-    ThreadSnapshot, ThreadSummary, TurnItemContent, TurnItemRecord, TurnRecord, TurnStatus,
+    AttachmentKind, AttachmentRecord, McpServerStatus, McpTransport, McpTrust,
+    MemoryInspectorSnapshot, ModelCatalog, ParentTurnId, ProviderAuthStatus, ProviderQuotaSummary,
+    ProviderUsageMeter, ProviderUsageMeterStatus, ThreadSnapshot, ThreadSummary, TurnItemContent,
+    TurnItemRecord, TurnRecord, TurnStatus, UpdateMcpServerRequest,
 };
 use anvil_client::protocol::events::{
     AgentMessageDeltaEvent, ItemDisplayRole, ItemEnvelope, ItemStartedEvent, SourceKind,
@@ -19,12 +21,13 @@ use anvil_client::protocol::models::{
 };
 
 use crate::app::{
-    AppState, ConnectionStatus, FeedbackTarget, LoadState, MemoryFactsUi, MemoryInspectorUi,
-    MemoryManageUi, ProjectEditor, ProjectEditorMode, SceneMode, ScopedDiagnostic, SourcesUiState,
+    AppState, ConnectionStatus, CopilotUi, FeedbackTarget, LoadState, McpSettingsUi,
+    McpUpdateField, McpUpdateTarget, MemoryFactsUi, MemoryInspectorUi, MemoryManageUi,
+    ProjectEditor, ProjectEditorMode, SceneMode, ScopedDiagnostic, SettingsUi, SourcesUiState,
 };
 use crate::turn::TurnState;
 use crate::views::sidebar::{LocalDate, draft_key_for};
-use crate::worker::{BackendError, DEFAULT_SERVER_URL, FakeClock};
+use crate::worker::{BackendError, CopilotDeviceCode, DEFAULT_SERVER_URL, FakeClock};
 
 /// Deterministic offline catalog used by the `offline` scene.
 fn offline_catalog() -> ModelCatalog {
@@ -3346,6 +3349,341 @@ pub fn html(state: &mut AppState) {
     state.timeline_scroll.set_at_bottom(&scope, false);
 }
 
+/// Deterministic MCP settings scene: the dialog is open over a usable workspace
+/// with connected, disconnected, error and disabled server states plus a retained list after a
+/// failed reload. Zero network requests are issued; an empty list renders the dedicated
+/// none-configured state and is covered by `mcp_status` integration tests.
+pub fn mcp(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-mcp-settings",
+        "MCP server review",
+        Some("project-1"),
+        Some("turn-mcp-settings"),
+        "2026-12-18T10:00:00.000Z",
+    );
+    let turn = timeline_turn(
+        "turn-mcp-settings",
+        "thread-mcp-settings",
+        None,
+        "Which MCP servers are available?",
+        "The MCP settings dialog stays usable beside this conversation.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![turn],
+        active_path_turn_ids: vec!["turn-mcp-settings".to_owned()],
+    };
+    let servers = vec![
+        McpServerStatus {
+            name: "filesystem".to_owned(),
+            transport: McpTransport::Stdio,
+            enabled: true,
+            connected: true,
+            trust: McpTrust::Ask,
+            tool_count: 2,
+            tools: vec!["read_file".to_owned(), "write_file".to_owned()],
+            error: None,
+        },
+        McpServerStatus {
+            name: "remote-docs".to_owned(),
+            transport: McpTransport::Http,
+            enabled: true,
+            connected: false,
+            trust: McpTrust::Auto,
+            tool_count: 0,
+            tools: Vec::new(),
+            error: None,
+        },
+        McpServerStatus {
+            name: "issue-tracker".to_owned(),
+            transport: McpTransport::Http,
+            enabled: true,
+            connected: false,
+            trust: McpTrust::Ask,
+            tool_count: 0,
+            tools: Vec::new(),
+            error: Some("Connection refused: https://issues.example.test/mcp".to_owned()),
+        },
+        McpServerStatus {
+            name: "paused-shell".to_owned(),
+            transport: McpTransport::Stdio,
+            enabled: false,
+            connected: false,
+            trust: McpTrust::Ask,
+            tool_count: 0,
+            tools: Vec::new(),
+            error: None,
+        },
+    ];
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some("thread-mcp-settings".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        mcp_settings: McpSettingsUi {
+            open: true,
+            servers: Some(servers),
+            status: LoadState::Failed(BackendError::new(
+                "Could not reload MCP servers: mcp manager unavailable",
+            )),
+            request_generation: 1,
+            trigger_scope: None,
+            trigger_key: None,
+        },
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic MCP settings scene: explicit enable/disable and ask/auto trust controls plus
+/// explanatory copy, a pending trust change and a scoped failed-disable rollback state. Shares
+/// the `mcp` workspace shell so the docked dialog stays usable beside chat with zero network.
+pub fn mcp_settings(state: &mut AppState) {
+    mcp(state);
+    let servers = vec![
+        McpServerStatus {
+            name: "filesystem".to_owned(),
+            transport: McpTransport::Stdio,
+            enabled: true,
+            connected: true,
+            trust: McpTrust::Ask,
+            tool_count: 2,
+            tools: vec!["read_file".to_owned(), "write_file".to_owned()],
+            error: None,
+        },
+        McpServerStatus {
+            name: "remote-docs".to_owned(),
+            transport: McpTransport::Http,
+            enabled: true,
+            connected: false,
+            trust: McpTrust::Auto,
+            tool_count: 0,
+            tools: Vec::new(),
+            error: None,
+        },
+        McpServerStatus {
+            name: "paused-shell".to_owned(),
+            transport: McpTransport::Stdio,
+            enabled: true,
+            connected: false,
+            trust: McpTrust::Ask,
+            tool_count: 0,
+            tools: Vec::new(),
+            error: None,
+        },
+        McpServerStatus {
+            name: "issue-tracker".to_owned(),
+            transport: McpTransport::Http,
+            enabled: false,
+            connected: false,
+            trust: McpTrust::Ask,
+            tool_count: 0,
+            tools: Vec::new(),
+            error: None,
+        },
+    ];
+    state.mcp_settings = McpSettingsUi {
+        open: true,
+        servers: Some(servers),
+        status: LoadState::Ready,
+        request_generation: 1,
+        trigger_scope: None,
+        trigger_key: None,
+    };
+    state.pending_mcp_updates.insert(
+        7,
+        McpUpdateTarget {
+            server: "remote-docs".to_owned(),
+            field: McpUpdateField::Trust,
+            request: UpdateMcpServerRequest {
+                enabled: None,
+                trust: Some(McpTrust::Ask),
+            },
+            generation: 1,
+            order: 7,
+        },
+    );
+    state.mcp_update_errors.insert(
+        "paused-shell".to_owned(),
+        "Could not update MCP server paused-shell: change rejected by server".to_owned(),
+    );
+}
+
+/// Fixture device-flow code for the deterministic `copilot` scene. It is an obvious placeholder
+/// credential that must never appear in the rendered tree, accessibility text or Debug output.
+pub const COPILOT_SCENE_DEVICE_CODE: &str = "fixture-device-code-sentinel";
+
+/// Deterministic GitHub Copilot scene: an active device flow over a usable workspace with
+/// one-time user code, verification URI, instructions and polling status. Zero network or
+/// browser-opener requests are issued; connected, disconnect and error states are verified by
+/// `copilot` integration tests.
+pub fn copilot(state: &mut AppState) {
+    let math = state.math.clone();
+    let now = state.runtime.now();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-copilot",
+        "GitHub Copilot connection review",
+        Some("project-1"),
+        Some("turn-copilot"),
+        "2026-12-18T11:00:00.000Z",
+    );
+    let turn = timeline_turn(
+        "turn-copilot",
+        "thread-copilot",
+        None,
+        "How do I connect GitHub Copilot?",
+        "The Copilot connection dialog stays usable beside this conversation.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![turn],
+        active_path_turn_ids: vec!["turn-copilot".to_owned()],
+    };
+    let auth = ProviderAuthStatus {
+        provider: "github-copilot".to_owned(),
+        connected: false,
+        account_label: None,
+        expires_at: None,
+        error: None,
+    };
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some("thread-copilot".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        copilot: CopilotUi::scene_flow(
+            auth,
+            CopilotDeviceCode::new(COPILOT_SCENE_DEVICE_CODE),
+            "ABCD-1234",
+            "https://github.com/login/device",
+            5.0,
+            now + 900.0,
+            now + 300.0,
+        ),
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+fn quota_meter(
+    percent: f64,
+    status: ProviderUsageMeterStatus,
+    resets_at: &str,
+) -> ProviderUsageMeter {
+    ProviderUsageMeter {
+        status,
+        percent,
+        resets_at: resets_at.to_owned(),
+    }
+}
+
+/// Deterministic provider usage scene: the settings dock is open over a usable
+/// workspace with representative rolling, weekly and monthly meters showing
+/// 0%, 100%, rate-limited, near/at-limit textual indications and reset times.
+/// Zero network requests are issued; unavailable/error/invalid-time states are
+/// covered by `quota` integration tests.
+pub fn quota(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-quota",
+        "Provider usage review",
+        Some("project-1"),
+        Some("turn-quota"),
+        "2026-12-18T12:00:00.000Z",
+    );
+    let turn = timeline_turn(
+        "turn-quota",
+        "thread-quota",
+        None,
+        "How much of my provider usage is left?",
+        "The provider usage dialog stays usable beside this conversation.",
+    );
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![turn],
+        active_path_turn_ids: vec!["turn-quota".to_owned()],
+    };
+    let summary = ProviderQuotaSummary {
+        provider: "opencode-go".to_owned(),
+        rolling: quota_meter(
+            0.0,
+            ProviderUsageMeterStatus::Ok,
+            "2026-12-18T20:00:00.000Z",
+        ),
+        weekly: quota_meter(
+            100.0,
+            ProviderUsageMeterStatus::RateLimited,
+            "2026-12-21T09:30:00.000Z",
+        ),
+        monthly: quota_meter(
+            92.5,
+            ProviderUsageMeterStatus::Ok,
+            "2027-01-01T00:00:00.000Z",
+        ),
+    };
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some("thread-quota".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        settings: SettingsUi::scene_ready(Some(summary)),
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -3379,4 +3717,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("charts", charts),
     ("svg", svg),
     ("html", html),
+    ("mcp", mcp),
+    ("mcp-settings", mcp_settings),
+    ("copilot", copilot),
+    ("quota", quota),
 ];
