@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,8 @@ use anvil_client::{
     AcceptedTurnStream, AttachmentDownload, AttachmentUpload, Client, ClientError, Health,
 };
 use rune::Waker;
+
+use crate::export::{ExportFileWriter, ExportWriteError, SystemExportFileWriter};
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:3001";
 pub const SERVER_ENV_VAR: &str = "ANVIL_SERVER_URL";
@@ -822,6 +825,13 @@ pub enum BackendReply {
         attachment_id: String,
         download: AttachmentDownload,
     },
+    ExportWritten {
+        path: PathBuf,
+        bytes_written: usize,
+    },
+    ExportConflict {
+        path: PathBuf,
+    },
 }
 
 /// Structured category attached to a backend or worker failure.
@@ -1138,6 +1148,13 @@ pub enum Command {
         request_id: RequestId,
         attachment_id: String,
     },
+    WriteExport {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        overwrite: bool,
+    },
 }
 
 fn validated_update_title(
@@ -1201,7 +1218,8 @@ impl Command {
             | Self::SubmitMemoryFeedback { generation, .. }
             | Self::UploadAttachment { generation, .. }
             | Self::DeleteAttachment { generation, .. }
-            | Self::DownloadAttachment { generation, .. } => *generation,
+            | Self::DownloadAttachment { generation, .. }
+            | Self::WriteExport { generation, .. } => *generation,
         }
     }
 
@@ -1234,11 +1252,12 @@ impl Command {
             | Self::SubmitMemoryFeedback { request_id, .. }
             | Self::UploadAttachment { request_id, .. }
             | Self::DeleteAttachment { request_id, .. }
-            | Self::DownloadAttachment { request_id, .. } => *request_id,
+            | Self::DownloadAttachment { request_id, .. }
+            | Self::WriteExport { request_id, .. } => *request_id,
         }
     }
 
-    fn execute(&self, transport: &dyn Transport) -> BackendMsg {
+    fn execute(&self, transport: &dyn Transport, writer: &dyn ExportFileWriter) -> BackendMsg {
         let (generation, request_id) = (self.generation(), self.request_id());
         let result = match self {
             Self::Health { .. } => transport
@@ -1408,6 +1427,30 @@ impl Command {
                     download,
                 })
                 .map_err(BackendError::from),
+            Self::WriteExport {
+                path,
+                bytes,
+                overwrite,
+                ..
+            } => match writer.write_export(path, bytes, *overwrite) {
+                Ok(bytes_written) => Ok(BackendReply::ExportWritten {
+                    path: path.clone(),
+                    bytes_written,
+                }),
+                Err(ExportWriteError::AlreadyExists) => {
+                    Ok(BackendReply::ExportConflict { path: path.clone() })
+                }
+                Err(ExportWriteError::InvalidPath(message)) => Err(BackendError::with_kind(
+                    message,
+                    BackendFailureKind::InvalidRequest,
+                    None,
+                )),
+                Err(ExportWriteError::Io(message)) => Err(BackendError::with_kind(
+                    format!("Could not write file: {message}"),
+                    BackendFailureKind::Runtime,
+                    None,
+                )),
+            },
             Self::OpenTurn { .. } | Self::OpenSteer { .. } => {
                 unreachable!("streaming opens are dispatched by worker_loop")
             }
@@ -1536,7 +1579,14 @@ impl WorkerHandle {
         inbox: SyncSender<BackendMsg>,
         waker: WakerHandle,
     ) -> Self {
-        Self::spawn_with_registry(transport, inbox, waker, StreamRegistry::default(), None)
+        Self::spawn_with_registry(
+            transport,
+            inbox,
+            waker,
+            StreamRegistry::default(),
+            None,
+            Arc::new(SystemExportFileWriter),
+        )
     }
 
     pub(crate) fn spawn_with_registry(
@@ -1545,6 +1595,7 @@ impl WorkerHandle {
         waker: WakerHandle,
         streams: StreamRegistry,
         generation: Option<Arc<AtomicU64>>,
+        export_writer: Arc<dyn ExportFileWriter>,
     ) -> Self {
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
         let shared_rx = Arc::new(Mutex::new(command_rx));
@@ -1556,10 +1607,20 @@ impl WorkerHandle {
             let waker = waker.clone();
             let streams = streams.clone();
             let generation = generation.as_ref().map(Arc::clone);
+            let export_writer = Arc::clone(&export_writer);
             match thread::Builder::new()
                 .name(format!("anvil-worker-{index}"))
-                .spawn(move || worker_loop(transport, receiver, inbox, waker, streams, generation))
-            {
+                .spawn(move || {
+                    worker_loop(
+                        transport,
+                        receiver,
+                        inbox,
+                        waker,
+                        streams,
+                        generation,
+                        export_writer,
+                    )
+                }) {
                 Ok(join) => joins.push(join),
                 Err(error) => {
                     if index == 0 {
@@ -1607,6 +1668,7 @@ fn worker_loop(
     waker: WakerHandle,
     streams: StreamRegistry,
     generation: Option<Arc<AtomicU64>>,
+    export_writer: Arc<dyn ExportFileWriter>,
 ) {
     loop {
         let command = {
@@ -1639,6 +1701,7 @@ fn worker_loop(
                 | Command::SubmitMemoryFeedback { .. }
                 | Command::UploadAttachment { .. }
                 | Command::DeleteAttachment { .. }
+                | Command::WriteExport { .. }
         );
         let retired = || {
             generation
@@ -1704,7 +1767,7 @@ fn worker_loop(
                 request,
             ),
             other => {
-                let message = other.execute(transport.as_ref());
+                let message = other.execute(transport.as_ref(), export_writer.as_ref());
                 send_backend_message(&inbox, &waker, None, message)
             }
         };
@@ -1990,6 +2053,7 @@ pub struct RuntimeState {
     next_schedule_id: u64,
     applied_messages: u64,
     opener: Arc<dyn ExternalOpener>,
+    export_writer: Arc<dyn ExportFileWriter>,
 }
 
 impl fmt::Debug for RuntimeState {
@@ -2027,6 +2091,7 @@ impl Default for RuntimeState {
             next_schedule_id: 0,
             applied_messages: 0,
             opener: Arc::new(SystemOpener),
+            export_writer: Arc::new(SystemExportFileWriter),
         }
     }
 }
@@ -2053,6 +2118,7 @@ impl Clone for RuntimeState {
             next_schedule_id: self.next_schedule_id,
             applied_messages: self.applied_messages,
             opener: Arc::clone(&self.opener),
+            export_writer: Arc::clone(&self.export_writer),
         }
     }
 }
@@ -2110,6 +2176,15 @@ impl RuntimeState {
 
     pub fn set_opener(&mut self, opener: Arc<dyn ExternalOpener>) {
         self.opener = opener;
+    }
+
+    pub fn with_export_writer(mut self, writer: Arc<dyn ExportFileWriter>) -> Self {
+        self.export_writer = writer;
+        self
+    }
+
+    pub fn set_export_writer(&mut self, writer: Arc<dyn ExportFileWriter>) {
+        self.export_writer = writer;
     }
 
     pub fn open_external_url(&self, url: &str) -> Result<(), String> {
@@ -2218,6 +2293,7 @@ impl RuntimeState {
             self.waker.clone(),
             self.streams.clone(),
             Some(Arc::clone(&self.worker_generation)),
+            Arc::clone(&self.export_writer),
         ));
     }
 
@@ -2239,6 +2315,7 @@ impl RuntimeState {
             self.waker.clone(),
             self.streams.clone(),
             Some(Arc::clone(&self.worker_generation)),
+            Arc::clone(&self.export_writer),
         ));
     }
 
@@ -2600,6 +2677,21 @@ impl RuntimeState {
             generation,
             request_id,
             attachment_id,
+        })
+    }
+
+    pub fn request_write_export(
+        &mut self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        overwrite: bool,
+    ) -> Result<RequestId, RuntimeError> {
+        self.request_with(move |generation, request_id| Command::WriteExport {
+            generation,
+            request_id,
+            path,
+            bytes,
+            overwrite,
         })
     }
 

@@ -1,5 +1,7 @@
 pub mod answer;
+pub mod artifacts;
 pub mod attachments;
+pub mod charts;
 pub mod composer;
 pub mod facts;
 pub mod markdown;

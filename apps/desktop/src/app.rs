@@ -25,6 +25,8 @@ use rune_kit::math;
 use rune_kit::shell::PaneState;
 
 use crate::drafts::{DraftAck, DraftMap, DraftRepository, DraftStore};
+use crate::export::{ExportFormat, ExportStatus, export_file_name, validate_export_path};
+use crate::views::charts::ChartViewState;
 use crate::views::sidebar::{LocalDate, SIDEBAR_WIDTH, draft_key_for, thread_timestamp_ms};
 
 use crate::scenes;
@@ -794,6 +796,16 @@ impl TimelineScrollStore {
     }
 }
 
+/// One worker export write tracked until its reply is applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingExport {
+    pub scope_key: String,
+    pub format: ExportFormat,
+    pub path: std::path::PathBuf,
+    pub bytes: Vec<u8>,
+    pub overwrite: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppState {
     pub activations: u32,
@@ -803,6 +815,9 @@ pub struct AppState {
     pub draft: rune::TextEdit,
     pub markdown_copy_states: HashMap<String, rune_kit::CopyButtonState>,
     pub answer_copy_states: HashMap<String, rune_kit::CopyButtonState>,
+    pub artifact_copy_states: HashMap<String, rune_kit::CopyButtonState>,
+    /// Per-scoped-card chart view selections, hidden series and table sorting.
+    pub chart_views: HashMap<String, ChartViewState>,
     pub math: MathClient,
     pub health: Option<Health>,
     pub last_error: Option<BackendError>,
@@ -973,6 +988,10 @@ pub struct AppState {
     pub next_local_attachment_id: u64,
     /// True while a file drag hovers the composer drop target.
     pub attachment_drop_hover: bool,
+    /// Per-card export status, keyed by `export_scope_key(prefix, format)`.
+    pub export_statuses: HashMap<String, ExportStatus>,
+    /// In-flight worker export writes keyed by request ID.
+    pub pending_exports: HashMap<RequestId, PendingExport>,
 }
 
 impl Default for AppState {
@@ -985,6 +1004,8 @@ impl Default for AppState {
             draft: rune::TextEdit::default(),
             markdown_copy_states: HashMap::new(),
             answer_copy_states: HashMap::new(),
+            artifact_copy_states: HashMap::new(),
+            chart_views: HashMap::new(),
             math: MathClient::default(),
             health: None,
             last_error: None,
@@ -1112,6 +1133,8 @@ impl Default for AppState {
             pending_attachment_reconciliations: HashMap::new(),
             next_local_attachment_id: 0,
             attachment_drop_hover: false,
+            export_statuses: HashMap::new(),
+            pending_exports: HashMap::new(),
         }
     }
 }
@@ -1204,6 +1227,16 @@ impl AppState {
     /// Returns the answer-level copy confirmation state, creating an idle entry on demand.
     pub fn answer_copy_state(&mut self, key: &str) -> &mut rune_kit::CopyButtonState {
         self.answer_copy_states.entry(key.to_owned()).or_default()
+    }
+
+    /// Returns one artifact's copy confirmation state, creating an idle entry on demand.
+    pub fn artifact_copy_state(&mut self, key: &str) -> &mut rune_kit::CopyButtonState {
+        self.artifact_copy_states.entry(key.to_owned()).or_default()
+    }
+
+    /// Returns one scoped chart card's persistent UI selection state.
+    pub fn chart_view_state(&mut self, key: &str) -> &mut ChartViewState {
+        self.chart_views.entry(key.to_owned()).or_default()
     }
 
     /// Selects or clears the next-message branch parent (`None` sends an omitted parentTurnId).
@@ -4405,6 +4438,11 @@ impl AppState {
                     self.runtime.record_applied();
                     return self.apply_attachment_download_reply(request_id, result);
                 }
+                if self.pending_exports.contains_key(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_export_reply(request_id, result);
+                }
                 if self.pending_renames.contains_key(&request_id) {
                     self.runtime.take_request(request_id);
                     self.runtime.record_applied();
@@ -4573,6 +4611,8 @@ impl AppState {
                     | Ok(BackendReply::AttachmentUploaded { .. })
                     | Ok(BackendReply::AttachmentDeleted { .. })
                     | Ok(BackendReply::AttachmentDownloaded { .. })
+                    | Ok(BackendReply::ExportWritten { .. })
+                    | Ok(BackendReply::ExportConflict { .. })
                     | Ok(BackendReply::MemoryFeedbackSubmitted(_)) => false,
                     Err(error) => {
                         if pending
@@ -6507,6 +6547,171 @@ impl AppState {
                 self.attachment_download_errors
                     .insert(attachment_id, message);
                 changed
+            }
+        }
+    }
+
+    /// Handles the save-dialog answer for an artifact export request.
+    ///
+    /// Cancellation is a no-op; a chosen path is validated and dispatched as a
+    /// worker write; dialog failures become scoped card errors.
+    pub fn apply_export_dialog_answer(
+        &mut self,
+        scope_key: String,
+        format: ExportFormat,
+        bytes: Vec<u8>,
+        result: rune::FileDialogResult,
+    ) -> bool {
+        match result {
+            Ok(None) => false,
+            Ok(Some(path)) => self.start_export_write(scope_key, format, path, bytes, false),
+            Err(error) => {
+                let message = format!("Could not open save dialog: {error}");
+                self.export_statuses
+                    .insert(scope_key, ExportStatus::Failed(message));
+                true
+            }
+        }
+    }
+
+    /// Validates a chosen path and dispatches one worker export write.
+    pub fn start_export_write(
+        &mut self,
+        scope_key: String,
+        format: ExportFormat,
+        path: std::path::PathBuf,
+        bytes: Vec<u8>,
+        overwrite: bool,
+    ) -> bool {
+        if let Err(reason) = validate_export_path(&path) {
+            self.export_statuses.insert(
+                scope_key,
+                ExportStatus::Failed(format!("Invalid export filename: {reason}")),
+            );
+            return true;
+        }
+        let filename = export_file_name(&path);
+        match self
+            .runtime
+            .request_write_export(path.clone(), bytes.clone(), overwrite)
+        {
+            Ok(request_id) => {
+                self.pending_exports.insert(
+                    request_id,
+                    PendingExport {
+                        scope_key: scope_key.clone(),
+                        format,
+                        path,
+                        bytes,
+                        overwrite,
+                    },
+                );
+                self.export_statuses
+                    .insert(scope_key, ExportStatus::Writing { filename });
+                true
+            }
+            Err(error) => {
+                self.export_statuses.insert(
+                    scope_key,
+                    ExportStatus::Failed(format!("Could not export: {error}")),
+                );
+                true
+            }
+        }
+    }
+
+    /// Explicitly confirms overwriting an existing file for one card action.
+    pub fn confirm_export_overwrite(&mut self, scope_key: &str) -> bool {
+        let Some(ExportStatus::NeedsOverwrite {
+            format,
+            path,
+            bytes,
+            ..
+        }) = self.export_statuses.get(scope_key).cloned()
+        else {
+            return false;
+        };
+        self.export_statuses.remove(scope_key);
+        self.start_export_write(scope_key.to_owned(), format, path, bytes, true)
+    }
+
+    /// Cancels a pending overwrite confirmation without touching the file.
+    pub fn cancel_export_overwrite(&mut self, scope_key: &str) -> bool {
+        if matches!(
+            self.export_statuses.get(scope_key),
+            Some(ExportStatus::NeedsOverwrite { .. })
+        ) {
+            self.export_statuses.remove(scope_key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_export_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        let Some(pending) = self.pending_exports.remove(&request_id) else {
+            return false;
+        };
+        let PendingExport {
+            scope_key,
+            format,
+            path,
+            bytes,
+            overwrite,
+        } = pending;
+        let filename = export_file_name(&path);
+        match result {
+            Ok(BackendReply::ExportWritten {
+                path: replied_path,
+                bytes_written,
+            }) if replied_path == path => {
+                self.export_statuses.insert(
+                    scope_key,
+                    ExportStatus::Written {
+                        filename,
+                        bytes: bytes_written,
+                    },
+                );
+                true
+            }
+            Ok(BackendReply::ExportConflict { path: replied_path })
+                if replied_path == path && !overwrite =>
+            {
+                self.export_statuses.insert(
+                    scope_key,
+                    ExportStatus::NeedsOverwrite {
+                        filename,
+                        format,
+                        path,
+                        bytes,
+                    },
+                );
+                true
+            }
+            Ok(BackendReply::ExportConflict { .. }) => {
+                self.export_statuses.insert(
+                    scope_key,
+                    ExportStatus::Failed("Could not overwrite the existing file".to_owned()),
+                );
+                true
+            }
+            Ok(_) => {
+                self.export_statuses.insert(
+                    scope_key,
+                    ExportStatus::Failed("Unexpected export response".to_owned()),
+                );
+                true
+            }
+            Err(error) => {
+                self.export_statuses.insert(
+                    scope_key,
+                    ExportStatus::Failed(format!("Could not export: {}", error.message)),
+                );
+                true
             }
         }
     }
@@ -8771,6 +8976,17 @@ impl AppState {
         // chips the server accepted. An origin change drops server-specific
         // bytes and watches entirely.
         self.pending_attachment_downloads.clear();
+        let interrupted_exports: Vec<PendingExport> = self
+            .pending_exports
+            .drain()
+            .map(|(_, pending)| pending)
+            .collect();
+        for pending in interrupted_exports {
+            self.export_statuses.insert(
+                pending.scope_key,
+                ExportStatus::Failed("Export interrupted by connection restart".to_owned()),
+            );
+        }
         if origin_changed {
             self.downloaded_attachments.clear();
             self.attachment_download_errors.clear();
@@ -9310,6 +9526,11 @@ pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         }
     }
     for copy_state in state.answer_copy_states.values_mut() {
+        if copy_state.poll(t) {
+            changed = true;
+        }
+    }
+    for copy_state in state.artifact_copy_states.values_mut() {
         if copy_state.poll(t) {
             changed = true;
         }

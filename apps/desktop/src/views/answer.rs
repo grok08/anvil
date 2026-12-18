@@ -719,6 +719,7 @@ pub fn view(
         .iter()
         .filter(|item| {
             item.kind != TurnItemKind::UserMessage
+                && item.kind != TurnItemKind::Artifact
                 && !item.content.text.is_empty()
                 && !crate::views::work::is_work_kind(item.kind)
         })
@@ -762,6 +763,10 @@ pub fn view(
                 .wrap()
                 .w_full(),
         );
+    }
+
+    if let Some(artifacts) = crate::views::artifacts::saved_view(state, turn, kit, tokens) {
+        turn_col = turn_col.child(artifacts);
     }
 
     if let Some(citations) = crate::views::memory::turn_citations_view(
@@ -1177,6 +1182,9 @@ pub fn live_view(
         if item.kind.is_some_and(crate::views::work::is_work_kind) {
             continue;
         }
+        if item.kind == Some(TurnItemKind::Artifact) {
+            continue;
+        }
         if !item.text.is_empty() {
             if item.kind == Some(TurnItemKind::AgentMessage) {
                 let streaming = live.status == TurnStatus::Running
@@ -1218,6 +1226,10 @@ pub fn live_view(
                 );
             }
         }
+    }
+
+    if let Some(artifacts) = crate::views::artifacts::live_view(state, live, kit, tokens) {
+        turn_col = turn_col.child(artifacts);
     }
 
     if let Some(citations) = crate::views::memory::turn_citations_view(
