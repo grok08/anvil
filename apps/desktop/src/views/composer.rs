@@ -22,8 +22,6 @@ pub const COMPOSER_SEND_KEY: &str = "timeline-send";
 pub const COMPOSER_STOP_KEY: &str = "composer-stop";
 /// Hint and transient composer status key.
 pub const COMPOSER_NOTE_KEY: &str = "timeline-composer-note";
-/// Transient draft-saving status key; kept separate from the hint so saving never shifts it.
-pub const COMPOSER_SAVE_STATUS_KEY: &str = "timeline-composer-save-status";
 /// Attach-files button key (native picker; drops land on the composer slot).
 pub const COMPOSER_ATTACH_KEY: &str = "composer-attach";
 /// Staged-attachment chip keys live with the chip view; re-exported here so
@@ -350,8 +348,6 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
                 .truncate(),
         );
 
-    let note = composer_note(state);
-    let show_saving_draft = state.draft_store.is_saving() && note == COMPOSER_HINT;
     let mut actions = row()
         .key("timeline-composer-actions")
         .w_full()
@@ -362,7 +358,7 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .child(attach_button)
         .child(verify_button)
         .child(
-            text(note)
+            text(composer_note(state))
                 .key(COMPOSER_NOTE_KEY)
                 .role("status")
                 .font(kit.ty.caption())
@@ -371,16 +367,6 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
                 .shrink()
                 .truncate(),
         );
-    if show_saving_draft {
-        actions = actions.child(
-            text("Saving draft…")
-                .key(COMPOSER_SAVE_STATUS_KEY)
-                .role("status")
-                .font(kit.ty.caption())
-                .color(tokens.muted_foreground)
-                .shrink_by(0.0),
-        );
-    }
     if streaming {
         let stopping = state.is_stopping_selected();
         let stop_target = state.stop_target_for_selected().is_some();
