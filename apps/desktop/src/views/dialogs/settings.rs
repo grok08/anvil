@@ -9,11 +9,13 @@
 
 use anvil_client::protocol::api::{ProviderUsageMeter, ProviderUsageMeterStatus};
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::Kit;
+use rune_kit::{Kit, TextInput};
 
 use crate::app::{AppState, LoadState};
+use crate::preferences::{TEXT_SCALE_PRESETS, ThemePreference};
 use crate::theme::AnvilTokens;
 use crate::views::topbar::provider_label;
+use crate::worker::DEFAULT_SERVER_URL;
 
 /// Stable key for the open provider usage dialog surface.
 pub const SETTINGS_DIALOG_KEY: &str = "settings-dialog";
@@ -39,6 +41,63 @@ pub const SETTINGS_DIALOG_CLOSE_KEY: &str = "settings-close";
 pub const SETTINGS_DIALOG_NOTE_KEY: &str = "settings-usage-note";
 /// Stable key for the dialog action row.
 pub const SETTINGS_DIALOG_ACTIONS_KEY: &str = "settings-actions";
+/// Stable key for the appearance and server preferences section.
+pub const SETTINGS_PREFERENCES_SECTION_KEY: &str = "settings-preferences-section";
+/// Stable key for the appearance and server section heading.
+pub const SETTINGS_PREFERENCES_TITLE_KEY: &str = "settings-preferences-title";
+/// Stable key for the theme choice group.
+pub const SETTINGS_THEME_GROUP_KEY: &str = "settings-theme-group";
+/// Stable key for the current theme line.
+pub const SETTINGS_THEME_CURRENT_KEY: &str = "settings-theme-current";
+/// Stable key for the Light theme option.
+pub const SETTINGS_THEME_LIGHT_KEY: &str = "settings-theme-light";
+/// Stable key for the Dark theme option.
+pub const SETTINGS_THEME_DARK_KEY: &str = "settings-theme-dark";
+/// Stable key for the text scale group.
+pub const SETTINGS_SCALE_GROUP_KEY: &str = "settings-scale-group";
+/// Stable key for the current text scale line.
+pub const SETTINGS_SCALE_CURRENT_KEY: &str = "settings-scale-current";
+/// Stable key for the Reset appearance control.
+pub const SETTINGS_APPEARANCE_RESET_KEY: &str = "settings-appearance-reset";
+/// Stable key for the server preferences section.
+pub const SETTINGS_SERVER_SECTION_KEY: &str = "settings-server-section";
+/// Stable key for the server section heading.
+pub const SETTINGS_SERVER_TITLE_KEY: &str = "settings-server-title";
+/// Stable key for the active server URL line.
+pub const SETTINGS_SERVER_CURRENT_KEY: &str = "settings-server-current";
+/// Stable key for the saved server preference line.
+pub const SETTINGS_SERVER_SAVED_KEY: &str = "settings-server-saved";
+/// Stable key for the editable server URL text field.
+pub const SETTINGS_SERVER_INPUT_KEY: &str = "settings-server-input";
+/// Stable key for the explicit Switch server control.
+pub const SETTINGS_SERVER_SWITCH_KEY: &str = "settings-server-switch";
+/// Stable key for the explicit Reset server control.
+pub const SETTINGS_SERVER_RESET_KEY: &str = "settings-server-reset";
+/// Stable key for the visible live-work switch guard explanation.
+pub const SETTINGS_SERVER_BLOCKED_KEY: &str = "settings-server-blocked";
+/// Stable key for the scoped server validation/switching error alert.
+pub const SETTINGS_SERVER_ERROR_KEY: &str = "settings-server-error";
+/// Stable key for the documented server precedence copy.
+pub const SETTINGS_SERVER_PRECEDENCE_KEY: &str = "settings-server-precedence";
+/// Stable key for the corrupt/invalid settings load warning.
+pub const SETTINGS_PREFERENCES_WARNING_KEY: &str = "settings-preferences-warning";
+/// Stable key for the preferences save failure alert.
+pub const SETTINGS_PREFERENCES_ERROR_KEY: &str = "settings-preferences-error";
+/// Stable key for the Retry save control.
+pub const SETTINGS_PREFERENCES_RETRY_KEY: &str = "settings-preferences-retry";
+
+/// Stable key for one text scale option.
+pub fn text_scale_option_key(percent: u16) -> String {
+    format!("settings-scale-option-{percent}")
+}
+
+/// Stable key for one theme option.
+pub fn theme_option_key(theme: ThemePreference) -> &'static str {
+    match theme {
+        ThemePreference::Light => SETTINGS_THEME_LIGHT_KEY,
+        ThemePreference::Dark => SETTINGS_THEME_DARK_KEY,
+    }
+}
 
 /// Fallback text for missing or unparseable reset timestamps.
 pub const RESET_TIME_UNAVAILABLE: &str = "Reset time unavailable";
@@ -460,6 +519,407 @@ fn meter_card(
     card
 }
 
+fn option_button(
+    key: String,
+    label: String,
+    description: String,
+    visible: String,
+    selected: bool,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+) -> El {
+    el().key(key)
+        .role("radio")
+        .label(label)
+        .description(description)
+        .checked(selected)
+        .a11y_selected(selected)
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .min_w(0.0)
+        .px(8.0)
+        .py(4.0)
+        .radius(kit.radius.md)
+        .fill(if selected {
+            tokens.accent
+        } else {
+            kit.c.bg_button_neutral
+        })
+        .border(
+            1.0,
+            if selected {
+                kit.c.text_accent
+            } else {
+                kit.c.border_strong
+            },
+        )
+        .child(
+            text(visible)
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+}
+
+fn theme_option(state: &AppState, theme: ThemePreference, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let selected = state.preferences.theme == theme;
+    let label = theme.label();
+    let visible = if selected {
+        format!("{label} ✓ Selected")
+    } else {
+        label.to_owned()
+    };
+    let description = if selected {
+        format!(
+            "{label} theme is selected. Current appearance: {}.",
+            if state.dark { "Dark" } else { "Light" }
+        )
+    } else {
+        format!("Choose the {label} theme.")
+    };
+    option_button(
+        theme_option_key(theme).to_owned(),
+        format!("Theme: {label}"),
+        description,
+        visible,
+        selected,
+        kit,
+        tokens,
+    )
+    .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+        let _ = state.set_theme_preference(theme);
+    })
+}
+
+fn text_scale_option(state: &AppState, percent: u16, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let selected = state.preferences.text_scale_percent == percent;
+    let visible = if selected {
+        format!("{percent}% ✓")
+    } else {
+        format!("{percent}%")
+    };
+    let description = if selected {
+        format!("Text scale {percent}% is selected.")
+    } else {
+        format!("Use {percent}% text scale.")
+    };
+    option_button(
+        text_scale_option_key(percent),
+        format!("Text scale: {percent}%"),
+        description,
+        visible,
+        selected,
+        kit,
+        tokens,
+    )
+    .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+        let _ = state.set_text_scale_percent(percent);
+    })
+}
+
+fn preferences_section(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+    let active_origin = state
+        .runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    let saved_label = match state.preferences.server_url.as_deref() {
+        Some(url) => url.to_owned(),
+        None => format!("Default ({DEFAULT_SERVER_URL})"),
+    };
+    let blocked = state.server_switch_blocked_reason();
+
+    let mut theme_group = row()
+        .key(SETTINGS_THEME_GROUP_KEY)
+        .role("radiogroup")
+        .label("Theme")
+        .description("Choose Light or Dark appearance")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap();
+    for theme in [ThemePreference::Light, ThemePreference::Dark] {
+        theme_group = theme_group.child(theme_option(state, theme, kit, tokens));
+    }
+
+    let mut scale_group = row()
+        .key(SETTINGS_SCALE_GROUP_KEY)
+        .role("radiogroup")
+        .label("Text scale")
+        .description("Choose a validated text scale percentage")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap();
+    for percent in TEXT_SCALE_PRESETS {
+        scale_group = scale_group.child(text_scale_option(state, percent, kit, tokens));
+    }
+
+    let mut section = col()
+        .key(SETTINGS_PREFERENCES_SECTION_KEY)
+        .role("region")
+        .label("Appearance and server settings")
+        .description("Theme, text scale, reset appearance, server URL and precedence")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(kit.radius.md)
+        .fill(tokens.surface_sunken)
+        .border(1.0, kit.c.border_base)
+        .child(
+            text("Appearance and server")
+                .key(SETTINGS_PREFERENCES_TITLE_KEY)
+                .role("heading")
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+
+    if let Some(warning) = state.preferences_warning() {
+        section = section.child(
+            text(warning.to_owned())
+                .key(SETTINGS_PREFERENCES_WARNING_KEY)
+                .role("status")
+                .font(kit.ty.caption())
+                .color(tokens.warning)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    if let Some(error) = state.preferences_save_error() {
+        let message = format!(
+            "Could not save settings: {error}. Your active settings remain applied in memory."
+        );
+        let mut alert = col()
+            .key(SETTINGS_PREFERENCES_ERROR_KEY)
+            .role("alert")
+            .label("Settings save error")
+            .description(message.clone())
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                text(message)
+                    .key("settings-preferences-error-text")
+                    .font(kit.ty.caption())
+                    .color(kit.c.danger.fg)
+                    .wrap_anywhere()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        let retry = sanitize_action_button(
+            SETTINGS_PREFERENCES_RETRY_KEY,
+            "Retry save",
+            "Retry saving the active appearance and server preferences",
+            true,
+            kit,
+        )
+        .on_press(|state: &mut AppState, _tx: &mut Tx| {
+            let _ = state.retry_preferences_save();
+        });
+        alert = alert.child(retry);
+        section = section.child(alert);
+    }
+
+    section = section
+        .child(
+            col()
+                .key("settings-theme-block")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(format!("Theme: {}", state.preferences.theme.label()))
+                        .key(SETTINGS_THEME_CURRENT_KEY)
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(theme_group),
+        )
+        .child(
+            col()
+                .key("settings-scale-block")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(format!(
+                        "Text scale: {}%",
+                        state.preferences.text_scale_percent
+                    ))
+                    .key(SETTINGS_SCALE_CURRENT_KEY)
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                )
+                .child(scale_group),
+        )
+        .child(
+            row()
+                .key("settings-appearance-actions")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .child(
+                    sanitize_action_button(
+                        SETTINGS_APPEARANCE_RESET_KEY,
+                        "Reset appearance",
+                        "Restore the default Light theme and 100% text scale and save",
+                        true,
+                        kit,
+                    )
+                    .on_press(|state: &mut AppState, _tx: &mut Tx| {
+                        let _ = state.reset_appearance_preferences();
+                    }),
+                ),
+        );
+
+    let switch_description = match blocked {
+        Some(reason) => reason.to_owned(),
+        None => "Validate the server URL and switch the active connection".to_owned(),
+    };
+    let switch = sanitize_action_button(
+        SETTINGS_SERVER_SWITCH_KEY,
+        "Switch server",
+        &switch_description,
+        blocked.is_none(),
+        kit,
+    );
+    let switch = if blocked.is_none() {
+        switch.on_press(|state: &mut AppState, _tx: &mut Tx| {
+            let url = state.server_url_input.text.clone();
+            let _ = state.switch_server(&url);
+        })
+    } else {
+        switch
+    };
+    let reset_description = match blocked {
+        Some(reason) => reason.to_owned(),
+        None => format!("Reset the saved server preference to {DEFAULT_SERVER_URL} and reconnect"),
+    };
+    let reset = sanitize_action_button(
+        SETTINGS_SERVER_RESET_KEY,
+        "Reset server",
+        &reset_description,
+        blocked.is_none(),
+        kit,
+    );
+    let reset = if blocked.is_none() {
+        reset.on_press(|state: &mut AppState, _tx: &mut Tx| {
+            let _ = state.reset_server_preference();
+        })
+    } else {
+        reset
+    };
+
+    let server_input = TextInput::new(&state.server_url_input)
+        .label("Server URL")
+        .placeholder(DEFAULT_SERVER_URL)
+        .width(None)
+        .on_edit(|state: &mut AppState| &mut state.server_url_input)
+        .build(kit)
+        .key(SETTINGS_SERVER_INPUT_KEY)
+        .w_full()
+        .min_w(0.0);
+
+    let mut server = col()
+        .key(SETTINGS_SERVER_SECTION_KEY)
+        .role("group")
+        .label("Server selection")
+        .description("Current server, saved preference and validated switching")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            text("Server")
+                .key(SETTINGS_SERVER_TITLE_KEY)
+                .role("heading")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            text(format!("Current server: {active_origin}"))
+                .key(SETTINGS_SERVER_CURRENT_KEY)
+                .font(kit.ty.caption())
+                .color(kit.c.text_base)
+                .wrap_anywhere()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            text(format!("Saved preference: {saved_label}"))
+                .key(SETTINGS_SERVER_SAVED_KEY)
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .wrap_anywhere()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(server_input)
+        .child(
+            row()
+                .key("settings-server-actions")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .child(switch)
+                .child(reset),
+        );
+    if let Some(reason) = blocked {
+        server = server.child(
+            text(format!("Server switching is unavailable: {reason}"))
+                .key(SETTINGS_SERVER_BLOCKED_KEY)
+                .role("status")
+                .font(kit.ty.caption())
+                .color(tokens.warning)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    if let Some(error) = state.server_switch_error.as_deref() {
+        server = server.child(
+            text(error.to_owned())
+                .key(SETTINGS_SERVER_ERROR_KEY)
+                .role("alert")
+                .font(kit.ty.caption())
+                .color(kit.c.danger.fg)
+                .wrap_anywhere()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    server = server.child(
+        text(
+            "Server precedence: --server, then ANVIL_SERVER_URL, then saved preference, then http://127.0.0.1:3001. CLI or environment overrides apply to this run without overwriting the saved preference.",
+        )
+        .key(SETTINGS_SERVER_PRECEDENCE_KEY)
+        .font(kit.ty.caption())
+        .color(kit.c.text_muted)
+        .wrap()
+        .w_full()
+        .min_w(0.0),
+    );
+    section.child(server)
+}
+
 fn status_text(state: &AppState) -> &'static str {
     let has_quota = state.settings.quota.is_some();
     match (&state.settings.status, has_quota) {
@@ -629,6 +1089,8 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens, width: f32) -> Op
         );
     }
 
+    content = content.child(preferences_section(state, kit, tokens));
+
     if let Some(quota) = &state.settings.quota {
         content = content
             .child(
@@ -697,7 +1159,7 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens, width: f32) -> Op
             .role("dialog")
             .label("Provider usage and settings")
             .description(
-                "Provider usage meters, reset times, limit indicators and explicit refresh control",
+                "Provider usage meters, reset times, limit indicators, explicit refresh control, appearance and server preferences",
             )
             .w(width)
             .shrink_by(0.0)

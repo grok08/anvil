@@ -59,14 +59,17 @@ const MEMORY_MODE_ORDER: [ThreadMemoryMode; 3] = [
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TopbarLayout {
     compact: bool,
+    stacked: bool,
 }
 
 impl TopbarLayout {
-    const COMPACT_BREAKPOINT: f32 = 600.0;
+    const COMPACT_BREAKPOINT: f32 = 640.0;
+    const STACKED_BREAKPOINT: f32 = 440.0;
 
     fn for_width(window_width: f32) -> Self {
         Self {
             compact: window_width < Self::COMPACT_BREAKPOINT,
+            stacked: window_width < Self::STACKED_BREAKPOINT,
         }
     }
 
@@ -300,43 +303,47 @@ fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: Topb
         Some(description),
         false,
         kit,
-    )
-    .grow(1.0)
-    .shrink()
-    .items_center()
-    .px(layout.trigger_px())
-    .py(layout.trigger_py())
-    .fill(if state.model_picker_open {
-        tokens.accent
-    } else {
-        kit.c.bg_button_neutral
-    })
-    .border(1.0, kit.c.border_strong)
-    .expanded(state.model_picker_open)
-    .on_press(|state: &mut AppState, tx: &mut Tx| {
-        let ring = tx.by_keys();
-        let opening = !state.model_picker_open;
-        state.toggle_model_picker();
-        if opening {
-            tx.focus(MODEL_SEARCH_KEY, ring);
-        } else {
-            tx.focus(MODEL_PICKER_TRIGGER_KEY, ring);
-        }
-    })
-    .child(
-        text(title)
-            .key("model-trigger-title")
-            .font(kit.ty.ui_medium)
-            .color(kit.c.text_base)
-            .truncate(),
-    )
-    .child(
-        text(hint)
-            .key("model-trigger-hint")
-            .font(kit.ty.caption())
-            .color(kit.c.text_muted)
-            .truncate(),
     );
+    if layout.stacked {
+        trigger = trigger.w_full();
+    } else {
+        trigger = trigger.grow(1.0).shrink();
+    }
+    let mut trigger = trigger
+        .items_center()
+        .px(layout.trigger_px())
+        .py(layout.trigger_py())
+        .fill(if state.model_picker_open {
+            tokens.accent
+        } else {
+            kit.c.bg_button_neutral
+        })
+        .border(1.0, kit.c.border_strong)
+        .expanded(state.model_picker_open)
+        .on_press(|state: &mut AppState, tx: &mut Tx| {
+            let ring = tx.by_keys();
+            let opening = !state.model_picker_open;
+            state.toggle_model_picker();
+            if opening {
+                tx.focus(MODEL_SEARCH_KEY, ring);
+            } else {
+                tx.focus(MODEL_PICKER_TRIGGER_KEY, ring);
+            }
+        })
+        .child(
+            text(title)
+                .key("model-trigger-title")
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+        .child(
+            text(hint)
+                .key("model-trigger-hint")
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .truncate(),
+        );
     if is_server_default {
         trigger = trigger.child(
             text("Server default")
@@ -826,7 +833,9 @@ fn theme_toggle(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: Topba
         .radius(kit.radius.md)
         .fill(kit.c.bg_button_neutral)
         .border(1.0, kit.c.border_strong)
-        .on_press(|state: &mut AppState| state.dark = !state.dark)
+        .on_press(|state: &mut AppState| {
+            let _ = state.toggle_theme_preference();
+        })
         .child(
             text(toggle_label)
                 .font(kit.ty.small_medium)
@@ -1245,20 +1254,46 @@ pub fn view(state: &AppState, window_width: f32) -> El {
     let kit = AnvilKit::kit(state.dark);
     let layout = TopbarLayout::for_width(window_width);
 
-    let header = row()
-        .key("topbar-header")
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .gap(layout.header_gap())
-        .child(model_trigger(state, &kit, &tokens, layout))
-        .child(memory_inspector_trigger(state, &kit, &tokens, layout))
-        .child(memory_mode_trigger(state, &kit, &tokens, layout))
-        .child(mcp_settings_trigger(state, &kit, &tokens, layout))
-        .child(copilot_trigger(state, &kit, &tokens, layout))
-        .child(settings_trigger(state, &kit, &tokens, layout))
-        .child(connection_badge(state, &kit, &tokens, layout))
-        .child(theme_toggle(state, &kit, &tokens, layout));
+    let header = if layout.stacked {
+        col()
+            .key("topbar-header")
+            .w_full()
+            .min_w(0.0)
+            .gap(layout.header_gap())
+            .child(model_trigger(state, &kit, &tokens, layout))
+            .child(
+                row()
+                    .key("topbar-controls")
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .flex_wrap()
+                    .gap(layout.header_gap())
+                    .child(memory_inspector_trigger(state, &kit, &tokens, layout))
+                    .child(memory_mode_trigger(state, &kit, &tokens, layout))
+                    .child(mcp_settings_trigger(state, &kit, &tokens, layout))
+                    .child(copilot_trigger(state, &kit, &tokens, layout))
+                    .child(settings_trigger(state, &kit, &tokens, layout))
+                    .child(connection_badge(state, &kit, &tokens, layout))
+                    .child(theme_toggle(state, &kit, &tokens, layout)),
+            )
+    } else {
+        row()
+            .key("topbar-header")
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .flex_wrap()
+            .gap(layout.header_gap())
+            .child(model_trigger(state, &kit, &tokens, layout))
+            .child(memory_inspector_trigger(state, &kit, &tokens, layout))
+            .child(memory_mode_trigger(state, &kit, &tokens, layout))
+            .child(mcp_settings_trigger(state, &kit, &tokens, layout))
+            .child(copilot_trigger(state, &kit, &tokens, layout))
+            .child(settings_trigger(state, &kit, &tokens, layout))
+            .child(connection_badge(state, &kit, &tokens, layout))
+            .child(theme_toggle(state, &kit, &tokens, layout))
+    };
 
     let mut root = col()
         .key("topbar")

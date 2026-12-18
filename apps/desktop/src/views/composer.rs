@@ -170,7 +170,7 @@ pub fn view(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
     let input = TextArea::new(&state.draft)
         .label("Message composer")
         .description(
-            "Unsent draft for the active conversation. Enter to send, Shift+Enter for a new line.",
+            "Unsent draft for the active conversation. Enter to send, Shift+Enter for a new line. Shortcuts: Ctrl+N new chat, Ctrl+B sidebar, Ctrl+K quick switcher (Cmd replaces Ctrl on macOS).",
         )
         .placeholder(if streaming {
             "Add a correction or steer the answer…"

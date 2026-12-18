@@ -975,6 +975,7 @@ fn sidebar_rail(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .key("new-chat")
         .role("button")
         .label(new_chat_label.clone())
+        .description("Start a new chat. Shortcut: Ctrl+N (Windows/Linux) or Cmd+N (macOS).")
         .focusable(true)
         .tab_always(true)
         .press_on_return()
@@ -1361,6 +1362,11 @@ pub fn view_with_main(state: &AppState, _cx: &mut Cx<AppState>, main: El) -> El 
         .sidebar_toggle(
             SidebarToggle::new()
                 .labels("Show sidebar", "Hide sidebar")
+                .shortcut(if cfg!(target_os = "macos") {
+                    "Cmd+B"
+                } else {
+                    "Ctrl+B"
+                })
                 .in_header(),
         )
         .build(&kit)

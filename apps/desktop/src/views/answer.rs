@@ -91,6 +91,11 @@ pub fn fork_status_key(thread_id: &str, turn_id: &str) -> String {
     format!("{}-fork-status", action_prefix(thread_id, turn_id))
 }
 
+/// Stable scoped key for opening the model comparison split view from this answer.
+pub fn compare_key(thread_id: &str, turn_id: &str) -> String {
+    format!("{}-compare", action_prefix(thread_id, turn_id))
+}
+
 /// Stable scoped key for one answer's follow-up suggestion group.
 pub fn followups_group_key(thread_id: &str, turn_id: &str) -> String {
     format!("{}-followups", action_prefix(thread_id, turn_id))
@@ -156,6 +161,7 @@ struct ActionRowData<'a> {
     retry_prompt: Option<&'a str>,
     followups: &'a [String],
     branch_info: Option<BranchInfo>,
+    comparison_eligible: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,6 +508,69 @@ fn render_action_row(
             ),
         );
     }
+
+    if data.comparison_eligible {
+        let thread = data.thread_id.to_owned();
+        let turn = data.turn_id.to_owned();
+        let blocked = state.comparison_blocked_reason(data.thread_id, data.turn_id);
+        let enabled = blocked.is_none();
+        let description = if let Some(reason) = blocked {
+            format!("{reason}.")
+        } else if state.comparison.open
+            && state.comparison.thread_id.as_deref() == Some(data.thread_id)
+            && state.comparison.original_turn_id.as_deref() == Some(data.turn_id)
+        {
+            "The model comparison split view is open for this answer.".to_owned()
+        } else {
+            "Open a split view and run one candidate model from this prompt with read-only memory"
+                .to_owned()
+        };
+        let trigger_scope = action_row_key(data.thread_id, data.turn_id);
+        let trigger_key = compare_key(data.thread_id, data.turn_id);
+        let mut compare = el()
+            .key(trigger_key.clone())
+            .role("button")
+            .label("Compare with another model")
+            .description(description)
+            .px(8.0)
+            .py(4.0)
+            .radius(kit.radius.md)
+            .fill(if enabled {
+                kit.c.bg_button_neutral
+            } else {
+                kit.c.surface_disabled
+            })
+            .border(1.0, kit.c.border_base);
+        if enabled {
+            compare = compare
+                .focusable(true)
+                .tab_always(true)
+                .press_on_return()
+                .focus_ring(2.0, 2.0, kit.c.border_focus)
+                .on_press(move |state: &mut AppState| {
+                    state.open_comparison(
+                        &thread,
+                        &turn,
+                        Some(trigger_scope.clone()),
+                        Some(trigger_key.clone()),
+                    );
+                });
+        } else {
+            compare = compare.disabled(true).focusable(false);
+        }
+        controls = controls.child(
+            compare.child(
+                text("Compare")
+                    .font(kit.ty.small_medium)
+                    .color(if enabled {
+                        kit.c.text_base
+                    } else {
+                        tokens.text_secondary
+                    })
+                    .truncate(),
+            ),
+        );
+    }
     action = action.child(controls);
 
     if !data.streaming && !data.turn_id.is_empty() {
@@ -808,6 +877,7 @@ pub fn view(
             retry_prompt: retry_prompt.as_deref(),
             followups: &[],
             branch_info,
+            comparison_eligible: turn.status == TurnStatus::Completed,
         },
         state,
         kit,
@@ -1290,6 +1360,7 @@ pub fn live_view(
             retry_prompt: retry_prompt.as_deref(),
             followups: &live.followups,
             branch_info: None,
+            comparison_eligible: false,
         },
         state,
         kit,
