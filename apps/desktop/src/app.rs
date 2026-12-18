@@ -8,7 +8,7 @@ use anvil_client::protocol::api::{
     CreateTemporalFactRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
     McpServerStatus, McpTrust, MemoryInspectorSnapshot, ModelCatalog, NullableField, ParentTurnId,
     ProviderAuthStatus, ProviderQuotaSummary, ResolveToolApprovalRequest, RevertThreadRequest,
-    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, TurnStatus,
+    StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, TurnRecord, TurnStatus,
     UpdateMcpServerRequest, UpdateProjectRequest, UpdateTemporalFactRequest,
     UpdateThreadMemoryModeRequest, UpdateThreadRequest, UpdateUserProfileRequest,
 };
@@ -27,6 +27,10 @@ use rune_kit::shell::PaneState;
 
 use crate::drafts::{DraftAck, DraftMap, DraftRepository, DraftStore};
 use crate::export::{ExportFormat, ExportStatus, export_file_name, validate_export_path};
+use crate::preferences::{
+    MAX_TEXT_SCALE_PERCENT, MIN_TEXT_SCALE_PERCENT, Preferences, PreferencesAck,
+    PreferencesRepository, PreferencesStore, ThemePreference,
+};
 use crate::views::charts::ChartViewState;
 use crate::views::sidebar::{LocalDate, SIDEBAR_WIDTH, draft_key_for, thread_timestamp_ms};
 
@@ -591,6 +595,123 @@ impl SettingsUi {
     }
 }
 
+/// Lifecycle of the one comparison candidate opened from a saved answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ComparisonPhase {
+    #[default]
+    Idle,
+    Starting,
+    Streaming,
+    Completed,
+    Failed,
+}
+
+/// Post-completion reconciliation and branch-choice state for the comparison result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ComparisonOutcome {
+    /// No completed candidate result has been reconciled yet.
+    #[default]
+    None,
+    /// Candidate finished; waiting for the saved snapshot to include its persisted turn.
+    AwaitingSnapshot,
+    /// Automatic restore of the original active leaf is in flight.
+    Restoring,
+    /// Original active leaf is restored (or no restore was needed); candidate branch preserved.
+    Restored,
+    /// Automatic or explicit restore failed; original and candidate remain preserved for retry.
+    RestoreFailed,
+    /// Explicit adopt of the successful candidate branch is in flight.
+    Adopting,
+    /// Candidate branch is active; original branch preserved.
+    Adopted,
+    /// Explicit adopt failed; the active branch was preserved for retry or keep original.
+    AdoptFailed,
+}
+
+impl ComparisonOutcome {
+    /// True while reconciliation or a branch-choice write still owns the comparison thread.
+    pub fn is_pending(self) -> bool {
+        matches!(
+            self,
+            ComparisonOutcome::AwaitingSnapshot
+                | ComparisonOutcome::Restoring
+                | ComparisonOutcome::Adopting
+        )
+    }
+}
+
+/// Which branch choice a comparison revert request is applying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComparisonRevertKind {
+    RestoreOriginal,
+    AdoptCandidate,
+}
+
+/// In-flight comparison revert awaiting the server's returned thread snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComparisonRevertTarget {
+    pub thread_id: String,
+    pub to_turn_id: String,
+    pub kind: ComparisonRevertKind,
+    pub order: u64,
+    /// Dialog identity captured at dispatch so closed/reopened dialogs reject stale replies.
+    pub session: u64,
+}
+
+/// Docked model comparison state: captured original answer, preserved prior active leaf and the
+/// single candidate run routed through the existing turn pipeline.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ComparisonUi {
+    pub open: bool,
+    pub thread_id: Option<String>,
+    pub original_turn_id: Option<String>,
+    /// Captured saved original so it stays visible even if a later refresh changes the active path.
+    pub original_turn: Option<TurnRecord>,
+    /// Active leaf before the candidate started, preserved for restore/adopt reconciliation.
+    pub prior_active_leaf: Option<String>,
+    pub model_id: Option<String>,
+    pub verify: bool,
+    pub phase: ComparisonPhase,
+    pub outcome: ComparisonOutcome,
+    /// Monotonic dialog identity used to reject replies for an earlier dismissed dialog.
+    pub session: u64,
+    pub request_id: Option<RequestId>,
+    /// In-flight restore/adopt revert request owned by this comparison dialog.
+    pub revert_request_id: Option<RequestId>,
+    pub candidate_turn_id: Option<String>,
+    pub candidate_resolved_model_id: Option<String>,
+    pub candidate_escalated_from_model_id: Option<String>,
+    pub client_message_id: Option<String>,
+    pub start_seq: StreamSeq,
+    pub error: Option<String>,
+    pub trigger_scope: Option<String>,
+    pub trigger_key: Option<String>,
+}
+
+impl ComparisonUi {
+    /// True from candidate POST dispatch until its stream closes.
+    pub fn run_active(&self) -> bool {
+        self.open
+            && (self.request_id.is_some()
+                || matches!(
+                    self.phase,
+                    ComparisonPhase::Starting | ComparisonPhase::Streaming
+                ))
+    }
+
+    /// True while completion reconciliation or a restore/adopt revert is in flight.
+    pub fn operation_pending(&self) -> bool {
+        self.open
+            && (self.revert_request_id.is_some()
+                || self.outcome.is_pending()
+                || (matches!(
+                    self.phase,
+                    ComparisonPhase::Completed | ComparisonPhase::Failed
+                ) && self.candidate_turn_id.is_some()
+                    && self.outcome == ComparisonOutcome::None))
+    }
+}
+
 fn redact_copilot_secret(detail: &str, secret: Option<&str>) -> String {
     match secret {
         Some(secret) if !secret.is_empty() => detail.replace(secret, "[redacted]"),
@@ -867,6 +988,8 @@ pub struct StreamBinding {
     pub attachment_records: Vec<AttachmentRecord>,
     /// Server turn bound to this reader once its first event applies. `None` while pending.
     pub turn_id: Option<String>,
+    /// True for a model-comparison candidate reader owned by the comparison split view.
+    pub comparison: bool,
 }
 
 /// Pending post-completion snapshot refresh for one thread/turn.
@@ -1163,6 +1286,7 @@ pub struct AppState {
     /// Selected parent for the next composer submission (`None` = omitted parent).
     pub branch_parent: Option<ParentTurnId>,
     pub pending_reverts: HashMap<RequestId, RevertTarget>,
+    pub pending_comparison_reverts: HashMap<RequestId, ComparisonRevertTarget>,
     pub pending_forks: HashMap<RequestId, ForkTarget>,
     pub pending_renames: HashMap<RequestId, RenameTarget>,
     pub pending_deletes: HashMap<RequestId, DeleteTarget>,
@@ -1199,8 +1323,20 @@ pub struct AppState {
     pub pending_copilot_disconnect: HashMap<RequestId, CopilotDisconnectTarget>,
     /// Closed/terminal Copilot request IDs whose late replies must be consumed and ignored.
     pub discarded_copilot_requests: HashSet<RequestId>,
+    /// Applied appearance and saved server preference.
+    pub preferences: Preferences,
+    /// Off-thread preferences persistence controller.
+    pub preferences_store: PreferencesStore,
+    /// Safe warning from loading corrupt or invalid saved settings.
+    pub preferences_notice: Option<String>,
+    /// Editable server URL field in the settings dialog.
+    pub server_url_input: rune::TextEdit,
+    /// Scoped validation or live-work error from the last server switch attempt.
+    pub server_switch_error: Option<String>,
     /// On-demand provider usage and resets dialog state, isolated from the model catalog.
     pub settings: SettingsUi,
+    /// Docked model comparison split view and its single candidate run.
+    pub comparison: ComparisonUi,
     /// In-flight provider usage requests, guarded by dialog generation.
     pub pending_quota_requests: HashMap<RequestId, QuotaRequestTarget>,
     /// Closed/superseded quota request IDs whose late replies must be consumed and ignored.
@@ -1248,6 +1384,8 @@ pub struct AppState {
     pub running_thread_ids: HashSet<String>,
     pub awaiting_approval_thread_ids: HashSet<String>,
     pub sidebar_pane: PaneState,
+    /// In-window quick switcher overlay and its focus restoration state.
+    pub switcher: crate::shortcuts::QuickSwitcherUi,
     pub local_date: LocalDate,
     /// Files accepted from the picker/drop target, keyed by the draft scope
     /// they were bound to at acceptance time (task 07.02).
@@ -1364,6 +1502,7 @@ impl Default for AppState {
             pending_approval_decisions: HashMap::new(),
             branch_parent: None,
             pending_reverts: HashMap::new(),
+            pending_comparison_reverts: HashMap::new(),
             pending_forks: HashMap::new(),
             pending_renames: HashMap::new(),
             pending_deletes: HashMap::new(),
@@ -1386,7 +1525,13 @@ impl Default for AppState {
             pending_copilot_polls: HashMap::new(),
             pending_copilot_disconnect: HashMap::new(),
             discarded_copilot_requests: HashSet::new(),
+            preferences: Preferences::default(),
+            preferences_store: PreferencesStore::default(),
+            preferences_notice: None,
+            server_url_input: rune::TextEdit::default(),
+            server_switch_error: None,
             settings: SettingsUi::default(),
+            comparison: ComparisonUi::default(),
             pending_quota_requests: HashMap::new(),
             discarded_quota_requests: HashSet::new(),
             memory_inspector: MemoryInspectorUi::default(),
@@ -1426,6 +1571,7 @@ impl Default for AppState {
             running_thread_ids: HashSet::new(),
             awaiting_approval_thread_ids: HashSet::new(),
             sidebar_pane: PaneState::new(SIDEBAR_WIDTH),
+            switcher: crate::shortcuts::QuickSwitcherUi::default(),
             local_date: LocalDate::default(),
             staged_attachments: HashMap::new(),
             pending_uploads: HashMap::new(),
@@ -1576,6 +1722,12 @@ impl AppState {
 
     /// Reason sibling branch switching is refused for `thread_id`, if any.
     pub fn branch_switch_blocked_reason(&self, thread_id: &str) -> Option<&'static str> {
+        if self.comparison_active_for_thread(thread_id) {
+            return Some("Wait for the comparison candidate to finish before switching branches");
+        }
+        if self.comparison_pending_for_thread(thread_id) {
+            return Some("Wait for the comparison result to reconcile before switching branches");
+        }
         if self.delete_in_flight_for(thread_id) {
             return Some("Wait for the delete to finish before switching branches");
         }
@@ -1714,6 +1866,8 @@ impl AppState {
             || self.selected_thread_id.as_deref() != Some(thread_id)
             || self.fork_in_flight_for(thread_id)
             || self.delete_in_flight_for(thread_id)
+            || self.comparison_pending_for_thread(thread_id)
+            || self.comparison_active_for_thread(thread_id)
         {
             return false;
         }
@@ -2834,6 +2988,10 @@ impl AppState {
         trigger_key: Option<String>,
     ) -> bool {
         let mut changed = false;
+        if self.comparison.open {
+            let _ = self.dismiss_comparison();
+            changed = true;
+        }
         if self.copilot.open {
             let _ = self.dismiss_copilot();
             changed = true;
@@ -3343,6 +3501,10 @@ impl AppState {
         trigger_key: Option<String>,
     ) -> bool {
         let mut changed = !self.copilot.open;
+        if self.comparison.open {
+            let _ = self.dismiss_comparison();
+            changed = true;
+        }
         if self.mcp_settings.open {
             let _ = self.dismiss_mcp_settings();
             changed = true;
@@ -3786,6 +3948,290 @@ impl AppState {
         true
     }
 
+    /// Applies validated appearance preferences to in-memory state; `dark` mirrors the theme.
+    fn apply_preferences_values(&mut self, preferences: Preferences) -> bool {
+        let changed = self.preferences != preferences || self.dark != preferences.theme.is_dark();
+        self.preferences = preferences;
+        self.dark = self.preferences.theme.is_dark();
+        changed
+    }
+
+    /// Applies already-loaded preferences and attaches off-thread persistence.
+    pub fn attach_preferences_loaded(
+        &mut self,
+        repository: Arc<dyn PreferencesRepository>,
+        loaded: Preferences,
+        warning: Option<String>,
+    ) -> bool {
+        let (loaded, validation_warning) = loaded.validated();
+        let warning = match (warning, validation_warning) {
+            (Some(first), Some(second)) => Some(format!("{first} {second}")),
+            (first, second) => first.or(second),
+        };
+        let changed = self.apply_preferences_values(loaded.clone());
+        self.preferences_store.attach(repository, loaded);
+        if self.preferences_notice != warning {
+            self.preferences_notice = warning;
+            return true;
+        }
+        changed
+    }
+
+    /// Loads preferences from `repository` safely and attaches its writer thread.
+    pub fn attach_preferences_repository(
+        &mut self,
+        repository: Arc<dyn PreferencesRepository>,
+    ) -> bool {
+        let loaded = repository.load();
+        self.attach_preferences_loaded(repository, loaded.preferences, loaded.warning)
+    }
+
+    fn persist_preferences(&mut self) -> bool {
+        self.preferences_store.queue_save(&self.preferences)
+    }
+
+    fn persist_preferences_forced(&mut self) -> bool {
+        self.preferences_store.queue_save_force(&self.preferences)
+    }
+
+    /// Safe warning from the last settings load, if any.
+    pub fn preferences_warning(&self) -> Option<&str> {
+        self.preferences_notice.as_deref()
+    }
+
+    /// Last off-thread preferences save failure, if any.
+    pub fn preferences_save_error(&self) -> Option<&str> {
+        self.preferences_store.last_error()
+    }
+
+    /// Applied text scale multiplier for `Cx::zoom`.
+    pub fn text_scale(&self) -> f32 {
+        self.preferences.text_scale()
+    }
+
+    /// Retries the current applied preferences after a failed save.
+    pub fn retry_preferences_save(&mut self) -> bool {
+        if self.preferences_store.last_error().is_none() {
+            return false;
+        }
+        self.persist_preferences()
+    }
+
+    /// Selects an explicit theme and persists it; applied state changes even if later save fails.
+    pub fn set_theme_preference(&mut self, theme: ThemePreference) -> bool {
+        if self.preferences.theme == theme && self.dark == theme.is_dark() {
+            return false;
+        }
+        self.preferences.theme = theme;
+        self.dark = theme.is_dark();
+        self.persist_preferences();
+        true
+    }
+
+    /// Toggles between explicit Light and Dark appearance preferences.
+    pub fn toggle_theme_preference(&mut self) -> bool {
+        let next = if self.dark {
+            ThemePreference::Light
+        } else {
+            ThemePreference::Dark
+        };
+        self.set_theme_preference(next)
+    }
+
+    /// Sets a validated text scale percentage within the supported range.
+    pub fn set_text_scale_percent(&mut self, percent: u16) -> bool {
+        if !(MIN_TEXT_SCALE_PERCENT..=MAX_TEXT_SCALE_PERCENT).contains(&percent) {
+            return false;
+        }
+        if self.preferences.text_scale_percent == percent {
+            return false;
+        }
+        self.preferences.text_scale_percent = percent;
+        self.persist_preferences();
+        true
+    }
+
+    /// Resets theme and text scale to defaults and persists them, keeping server selection.
+    pub fn reset_appearance_preferences(&mut self) -> bool {
+        let defaults = Preferences::default();
+        let changed = self.preferences.theme != defaults.theme
+            || self.preferences.text_scale_percent != defaults.text_scale_percent
+            || self.dark;
+        self.preferences.theme = defaults.theme;
+        self.preferences.text_scale_percent = defaults.text_scale_percent;
+        self.dark = false;
+        let notice_cleared = self.preferences_notice.take().is_some();
+        let queued = self.persist_preferences_forced();
+        changed || notice_cleared || queued
+    }
+
+    pub fn apply_preferences_ack(&mut self, ack: PreferencesAck) -> bool {
+        self.preferences_store.apply_ack(ack)
+    }
+
+    fn apply_preferences_acks(&mut self) -> bool {
+        let acks = self.preferences_store.take_acks();
+        let mut changed = false;
+        for ack in acks {
+            if self.preferences_store.apply_ack(ack) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Clear explanation for why the active server cannot be switched right now.
+    pub fn server_switch_blocked_reason(&self) -> Option<&'static str> {
+        if self.comparison.run_active()
+            || self.comparison.operation_pending()
+            || self.comparison.revert_request_id.is_some()
+            || !self.pending_comparison_reverts.is_empty()
+        {
+            return Some("Wait for the comparison to finish before switching servers.");
+        }
+        if !self.active_streams.is_empty()
+            || !self.active_sends.is_empty()
+            || !self.active_steers.is_empty()
+            || !self.pending_submissions.is_empty()
+            || !self.steer_intents.is_empty()
+            || !self.pending_interrupts.is_empty()
+            || !self.requested_interrupts.is_empty()
+            || !self.pending_approval_decisions.is_empty()
+            || !self.turn_state.pending_turns().is_empty()
+            || self
+                .turn_state
+                .turns()
+                .values()
+                .any(|live| live.status == TurnStatus::Running && !live.final_status_applied())
+            || !self.running_thread_ids.is_empty()
+            || !self.awaiting_approval_thread_ids.is_empty()
+        {
+            return Some(
+                "Wait for live turns, sends and steers to finish before switching servers.",
+            );
+        }
+        if !self.pending_uploads.is_empty()
+            || !self.pending_attachment_deletes.is_empty()
+            || self
+                .staged_attachments
+                .values()
+                .flatten()
+                .any(|entry| entry.status == AttachmentStageStatus::Uploading)
+        {
+            return Some(
+                "Wait for uploads and attachment changes to finish before switching servers.",
+            );
+        }
+        if !self.pending_reverts.is_empty()
+            || !self.pending_forks.is_empty()
+            || !self.pending_renames.is_empty()
+            || !self.pending_deletes.is_empty()
+            || !self.pending_project_creates.is_empty()
+            || !self.pending_project_updates.is_empty()
+            || !self.pending_project_deletes.is_empty()
+            || !self.pending_thread_projects.is_empty()
+            || !self.pending_memory_modes.is_empty()
+            || !self.pending_mcp_updates.is_empty()
+            || !self.pending_copilot_start.is_empty()
+            || !self.pending_copilot_polls.is_empty()
+            || !self.pending_copilot_disconnect.is_empty()
+            || !self.pending_profile_updates.is_empty()
+            || !self.pending_fact_creates.is_empty()
+            || !self.pending_fact_updates.is_empty()
+            || !self.pending_fact_deletes.is_empty()
+            || !self.pending_episode_deletes.is_empty()
+            || !self.pending_memory_feedback.is_empty()
+            || !self.pending_attachment_reconciliations.is_empty()
+            || !self.pending_exports.is_empty()
+        {
+            return Some("Wait for pending server writes to finish before switching servers.");
+        }
+        if !self.pending_requests.is_empty()
+            || !self.pending_quota_requests.is_empty()
+            || !self.pending_mcp_requests.is_empty()
+            || !self.pending_copilot_auth.is_empty()
+            || !self.pending_memory_snapshots.is_empty()
+            || !self.pending_snapshot_refreshes.is_empty()
+            || !self.pending_reconciliations.is_empty()
+            || !self.retiring_writes.is_empty()
+            || !self.reconcile_blocked_scopes.is_empty()
+        {
+            return Some("Wait for pending server work to finish before switching servers.");
+        }
+        None
+    }
+
+    /// Validates a server target without mutating runtime, preferences or persistence.
+    pub fn validate_server_target(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Enter a server URL before switching.".to_owned());
+        }
+        crate::worker::validate_server_origin(trimmed)
+            .map_err(|error| format!("Invalid server URL: {error}"))
+    }
+
+    /// Validates and switches to a loopback HTTP server origin on idle, reconnecting through the
+    /// worker generation barrier and persisting the saved server preference off-thread.
+    pub fn switch_server(&mut self, raw_url: &str) -> bool {
+        let origin = match Self::validate_server_target(raw_url) {
+            Ok(origin) => origin,
+            Err(message) => {
+                self.server_switch_error = Some(message);
+                return false;
+            }
+        };
+        if let Some(reason) = self.server_switch_blocked_reason() {
+            self.server_switch_error = Some(reason.to_owned());
+            return false;
+        }
+        self.record_active_draft();
+        self.sync_draft_persistence();
+        match self.reconnect(&origin) {
+            Ok(_) => {
+                self.preferences.server_url = Some(origin.clone());
+                self.server_url_input.replace_text(origin);
+                self.server_switch_error = None;
+                self.persist_preferences_forced();
+                true
+            }
+            Err(error) => {
+                self.server_switch_error = Some(format!("Could not switch server: {error}"));
+                false
+            }
+        }
+    }
+
+    /// Validates and resets the saved server preference to the loopback default on idle.
+    pub fn reset_server_preference(&mut self) -> bool {
+        if let Some(reason) = self.server_switch_blocked_reason() {
+            self.server_switch_error = Some(reason.to_owned());
+            return false;
+        }
+        let origin = match Self::validate_server_target(DEFAULT_SERVER_URL) {
+            Ok(origin) => origin,
+            Err(message) => {
+                self.server_switch_error = Some(message);
+                return false;
+            }
+        };
+        self.record_active_draft();
+        self.sync_draft_persistence();
+        match self.reconnect(&origin) {
+            Ok(_) => {
+                self.preferences.server_url = None;
+                self.server_url_input.replace_text(origin);
+                self.server_switch_error = None;
+                self.persist_preferences_forced();
+                true
+            }
+            Err(error) => {
+                self.server_switch_error = Some(format!("Could not reset server: {error}"));
+                false
+            }
+        }
+    }
+
     /// True while the open settings dialog has a current-generation quota request in flight.
     pub fn quota_request_in_flight(&self) -> bool {
         self.settings.open
@@ -3804,6 +4250,10 @@ impl AppState {
         trigger_key: Option<String>,
     ) -> bool {
         let mut changed = false;
+        if self.comparison.open {
+            let _ = self.dismiss_comparison();
+            changed = true;
+        }
         if self.mcp_settings.open {
             let _ = self.dismiss_mcp_settings();
             changed = true;
@@ -3823,6 +4273,17 @@ impl AppState {
             self.settings.quota = None;
             self.settings.status = LoadState::Idle;
             self.settings.quota_stale = false;
+            let active_origin = self
+                .runtime
+                .server_url()
+                .unwrap_or(DEFAULT_SERVER_URL)
+                .to_owned();
+            if self.server_url_input.text != active_origin {
+                self.server_url_input.replace_text(active_origin);
+            }
+            if self.server_switch_error.take().is_some() {
+                changed = true;
+            }
         }
         self.settings.open = true;
         if self.settings.trigger_scope != trigger_scope {
@@ -3857,6 +4318,7 @@ impl AppState {
         self.settings.quota = None;
         self.settings.status = LoadState::Idle;
         self.settings.quota_stale = false;
+        self.server_switch_error = None;
         match (
             self.settings.trigger_scope.take(),
             self.settings.trigger_key.take(),
@@ -3864,6 +4326,1100 @@ impl AppState {
             (Some(scope), Some(key)) => Some((scope, key)),
             _ => None,
         }
+    }
+
+    /// True while a comparison candidate is opening or streaming.
+    pub fn comparison_run_active(&self) -> bool {
+        self.comparison.run_active()
+    }
+
+    /// True while a comparison candidate is opening or streaming on its thread.
+    pub fn comparison_active_for_thread(&self, thread_id: &str) -> bool {
+        self.comparison.open
+            && self.comparison.thread_id.as_deref() == Some(thread_id)
+            && self.comparison.run_active()
+    }
+
+    /// Reason a saved answer cannot open the comparison split view, if any.
+    pub fn comparison_blocked_reason(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<&'static str> {
+        if self.selected_thread_id.as_deref() != Some(thread_id) {
+            return Some("Select this conversation before comparing its answer");
+        }
+        if turn_id.is_empty() {
+            return Some("Only a completed saved answer can be compared");
+        }
+        if self.comparison_run_active() {
+            return Some("Wait for the current comparison candidate to finish");
+        }
+        if self.comparison_operation_pending() {
+            return Some("Wait for the comparison result to finish reconciling");
+        }
+        if self.branch_switch_blocked_reason(thread_id).is_some()
+            || self.thread_is_busy(thread_id)
+            || self.is_thread_streaming(thread_id)
+            || self.comparison_active_for_thread(thread_id)
+        {
+            return Some("Wait for the active turn or pending change to finish before comparing");
+        }
+        None
+    }
+
+    /// True while the open comparison is reconciling its result or restoring/adopting a branch.
+    pub fn comparison_operation_pending(&self) -> bool {
+        self.comparison.operation_pending()
+    }
+
+    /// True while this thread owns the comparison's pending result reconciliation or branch write.
+    pub fn comparison_pending_for_thread(&self, thread_id: &str) -> bool {
+        self.comparison.open
+            && self.comparison.thread_id.as_deref() == Some(thread_id)
+            && (self.comparison.operation_pending()
+                || self
+                    .pending_comparison_reverts
+                    .values()
+                    .any(|target| target.thread_id == thread_id))
+    }
+
+    /// True while no comparison restore/adopt revert request is in flight.
+    fn comparison_revert_pending(&self) -> bool {
+        self.comparison.revert_request_id.is_some() || !self.pending_comparison_reverts.is_empty()
+    }
+
+    fn comparison_candidate_saved(&self) -> Option<&TurnRecord> {
+        let thread_id = self.comparison.thread_id.as_deref()?;
+        let candidate_id = self.comparison.candidate_turn_id.as_deref()?;
+        self.selected_snapshot.as_ref().and_then(|snapshot| {
+            (snapshot.thread.id == thread_id)
+                .then(|| snapshot.turns.iter().find(|turn| turn.id == candidate_id))
+                .flatten()
+        })
+    }
+
+    fn comparison_active_leaf(&self) -> Option<&str> {
+        let thread_id = self.comparison.thread_id.as_deref()?;
+        self.selected_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+            .and_then(|snapshot| snapshot.thread.active_leaf_turn_id.as_deref())
+    }
+
+    /// Saved candidate turn from the selected snapshot, when available.
+    pub fn comparison_saved_candidate(&self) -> Option<&TurnRecord> {
+        self.comparison_candidate_saved()
+    }
+
+    /// Reason "Adopt candidate" is disabled, or `None` when a completed candidate can be adopted.
+    pub fn comparison_adopt_blocked_reason(&self) -> Option<String> {
+        if !self.comparison.open {
+            return Some("Comparison is not open".to_owned());
+        }
+        if self.comparison_operation_pending() || self.comparison_revert_pending() {
+            return Some("Wait for the comparison result to finish reconciling".to_owned());
+        }
+        if self.comparison.phase != ComparisonPhase::Completed {
+            return Some(
+                "Only a completed candidate can be adopted; the original branch remains available."
+                    .to_owned(),
+            );
+        }
+        if self.comparison.outcome == ComparisonOutcome::RestoreFailed {
+            return Some(
+                "Retry restoring the original branch before adopting the candidate".to_owned(),
+            );
+        }
+        let Some(candidate_id) = self.comparison.candidate_turn_id.as_deref() else {
+            return Some("No candidate result is available to adopt".to_owned());
+        };
+        let Some(candidate) = self.comparison_candidate_saved() else {
+            return Some("Candidate result is not available in the saved snapshot".to_owned());
+        };
+        if candidate.status != TurnStatus::Completed {
+            return Some(format!(
+                "Only a completed candidate can be adopted; this candidate ended {}.",
+                match candidate.status {
+                    TurnStatus::Completed => "completed",
+                    TurnStatus::Running => "running",
+                    TurnStatus::Interrupted => "Interrupted",
+                    TurnStatus::Failed => "Failed",
+                }
+            ));
+        }
+        if self.comparison_active_leaf() == Some(candidate_id) {
+            return Some("Candidate branch is already active".to_owned());
+        }
+        None
+    }
+
+    /// Reason "Keep original" is disabled, or `None` when it would act.
+    pub fn comparison_keep_blocked_reason(&self) -> Option<String> {
+        if !self.comparison.open {
+            return Some("Comparison is not open".to_owned());
+        }
+        if self.comparison_operation_pending() || self.comparison_revert_pending() {
+            return Some("Wait for the comparison result to finish reconciling".to_owned());
+        }
+        if !matches!(
+            self.comparison.phase,
+            ComparisonPhase::Completed | ComparisonPhase::Failed
+        ) {
+            return Some("Wait for the comparison candidate to finish".to_owned());
+        }
+        let Some(prior) = self.comparison.prior_active_leaf.as_deref() else {
+            return Some("The original branch is not available".to_owned());
+        };
+        if self.comparison_active_leaf() == Some(prior)
+            && self.comparison.outcome == ComparisonOutcome::Restored
+            && self.comparison.error.is_none()
+        {
+            return Some("Original branch is already active".to_owned());
+        }
+        None
+    }
+
+    /// Reason the comparison Run control is disabled, or `None` when a candidate may start.
+    pub fn comparison_run_blocked_reason(&self) -> Option<String> {
+        let compare = &self.comparison;
+        if !compare.open {
+            return Some("Comparison is not open".to_owned());
+        }
+        let Some(thread_id) = compare.thread_id.as_deref() else {
+            return Some("No conversation is selected for comparison".to_owned());
+        };
+        let Some(original) = compare.original_turn.as_ref() else {
+            return Some("The original answer is no longer available".to_owned());
+        };
+        if !original.attachments.is_empty() {
+            return Some(
+                "Attachments linked to the original prompt cannot be reused by a comparison candidate"
+                    .to_owned(),
+            );
+        }
+        if compare
+            .model_id
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty())
+        {
+            return Some("Select a candidate model first".to_owned());
+        }
+        if compare.run_active() {
+            return Some("Wait for the current comparison candidate to finish".to_owned());
+        }
+        if compare.phase == ComparisonPhase::Completed {
+            return Some("Close the comparison before running another candidate".to_owned());
+        }
+        if compare.phase == ComparisonPhase::Failed {
+            return Some("Close and reopen the comparison to try another candidate".to_owned());
+        }
+        if compare.operation_pending() {
+            return Some("Wait for the comparison result to finish reconciling".to_owned());
+        }
+        if self.selected_thread_id.as_deref() != Some(thread_id) {
+            return Some("Select the original conversation before running a comparison".to_owned());
+        }
+        if self.branch_switch_blocked_reason(thread_id).is_some()
+            || self.thread_is_busy(thread_id)
+            || self.comparison_active_for_thread(thread_id)
+            || self.is_thread_streaming(thread_id)
+        {
+            return Some(
+                "Wait for the active turn or pending change to finish before running a comparison"
+                    .to_owned(),
+            );
+        }
+        None
+    }
+
+    /// Opens the comparison split view for one completed saved answer without sending anything.
+    pub fn open_comparison(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        trigger_scope: Option<String>,
+        trigger_key: Option<String>,
+    ) -> bool {
+        if self.comparison_blocked_reason(thread_id, turn_id).is_some() {
+            return false;
+        }
+        let Some(snapshot) = self
+            .selected_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+        else {
+            return false;
+        };
+        let Some(original) = snapshot
+            .turns
+            .iter()
+            .find(|turn| turn.id == turn_id && turn.status == TurnStatus::Completed)
+            .cloned()
+        else {
+            return false;
+        };
+        let prior_active_leaf = snapshot.thread.active_leaf_turn_id.clone();
+        let default_model = self.catalog.as_ref().and_then(|catalog| {
+            catalog
+                .models
+                .iter()
+                .find(|profile| profile.id != original.model_id)
+                .map(|profile| profile.id.clone())
+        });
+        if self.mcp_settings.open {
+            let _ = self.dismiss_mcp_settings();
+        }
+        if self.copilot.open {
+            let _ = self.dismiss_copilot();
+        }
+        if self.settings.open {
+            let _ = self.dismiss_settings();
+        }
+        if self.memory_inspector.open {
+            let _ = self.dismiss_memory_inspector();
+        }
+        if self.sources_ui.open {
+            let _ = self.dismiss_sources_drawer();
+        }
+        let session = self.next_order();
+        if self.comparison.open {
+            let _ = self.dismiss_comparison();
+        }
+        self.comparison = ComparisonUi {
+            open: true,
+            thread_id: Some(thread_id.to_owned()),
+            original_turn_id: Some(turn_id.to_owned()),
+            original_turn: Some(original),
+            prior_active_leaf,
+            model_id: default_model,
+            verify: false,
+            phase: ComparisonPhase::Idle,
+            outcome: ComparisonOutcome::None,
+            session,
+            request_id: None,
+            revert_request_id: None,
+            candidate_turn_id: None,
+            candidate_resolved_model_id: None,
+            candidate_escalated_from_model_id: None,
+            client_message_id: None,
+            start_seq: 0,
+            error: None,
+            trigger_scope,
+            trigger_key,
+        };
+        true
+    }
+
+    /// Closes the split view, cancels an active candidate reader/turn and returns the focus trigger.
+    ///
+    /// Closing during a live stream targets the exact bound candidate turn ID with one interrupt
+    /// request (never an untargeted or original-turn interrupt). Pending comparison reverts are
+    /// cancelled and their late replies rejected by request identity.
+    pub fn dismiss_comparison(&mut self) -> Option<(String, String)> {
+        let thread_id = self.comparison.thread_id.clone();
+        let candidate_id = self.comparison.candidate_turn_id.clone().or_else(|| {
+            self.comparison
+                .request_id
+                .and_then(|request_id| self.active_streams.get(&request_id))
+                .and_then(|binding| binding.turn_id.clone())
+        });
+        let original_id = self.comparison.original_turn_id.clone();
+        // Close during a live candidate stream: interrupt the exact bound candidate turn once.
+        if matches!(
+            self.comparison.phase,
+            ComparisonPhase::Starting | ComparisonPhase::Streaming
+        ) && let (Some(thread_id), Some(turn_id)) =
+            (thread_id.as_deref(), candidate_id.as_deref())
+            && !turn_id.is_empty()
+            && Some(turn_id) != original_id.as_deref()
+        {
+            let request = InterruptTurnRequest {
+                turn_id: Some(turn_id.to_owned()),
+            };
+            if let Ok(request_id) = self.runtime.request_interrupt_turn(thread_id, request) {
+                self.pending_interrupts.insert(
+                    request_id,
+                    InterruptTarget {
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    },
+                );
+                if self
+                    .authoritative_running_turns
+                    .get(thread_id)
+                    .is_some_and(|id| id == turn_id)
+                {
+                    self.authoritative_running_turns.remove(thread_id);
+                }
+            }
+        }
+        let pending_reverts: Vec<RequestId> =
+            self.pending_comparison_reverts.keys().copied().collect();
+        for request_id in pending_reverts {
+            self.pending_comparison_reverts.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        if let Some(request_id) = self.comparison.request_id.take() {
+            let _ = self.active_streams.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+            if let Some(thread_id) = self.comparison.thread_id.clone() {
+                let candidate_id = self.comparison.candidate_turn_id.clone();
+                let removed_live = candidate_id.as_deref().is_some_and(|id| {
+                    self.turn_state
+                        .turn(&thread_id)
+                        .is_some_and(|live| live.turn_id == id)
+                        && self.turn_state.remove_turn(&thread_id)
+                });
+                let canceled_pending = if removed_live {
+                    false
+                } else {
+                    self.turn_state.cancel_pending(&thread_id)
+                };
+                if removed_live || canceled_pending {
+                    self.sync_turn_thread_flags();
+                }
+            }
+        } else if let Some(thread_id) = self.comparison.thread_id.clone()
+            && let Some(candidate_id) = self.comparison.candidate_turn_id.as_deref()
+        {
+            let removed_live = self
+                .turn_state
+                .turn(&thread_id)
+                .is_some_and(|live| live.turn_id == candidate_id)
+                && self.turn_state.remove_turn(&thread_id);
+            let canceled_pending = if removed_live {
+                false
+            } else {
+                self.turn_state.cancel_pending(&thread_id)
+            };
+            if removed_live || canceled_pending {
+                self.sync_turn_thread_flags();
+            }
+        }
+        let trigger = match (
+            self.comparison.trigger_scope.take(),
+            self.comparison.trigger_key.take(),
+        ) {
+            (Some(scope), Some(key)) => Some((scope, key)),
+            _ => None,
+        };
+        self.comparison = ComparisonUi::default();
+        trigger
+    }
+
+    /// Selects the candidate model without sending anything.
+    pub fn select_comparison_model(&mut self, model_id: &str) -> bool {
+        if !self.comparison.open
+            || self.comparison.run_active()
+            || self.comparison.operation_pending()
+        {
+            return false;
+        }
+        let model_id = model_id.trim();
+        if model_id.is_empty() {
+            return false;
+        }
+        let Some(original) = self.comparison.original_turn.as_ref() else {
+            return false;
+        };
+        if model_id == original.model_id {
+            return false;
+        }
+        if let Some(catalog) = self.catalog.as_ref()
+            && !catalog.models.iter().any(|profile| profile.id == model_id)
+        {
+            return false;
+        }
+        if self.comparison.model_id.as_deref() == Some(model_id) {
+            return false;
+        }
+        self.comparison.model_id = Some(model_id.to_owned());
+        self.comparison.error = None;
+        true
+    }
+
+    /// Toggles selective verification for the comparison candidate.
+    pub fn toggle_comparison_verify(&mut self) -> bool {
+        if !self.comparison.open
+            || self.comparison.run_active()
+            || self.comparison.operation_pending()
+        {
+            return false;
+        }
+        self.comparison.verify = !self.comparison.verify;
+        true
+    }
+
+    fn comparison_start_error_message(error: &BackendError) -> String {
+        if error.is_http_status(409) {
+            "Could not start the comparison candidate: the server reported a conflict (HTTP 409). Wait for the active turn to finish, then try again.".to_owned()
+        } else {
+            format!(
+                "Could not start the comparison candidate: {}",
+                error.message
+            )
+        }
+    }
+
+    /// Dispatches exactly one candidate POST from the original parent and prompt with read-only
+    /// memory enabled. Busy, attachment, missing-model and finished states return false.
+    pub fn start_comparison_candidate(&mut self) -> bool {
+        if self.comparison_run_blocked_reason().is_some() {
+            return false;
+        }
+        let Some(original) = self.comparison.original_turn.clone() else {
+            return false;
+        };
+        let Some(thread_id) = self.comparison.thread_id.clone() else {
+            return false;
+        };
+        let Some(model_id) = self.comparison.model_id.clone() else {
+            return false;
+        };
+        let parent_turn_id = match original.parent_turn_id.as_deref() {
+            Some(parent) => ParentTurnId::turn(parent),
+            None => ParentTurnId::Root,
+        };
+        let client_message_id = new_client_message_id();
+        let request = StartTurnRequest {
+            input: original.user_text.clone(),
+            parent_turn_id,
+            client_message_id: Some(client_message_id.clone()),
+            model_id: Some(model_selection_from_wire(&model_id)),
+            read_only_memory: Some(true),
+            flags: self
+                .comparison
+                .verify
+                .then(PartialExperimentFlags::selective_verify_only),
+            attachment_ids: None,
+        };
+        let start_seq = self
+            .runtime
+            .stream_sequence(&thread_id)
+            .map_or(1, |seq| seq.saturating_add(1));
+        match self
+            .runtime
+            .request_open_turn(&thread_id, start_seq, request)
+        {
+            Ok(request_id) => {
+                self.comparison.request_id = Some(request_id);
+                self.comparison.phase = ComparisonPhase::Starting;
+                self.comparison.outcome = ComparisonOutcome::None;
+                self.comparison.revert_request_id = None;
+                self.comparison.client_message_id = Some(client_message_id);
+                self.comparison.start_seq = start_seq;
+                self.comparison.candidate_turn_id = None;
+                self.comparison.candidate_resolved_model_id = None;
+                self.comparison.candidate_escalated_from_model_id = None;
+                self.comparison.error = None;
+                true
+            }
+            Err(error) => {
+                let error = BackendError::from(error);
+                self.comparison.phase = ComparisonPhase::Idle;
+                self.comparison.outcome = ComparisonOutcome::None;
+                self.comparison.request_id = None;
+                self.comparison.error = Some(Self::comparison_start_error_message(&error));
+                true
+            }
+        }
+    }
+
+    /// Explicit "Keep original" action: ensures the prior active leaf is active, no-op when already
+    /// restored. Retries a failed restore or reverts an adopted/failed-adopt result without losing
+    /// the captured original or candidate branches.
+    pub fn keep_comparison_original(&mut self) -> bool {
+        let comparison = &self.comparison;
+        if !comparison.open
+            || !matches!(
+                comparison.phase,
+                ComparisonPhase::Completed | ComparisonPhase::Failed
+            )
+            || self.comparison_operation_pending()
+            || self.comparison_revert_pending()
+            || comparison.outcome == ComparisonOutcome::AwaitingSnapshot
+        {
+            return false;
+        }
+        let Some(thread_id) = comparison.thread_id.clone() else {
+            return false;
+        };
+        if self.selected_thread_id.as_deref() != Some(thread_id.as_str()) {
+            return false;
+        }
+        let Some(prior) = comparison
+            .prior_active_leaf
+            .clone()
+            .filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        let active = self.comparison_active_leaf().map(str::to_owned);
+        if active.as_deref() == Some(prior.as_str()) {
+            if self.comparison.outcome == ComparisonOutcome::Restored
+                && self.comparison.error.is_none()
+            {
+                return false;
+            }
+            if matches!(
+                self.comparison.outcome,
+                ComparisonOutcome::RestoreFailed
+                    | ComparisonOutcome::AdoptFailed
+                    | ComparisonOutcome::Adopted
+                    | ComparisonOutcome::Restoring
+            ) {
+                self.comparison.outcome = ComparisonOutcome::Restored;
+                self.comparison.error = None;
+                return true;
+            }
+            return false;
+        }
+        let Some(snapshot) = self
+            .selected_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+        else {
+            return false;
+        };
+        if !snapshot.turns.iter().any(|turn| turn.id == prior) {
+            self.comparison.error = Some(
+                "Could not restore the original branch: the prior active leaf is no longer in the saved snapshot."
+                    .to_owned(),
+            );
+            self.comparison.outcome = ComparisonOutcome::RestoreFailed;
+            return true;
+        }
+        self.dispatch_comparison_revert(ComparisonRevertKind::RestoreOriginal, prior)
+    }
+
+    /// Explicit "Adopt candidate" action for a completed candidate turn. The original branch stays
+    /// preserved in the returned snapshot; failed/interrupted candidates can never be adopted.
+    pub fn adopt_comparison_candidate(&mut self) -> bool {
+        if !self.comparison.open
+            || self.comparison.phase != ComparisonPhase::Completed
+            || self.comparison_operation_pending()
+            || self.comparison_revert_pending()
+            || self.comparison.outcome == ComparisonOutcome::RestoreFailed
+            || self.comparison.outcome == ComparisonOutcome::AwaitingSnapshot
+        {
+            return false;
+        }
+        let Some(thread_id) = self.comparison.thread_id.clone() else {
+            return false;
+        };
+        if self.selected_thread_id.as_deref() != Some(thread_id.as_str()) {
+            return false;
+        }
+        let Some(candidate_id) = self.comparison.candidate_turn_id.clone() else {
+            return false;
+        };
+        if candidate_id.is_empty() {
+            return false;
+        }
+        let Some(candidate) = self
+            .selected_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+            .and_then(|snapshot| snapshot.turns.iter().find(|turn| turn.id == candidate_id))
+        else {
+            return false;
+        };
+        if candidate.status != TurnStatus::Completed {
+            return false;
+        }
+        let active = self.comparison_active_leaf().map(str::to_owned);
+        if active.as_deref() == Some(candidate_id.as_str()) {
+            if self.comparison.outcome == ComparisonOutcome::Adopted
+                && self.comparison.error.is_none()
+            {
+                return false;
+            }
+            if self.comparison.outcome == ComparisonOutcome::AdoptFailed {
+                self.comparison.outcome = ComparisonOutcome::Adopted;
+                self.comparison.error = None;
+                return true;
+            }
+            return false;
+        }
+        self.dispatch_comparison_revert(ComparisonRevertKind::AdoptCandidate, candidate_id)
+    }
+
+    /// Explicit retry for a failed automatic or explicit restore of the original active leaf.
+    pub fn retry_comparison_restore(&mut self) -> bool {
+        if !self.comparison.open
+            || self.comparison.outcome != ComparisonOutcome::RestoreFailed
+            || self.comparison_operation_pending()
+            || self.comparison_revert_pending()
+        {
+            return false;
+        }
+        let Some(thread_id) = self.comparison.thread_id.clone() else {
+            return false;
+        };
+        if self.selected_thread_id.as_deref() != Some(thread_id.as_str()) {
+            return false;
+        }
+        let Some(prior) = self
+            .comparison
+            .prior_active_leaf
+            .clone()
+            .filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        self.dispatch_comparison_revert(ComparisonRevertKind::RestoreOriginal, prior)
+    }
+
+    fn dispatch_comparison_revert(
+        &mut self,
+        kind: ComparisonRevertKind,
+        to_turn_id: String,
+    ) -> bool {
+        if !self.comparison.open || self.comparison_revert_pending() {
+            return false;
+        }
+        let Some(thread_id) = self.comparison.thread_id.clone() else {
+            return false;
+        };
+        if self.selected_thread_id.as_deref() != Some(thread_id.as_str()) || to_turn_id.is_empty() {
+            return false;
+        }
+        let session = self.comparison.session;
+        let order = self.next_order();
+        let request = RevertThreadRequest {
+            to_turn_id: Some(to_turn_id.clone()),
+        };
+        match self.runtime.request_revert_thread(&thread_id, request) {
+            Ok(request_id) => {
+                self.pending_comparison_reverts.insert(
+                    request_id,
+                    ComparisonRevertTarget {
+                        thread_id,
+                        to_turn_id,
+                        kind,
+                        order,
+                        session,
+                    },
+                );
+                self.comparison.revert_request_id = Some(request_id);
+                self.comparison.outcome = match kind {
+                    ComparisonRevertKind::RestoreOriginal => ComparisonOutcome::Restoring,
+                    ComparisonRevertKind::AdoptCandidate => ComparisonOutcome::Adopting,
+                };
+                self.comparison.error = None;
+                true
+            }
+            Err(error) => {
+                let message = BackendError::from(error).message;
+                match kind {
+                    ComparisonRevertKind::RestoreOriginal => {
+                        self.comparison.outcome = ComparisonOutcome::RestoreFailed;
+                        self.comparison.error = Some(format!(
+                            "Could not restore the original branch: {message}. The original and candidate branches are preserved; retry restore."
+                        ));
+                    }
+                    ComparisonRevertKind::AdoptCandidate => {
+                        self.comparison.outcome = ComparisonOutcome::AdoptFailed;
+                        self.comparison.error = Some(format!(
+                            "Could not adopt the candidate branch: {message}. The original branch remains available."
+                        ));
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Reconciles the open comparison after a saved snapshot is installed: waits for the candidate
+    /// turn, restores the prior active leaf via revert when the server moved it to the candidate,
+    /// and never reverts a newer unrelated selection or deletes either branch.
+    fn reconcile_comparison_snapshot(&mut self, thread_id: &str) -> bool {
+        if !self.comparison.open
+            || self.comparison.thread_id.as_deref() != Some(thread_id)
+            || self.selected_thread_id.as_deref() != Some(thread_id)
+            || self.comparison_revert_pending()
+            || self.comparison.revert_request_id.is_some()
+        {
+            return false;
+        }
+        if !matches!(
+            self.comparison.phase,
+            ComparisonPhase::Completed | ComparisonPhase::Failed
+        ) || !matches!(
+            self.comparison.outcome,
+            ComparisonOutcome::None | ComparisonOutcome::AwaitingSnapshot
+        ) {
+            return false;
+        }
+        let Some(candidate_id) = self.comparison.candidate_turn_id.clone() else {
+            return false;
+        };
+        let Some(snapshot) = self
+            .selected_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.thread.id == thread_id)
+        else {
+            return false;
+        };
+        let Some(candidate) = snapshot.turns.iter().find(|turn| turn.id == candidate_id) else {
+            if self.comparison.outcome != ComparisonOutcome::AwaitingSnapshot {
+                self.comparison.outcome = ComparisonOutcome::AwaitingSnapshot;
+                return true;
+            }
+            return false;
+        };
+        let mut changed = false;
+        if self.comparison.phase == ComparisonPhase::Failed
+            && candidate.status == TurnStatus::Completed
+        {
+            self.comparison.phase = ComparisonPhase::Completed;
+            self.comparison.error = None;
+            changed = true;
+        }
+        if self.comparison.phase == ComparisonPhase::Completed
+            && candidate.status != TurnStatus::Completed
+        {
+            self.comparison.phase = ComparisonPhase::Failed;
+            self.comparison.error = Some(format!(
+                "The comparison candidate ended {}. Only a completed candidate can be adopted; the original branch remains restorable.",
+                match candidate.status {
+                    TurnStatus::Completed => "without a completed result",
+                    TurnStatus::Running => "still running",
+                    TurnStatus::Interrupted => "Interrupted",
+                    TurnStatus::Failed => "Failed",
+                }
+            ));
+            changed = true;
+        }
+        if candidate.status == TurnStatus::Running {
+            // Never auto-revert a candidate the server still reports as running; `revert` interrupts
+            // active work. Leave the choice explicit and keep the comparison actionable instead of
+            // wedging it in AwaitingSnapshot.
+            let message = "Could not restore the original branch automatically: the candidate turn is still running on the server. Wait for it to finish, then refresh, retry restore or keep the original branch.";
+            if self.comparison.outcome != ComparisonOutcome::RestoreFailed {
+                self.comparison.outcome = ComparisonOutcome::RestoreFailed;
+                changed = true;
+            }
+            if self.comparison.error.as_deref() != Some(message) {
+                self.comparison.error = Some(message.to_owned());
+                changed = true;
+            }
+            return changed;
+        }
+        let prior = self.comparison.prior_active_leaf.clone();
+        let active = snapshot.thread.active_leaf_turn_id.clone();
+        let restore_needed = match (prior.as_deref(), active.as_deref()) {
+            (Some(prior), Some(active)) => prior != active && active == candidate_id,
+            _ => false,
+        };
+        if restore_needed {
+            let prior = prior.expect("prior active leaf checked above");
+            return self.dispatch_comparison_revert(ComparisonRevertKind::RestoreOriginal, prior)
+                || changed;
+        }
+        let settled = ComparisonOutcome::Restored;
+        if self.comparison.outcome != settled {
+            self.comparison.outcome = settled;
+            changed = true;
+        }
+        changed
+    }
+
+    fn apply_comparison_revert_reply(
+        &mut self,
+        request_id: RequestId,
+        target: ComparisonRevertTarget,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        if !self.comparison.open
+            || self.comparison.thread_id.as_deref() != Some(target.thread_id.as_str())
+            || self.comparison.session != target.session
+            || self.comparison.revert_request_id != Some(request_id)
+            || self.selected_thread_id.as_deref() != Some(target.thread_id.as_str())
+        {
+            if self.comparison.revert_request_id == Some(request_id) {
+                self.comparison.revert_request_id = None;
+            }
+            return false;
+        }
+        self.comparison.revert_request_id = None;
+        let kind = target.kind;
+        let operation_label = match kind {
+            ComparisonRevertKind::RestoreOriginal => "restore the original branch",
+            ComparisonRevertKind::AdoptCandidate => "adopt the candidate branch",
+        };
+        let failure_outcome = match kind {
+            ComparisonRevertKind::RestoreOriginal => ComparisonOutcome::RestoreFailed,
+            ComparisonRevertKind::AdoptCandidate => ComparisonOutcome::AdoptFailed,
+        };
+        match result {
+            Ok(BackendReply::ThreadReverted(snapshot))
+                if snapshot.thread.id == target.thread_id =>
+            {
+                if self.snapshot_order_is_stale(&target.thread_id, target.order) {
+                    match kind {
+                        ComparisonRevertKind::RestoreOriginal => {
+                            if self.comparison_active_leaf() == Some(target.to_turn_id.as_str()) {
+                                self.comparison.outcome = ComparisonOutcome::Restored;
+                                self.comparison.error = None;
+                            } else {
+                                self.comparison.outcome = ComparisonOutcome::AwaitingSnapshot;
+                                let _ = self.reconcile_comparison_snapshot(&target.thread_id);
+                            }
+                        }
+                        ComparisonRevertKind::AdoptCandidate => {
+                            if self.comparison_active_leaf() == Some(target.to_turn_id.as_str()) {
+                                self.comparison.outcome = ComparisonOutcome::Adopted;
+                                self.comparison.error = None;
+                            } else {
+                                self.comparison.outcome = ComparisonOutcome::AdoptFailed;
+                                self.comparison.error = Some(
+                                    "Could not confirm the candidate branch after a newer snapshot arrived. Retry adopt or keep the original branch."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                    }
+                    return true;
+                }
+                match kind {
+                    ComparisonRevertKind::RestoreOriginal => {
+                        self.comparison.outcome = ComparisonOutcome::Restored;
+                        self.comparison.error = None;
+                    }
+                    ComparisonRevertKind::AdoptCandidate => {
+                        self.comparison.outcome = ComparisonOutcome::Adopted;
+                        self.comparison.error = None;
+                    }
+                }
+                let _ = self.install_snapshot(snapshot, target.order, false);
+                true
+            }
+            Ok(BackendReply::ThreadReverted(_)) | Ok(_) => {
+                self.comparison.outcome = failure_outcome;
+                self.comparison.error = Some(format!(
+                    "Could not {operation_label}: unexpected server response. Both branches were preserved."
+                ));
+                true
+            }
+            Err(error) => {
+                self.comparison.outcome = failure_outcome;
+                self.comparison.error = Some(match kind {
+                    ComparisonRevertKind::RestoreOriginal => format!(
+                        "Could not restore the original branch: {}. The original and candidate branches are preserved; retry restore.",
+                        error.message
+                    ),
+                    ComparisonRevertKind::AdoptCandidate => format!(
+                        "Could not adopt the candidate branch: {}. The original branch remains available.",
+                        error.message
+                    ),
+                });
+                true
+            }
+        }
+    }
+
+    fn apply_comparison_open_reply(
+        &mut self,
+        request_id: RequestId,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        if !self.comparison.open || self.comparison.request_id != Some(request_id) {
+            return false;
+        }
+        if self.comparison.phase != ComparisonPhase::Starting {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::TurnAccepted { thread_id }) => {
+                let Some(expected_thread) = self.comparison.thread_id.clone() else {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    self.comparison.request_id = None;
+                    self.comparison.phase = ComparisonPhase::Idle;
+                    return true;
+                };
+                if thread_id != expected_thread {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    self.comparison.request_id = None;
+                    self.comparison.phase = ComparisonPhase::Idle;
+                    self.comparison.error = Some(
+                        "Could not start the comparison candidate: the server accepted a turn on a different conversation."
+                            .to_owned(),
+                    );
+                    return true;
+                }
+                let Some(original) = self.comparison.original_turn.clone() else {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    self.comparison.request_id = None;
+                    self.comparison.phase = ComparisonPhase::Idle;
+                    return true;
+                };
+                let model_id = self.comparison.model_id.clone().unwrap_or_default();
+                let client_message_id = self
+                    .comparison
+                    .client_message_id
+                    .clone()
+                    .unwrap_or_default();
+                // Keep this request active: its dedicated reader carries every stream packet.
+                self.runtime.record_applied();
+                self.comparison.phase = ComparisonPhase::Streaming;
+                self.comparison.error = None;
+                self.active_streams.insert(
+                    request_id,
+                    StreamBinding {
+                        client_message_id,
+                        thread_id: thread_id.clone(),
+                        draft_key: self.thread_scope_key(&thread_id),
+                        submit_id: 0,
+                        prompt: original.user_text.clone(),
+                        model_id: model_id.clone(),
+                        attachment_records: Vec::new(),
+                        turn_id: None,
+                        comparison: true,
+                    },
+                );
+                self.turn_state.set_clock(self.runtime.clock());
+                self.note_stream_acceptance(&thread_id);
+                let _ = self.turn_state.accept_turn_with_attachments(
+                    &thread_id,
+                    original.user_text.clone(),
+                    model_id,
+                    Vec::new(),
+                );
+                self.sync_turn_thread_flags();
+                true
+            }
+            Ok(_) => {
+                self.runtime.take_request(request_id);
+                self.runtime.record_applied();
+                self.comparison.request_id = None;
+                self.comparison.phase = ComparisonPhase::Idle;
+                self.comparison.error = Some(
+                    "Could not start the comparison candidate: unexpected server response."
+                        .to_owned(),
+                );
+                true
+            }
+            Err(error) => {
+                self.runtime.take_request(request_id);
+                self.runtime.record_applied();
+                self.comparison.request_id = None;
+                self.comparison.phase = ComparisonPhase::Idle;
+                self.comparison.error = Some(Self::comparison_start_error_message(&error));
+                self.sync_turn_thread_flags();
+                true
+            }
+        }
+    }
+
+    fn apply_comparison_stream_closed(
+        &mut self,
+        binding: StreamBinding,
+        error: Option<BackendError>,
+    ) -> bool {
+        let thread_id = binding.thread_id.clone();
+        let live_status = binding.turn_id.as_deref().and_then(|turn_id| {
+            self.turn_state
+                .turn(&thread_id)
+                .filter(|live| live.turn_id == turn_id)
+                .and_then(|live| live.terminal_status())
+        });
+        let saved_status = self
+            .comparison
+            .candidate_turn_id
+            .as_deref()
+            .or(binding.turn_id.as_deref())
+            .and_then(|turn_id| {
+                self.selected_snapshot
+                    .as_ref()
+                    .filter(|snapshot| snapshot.thread.id == thread_id)
+                    .and_then(|snapshot| {
+                        snapshot
+                            .turns
+                            .iter()
+                            .find(|turn| turn.id == turn_id && turn.status != TurnStatus::Running)
+                            .map(|turn| turn.status)
+                    })
+            });
+        let known_status = live_status.or(saved_status);
+        if self.comparison.open && self.comparison.thread_id.as_deref() == Some(thread_id.as_str())
+        {
+            if self.comparison.candidate_turn_id.is_none() {
+                self.comparison.candidate_turn_id = binding.turn_id.clone();
+            }
+            self.comparison.request_id = None;
+            if let Some(live) = self.turn_state.turn(&thread_id) {
+                if let Some(model) = live.resolved_model_id.clone() {
+                    self.comparison.candidate_resolved_model_id = Some(model);
+                }
+                if live.escalated_from_model_id.is_some() {
+                    self.comparison.candidate_escalated_from_model_id =
+                        live.escalated_from_model_id.clone();
+                }
+            }
+            if known_status == Some(TurnStatus::Completed) {
+                self.comparison.phase = ComparisonPhase::Completed;
+                self.comparison.error = None;
+                self.comparison.outcome = if self.comparison.candidate_turn_id.is_some() {
+                    ComparisonOutcome::AwaitingSnapshot
+                } else {
+                    ComparisonOutcome::None
+                };
+                self.comparison.revert_request_id = None;
+                self.sync_turn_thread_flags();
+                if self.comparison.candidate_turn_id.is_some() {
+                    let _ = self.reconcile_comparison_snapshot(&thread_id);
+                }
+            } else if known_status.is_some() {
+                self.comparison.phase = ComparisonPhase::Failed;
+                self.comparison.error = None;
+                self.comparison.outcome = if self.comparison.candidate_turn_id.is_some() {
+                    ComparisonOutcome::AwaitingSnapshot
+                } else {
+                    ComparisonOutcome::None
+                };
+                self.comparison.revert_request_id = None;
+                self.sync_turn_thread_flags();
+                if self.comparison.candidate_turn_id.is_some() {
+                    let _ = self.reconcile_comparison_snapshot(&thread_id);
+                }
+            } else {
+                let message = error.map(|error| error.message).unwrap_or_else(|| {
+                    binding.turn_id.as_deref().map_or_else(
+                        || {
+                            "event stream ended without a matching `turn/completed` event."
+                                .to_owned()
+                        },
+                        |turn_id| {
+                            format!(
+                                "event stream ended without a matching `turn/completed` for turn {turn_id}."
+                            )
+                        },
+                    )
+                });
+                let had_turn = self.turn_state.turn(&thread_id).is_some();
+                self.turn_state.fail_stream(&thread_id, &message);
+                self.comparison.phase = ComparisonPhase::Failed;
+                self.comparison.error = (!had_turn).then_some(message);
+                self.comparison.outcome = if self.comparison.candidate_turn_id.is_some() {
+                    ComparisonOutcome::AwaitingSnapshot
+                } else {
+                    ComparisonOutcome::None
+                };
+                self.comparison.revert_request_id = None;
+                self.sync_turn_thread_flags();
+                if self.comparison.candidate_turn_id.is_some() {
+                    let _ = self.reconcile_comparison_snapshot(&thread_id);
+                }
+            }
+        }
+        true
     }
 
     /// Explicitly refreshes provider usage, guarding duplicate clicks and single in-flight work.
@@ -3990,6 +5546,10 @@ impl AppState {
         trigger_key: Option<String>,
     ) -> bool {
         let mut changed = !self.memory_inspector.open;
+        if self.comparison.open {
+            let _ = self.dismiss_comparison();
+            changed = true;
+        }
         if self.mcp_settings.open {
             let _ = self.dismiss_mcp_settings();
             changed = true;
@@ -5708,14 +7268,21 @@ impl AppState {
             return false;
         };
         let id = turn.id.clone();
+        let comparison_binding = binding.comparison;
         binding.turn_id = Some(id.clone());
+        if comparison_binding
+            && self.comparison.open
+            && self.comparison.thread_id.as_deref() == Some(thread_id)
+        {
+            self.comparison.candidate_turn_id = Some(id.clone());
+        }
         if turn.status == TurnStatus::Running {
             self.authoritative_running_turns
                 .insert(thread_id.to_owned(), id);
         } else {
             self.authoritative_running_turns.remove(thread_id);
             self.turn_state.cancel_pending(thread_id);
-            self.retire_turn_streams(thread_id, &id);
+            self.retire_turn_streams(thread_id, &id, Some(turn.status));
             self.sync_turn_thread_flags();
         }
         true
@@ -5768,10 +7335,9 @@ impl AppState {
         }
         let remote = self.server_running_without_local_stream(&thread_id);
         if let Some(live) = self.turn_state.turn(&thread_id) {
-            let saved_terminal = snapshot
-                .turns
-                .iter()
-                .any(|turn| turn.id == live.turn_id && turn.status != TurnStatus::Running);
+            let saved_turn = snapshot.turns.iter().find(|turn| turn.id == live.turn_id);
+            let saved_terminal = saved_turn.is_some_and(|turn| turn.status != TurnStatus::Running);
+            let saved_status = saved_turn.map(|turn| turn.status);
             let superseded = remote.as_ref().is_some_and(|id| *id != live.turn_id);
             if (saved_terminal && (current || live.final_status_applied()))
                 || (current
@@ -5780,7 +7346,7 @@ impl AppState {
             {
                 let id = live.turn_id.clone();
                 changed |= self.turn_state.remove_turn(&thread_id);
-                changed |= self.retire_turn_streams(&thread_id, &id);
+                changed |= self.retire_turn_streams(&thread_id, &id, saved_status);
                 changed |= self.prune_settled_approval_decisions();
                 self.sync_turn_thread_flags();
             }
@@ -5831,6 +7397,7 @@ impl AppState {
             self.selected_snapshot = Some(snapshot);
             self.selected_snapshot_order = order;
             self.snapshot_status = LoadState::Ready;
+            changed |= self.reconcile_comparison_snapshot(&thread_id);
         }
         changed | self.sync_draft_persistence()
     }
@@ -5911,6 +7478,9 @@ impl AppState {
                     self.runtime.record_applied();
                     return false;
                 }
+                if self.comparison.request_id == Some(request_id) {
+                    return self.apply_comparison_open_reply(request_id, result);
+                }
                 if self.active_sends.contains_key(&request_id) {
                     return self.apply_send_reply(request_id, result);
                 }
@@ -5922,6 +7492,11 @@ impl AppState {
                 }
                 if self.pending_approval_decisions.contains_key(&request_id) {
                     return self.apply_approval_reply(request_id, result);
+                }
+                if let Some(target) = self.pending_comparison_reverts.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_comparison_revert_reply(request_id, target, result);
                 }
                 if self.pending_reverts.contains_key(&request_id) {
                     self.runtime.take_request(request_id);
@@ -6303,10 +7878,28 @@ impl AppState {
                 {
                     self.authoritative_running_turns.remove(&packet.thread_id);
                 }
-                if let Some(turn_id) = event_turn_id
-                    && let Some(binding) = self.active_streams.get_mut(&request_id)
-                {
-                    binding.turn_id = Some(turn_id);
+                let mut comparison_thread: Option<String> = None;
+                if let Some(turn_id) = event_turn_id.as_deref() {
+                    if let Some(binding) = self.active_streams.get_mut(&request_id) {
+                        binding.turn_id = Some(turn_id.to_owned());
+                        if binding.comparison {
+                            comparison_thread = Some(binding.thread_id.clone());
+                        }
+                    }
+                    if let Some(thread_id) = comparison_thread
+                        && self.comparison.open
+                        && self.comparison.thread_id.as_deref() == Some(thread_id.as_str())
+                    {
+                        self.comparison.candidate_turn_id = Some(turn_id.to_owned());
+                        if let Some(live) = self.turn_state.turn(&thread_id)
+                            && live.turn_id == turn_id
+                        {
+                            self.comparison.candidate_resolved_model_id =
+                                live.resolved_model_id.clone();
+                            self.comparison.candidate_escalated_from_model_id =
+                                live.escalated_from_model_id.clone();
+                        }
+                    }
                 }
                 self.last_stream = Some(packet);
                 self.sync_turn_thread_flags();
@@ -6327,6 +7920,9 @@ impl AppState {
                 if let Some(binding) = self.active_streams.remove(&request_id) {
                     self.runtime.take_request(request_id);
                     self.runtime.record_applied();
+                    if binding.comparison {
+                        return self.apply_comparison_stream_closed(binding, error);
+                    }
                     let mut changed = true;
                     let stream_turn_id = binding.turn_id.as_deref();
                     let live_completed = stream_turn_id.is_some_and(|turn_id| {
@@ -6643,6 +8239,7 @@ impl AppState {
                 model_id: send.model_id.clone(),
                 attachment_records: send.attachment_records.clone(),
                 turn_id: None,
+                comparison: false,
             },
         );
         // Definite acceptance is the only prompt-path boundary that consumes
@@ -6711,6 +8308,7 @@ impl AppState {
                 model_id: steer.model_id.clone(),
                 attachment_records: steer.attachment_records.clone(),
                 turn_id: None,
+                comparison: false,
             },
         );
         self.correlate_pending(&thread_id, None);
@@ -7420,9 +9018,12 @@ impl AppState {
     }
 
     fn thread_is_busy(&self, thread_id: &str) -> bool {
-        self.pending_reverts
-            .values()
-            .any(|target| target.thread_id == thread_id)
+        self.comparison_active_for_thread(thread_id)
+            || self.comparison_pending_for_thread(thread_id)
+            || self
+                .pending_reverts
+                .values()
+                .any(|target| target.thread_id == thread_id)
             || self
                 .pending_deletes
                 .values()
@@ -7512,7 +9113,19 @@ impl AppState {
             Err(error) => {
                 let message = BackendError::from(error).message;
                 let scope = self.thread_scope_key(thread_id);
-                let changed = self.set_send_error(&scope, message, Some(turn_id.to_owned()));
+                let changed =
+                    self.set_send_error(&scope, message.clone(), Some(turn_id.to_owned()));
+                if self.comparison.open
+                    && self.comparison.thread_id.as_deref() == Some(thread_id)
+                    && self.comparison.outcome == ComparisonOutcome::AwaitingSnapshot
+                    && self.comparison.candidate_turn_id.as_deref() == Some(turn_id)
+                {
+                    self.comparison.outcome = ComparisonOutcome::RestoreFailed;
+                    self.comparison.error = Some(format!(
+                        "Could not refresh the comparison snapshot: {message}. Retry restore or close the comparison."
+                    ));
+                    return true;
+                }
                 if self.selected_thread_id.as_deref() == Some(thread_id) {
                     return changed;
                 }
@@ -7522,7 +9135,12 @@ impl AppState {
     }
 
     /// Cancels and retires only active stream bindings owned by the exact thread turn.
-    fn retire_turn_streams(&mut self, thread_id: &str, turn_id: &str) -> bool {
+    fn retire_turn_streams(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        saved_status: Option<TurnStatus>,
+    ) -> bool {
         let stale: Vec<RequestId> = self
             .active_streams
             .iter()
@@ -7536,6 +9154,35 @@ impl AppState {
             self.active_streams.remove(&request_id);
             self.runtime.take_request(request_id);
             self.runtime.cancel_stream(request_id);
+            // A saved snapshot can retire a comparison reader before its StreamClosed packet is
+            // applied (for example, the completion refresh racing the reader EOF). Settle the
+            // comparison state here so the runner never remains stuck streaming/busy without a
+            // readable live turn or an active request id.
+            if self.comparison.request_id == Some(request_id)
+                && self.comparison.open
+                && self.comparison.thread_id.as_deref() == Some(thread_id)
+            {
+                self.comparison.request_id = None;
+                if matches!(
+                    self.comparison.phase,
+                    ComparisonPhase::Starting | ComparisonPhase::Streaming
+                ) {
+                    if saved_status == Some(TurnStatus::Completed) {
+                        self.comparison.phase = ComparisonPhase::Completed;
+                        self.comparison.error = None;
+                    } else {
+                        self.comparison.phase = ComparisonPhase::Failed;
+                    }
+                    self.comparison.outcome =
+                        if self.comparison.candidate_turn_id.is_some() || !turn_id.is_empty() {
+                            ComparisonOutcome::AwaitingSnapshot
+                        } else {
+                            ComparisonOutcome::None
+                        };
+                    self.comparison.revert_request_id = None;
+                }
+                self.comparison.candidate_turn_id = Some(turn_id.to_owned());
+            }
             changed = true;
         }
         changed
@@ -7571,6 +9218,17 @@ impl AppState {
             .iter()
             .find(|turn| turn.id == refresh.turn_id)
         else {
+            // A comparison candidate stream can die before the server persisted its turn. The
+            // refresh is still authoritative for settling the comparison: the original branch
+            // remains active and the comparison must not stay wedged in AwaitingSnapshot.
+            if self.comparison.open
+                && self.comparison.thread_id.as_deref() == Some(refresh.thread_id.as_str())
+                && self.comparison.outcome == ComparisonOutcome::AwaitingSnapshot
+                && self.comparison.candidate_turn_id.as_deref() == Some(refresh.turn_id.as_str())
+            {
+                self.comparison.outcome = ComparisonOutcome::Restored;
+                return true;
+            }
             // Delayed snapshot without the completed turn must not erase the live answer.
             return false;
         };
@@ -7589,12 +9247,24 @@ impl AppState {
     fn apply_thread_snapshot_refresh_error(
         &mut self,
         refresh: SnapshotRefresh,
-        _error: BackendError,
+        error: BackendError,
     ) -> bool {
         if self.thread_refresh_serial.get(&refresh.thread_id).copied() != Some(refresh.serial)
             || self.snapshot_order_is_stale(&refresh.thread_id, refresh.order)
         {
             return false;
+        }
+        if self.comparison.open
+            && self.comparison.thread_id.as_deref() == Some(refresh.thread_id.as_str())
+            && self.comparison.outcome == ComparisonOutcome::AwaitingSnapshot
+            && self.comparison.candidate_turn_id.as_deref() == Some(refresh.turn_id.as_str())
+        {
+            self.comparison.outcome = ComparisonOutcome::RestoreFailed;
+            self.comparison.error = Some(format!(
+                "Could not refresh the completed candidate snapshot: {}. Retry restore to reconcile the original branch.",
+                error.message
+            ));
+            return true;
         }
         // Keep the completed live answer visible; a later selection still reloads the snapshot.
         false
@@ -8898,6 +10568,8 @@ impl AppState {
                         .any(|target| target.thread_id == thread_id)
             })
             || self.steer_in_flight_for_selected()
+            || self.comparison_run_active()
+            || self.comparison_operation_pending()
             || selected.is_some_and(|thread_id| {
                 self.server_running_without_local_stream(thread_id)
                     .is_some()
@@ -9774,6 +11446,9 @@ impl AppState {
         if self.removed_thread_ids.contains(thread_id) {
             return false;
         }
+        if self.comparison.open && self.comparison.thread_id.as_deref() == Some(thread_id) {
+            let _ = self.dismiss_comparison();
+        }
         let deleted_scope = self.thread_scope_key(thread_id);
         let was_selected = self.selected_thread_id.as_deref() == Some(thread_id)
             || self
@@ -9869,6 +11544,17 @@ impl AppState {
             .collect();
         for request_id in interrupts {
             self.pending_interrupts.remove(&request_id);
+            self.runtime.take_request(request_id);
+            self.runtime.cancel_stream(request_id);
+        }
+        let comparison_reverts: Vec<RequestId> = self
+            .pending_comparison_reverts
+            .iter()
+            .filter(|(_, target)| target.thread_id == thread_id)
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        for request_id in comparison_reverts {
+            self.pending_comparison_reverts.remove(&request_id);
             self.runtime.take_request(request_id);
             self.runtime.cancel_stream(request_id);
         }
@@ -10324,6 +12010,9 @@ impl AppState {
     pub fn start_new_chat(&mut self) -> bool {
         let old_scope = self.draft_key();
         self.navigation_seq = self.navigation_seq.wrapping_add(1);
+        if self.comparison.open {
+            let _ = self.dismiss_comparison();
+        }
         let mut changed = self.selected_thread_id.is_some()
             || self.selected_snapshot.is_some()
             || self.snapshot_status != LoadState::Idle;
@@ -10348,6 +12037,9 @@ impl AppState {
         let old_scope = self.draft_key();
         self.navigation_seq = self.navigation_seq.wrapping_add(1);
         let same_thread = self.selected_thread_id.as_deref() == Some(thread_id);
+        if self.comparison.open && self.comparison.thread_id.as_deref() != Some(thread_id) {
+            let _ = self.dismiss_comparison();
+        }
         // The editor still belongs to old_scope. Clean the destination's stored
         // incognito copy before changing the identity of the active editor.
         let known_thread = self
@@ -10480,6 +12172,7 @@ impl AppState {
         let old_scope = self.draft_key();
         let old_origin = self.runtime.server_url().map(str::to_owned);
         let generation = self.runtime.connect(origin)?;
+        let _ = self.dismiss_comparison();
         let origin_changed = old_origin.as_deref() != self.runtime.server_url();
         if origin_changed {
             self.reconcile_blocked_scopes.clear();
@@ -10639,6 +12332,7 @@ impl AppState {
                 }
             }
         }
+        let _ = self.dismiss_comparison();
         self.active_sends.clear();
         self.active_steers.clear();
         self.active_streams.clear();
@@ -10646,6 +12340,7 @@ impl AppState {
         self.requested_interrupts.clear();
         self.pending_approval_decisions.clear();
         self.pending_reverts.clear();
+        self.pending_comparison_reverts.clear();
         self.pending_forks.clear();
         self.pending_renames.clear();
         self.pending_deletes.clear();
@@ -10821,6 +12516,16 @@ impl AppState {
         if old_scope != new_scope {
             self.transition_scope(old_scope, new_scope);
         }
+        if origin_changed && self.settings.open {
+            let active_origin = self
+                .runtime
+                .server_url()
+                .unwrap_or(DEFAULT_SERVER_URL)
+                .to_owned();
+            if self.server_url_input.text != active_origin {
+                self.server_url_input.replace_text(active_origin);
+            }
+        }
         self.sync_turn_thread_flags();
         changed |= self.sync_visible_diagnostics();
         if self.memory_inspector.open {
@@ -10947,6 +12652,7 @@ impl AppState {
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     crate::views::markdown::prepare_view(state);
     crate::views::sources::prepare_view(state);
+    cx.zoom(state.text_scale());
     match state.scene {
         SceneMode::Shell => shell_view(state, cx),
         SceneMode::RenderingProbe => crate::views::probe::view(state, cx),
@@ -10957,11 +12663,24 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 fn workspace_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let tokens = AnvilKit::tokens(state.dark);
     let kit = AnvilKit::kit(state.dark);
-    let (window_width, _) = cx.window_size();
+    let (window_width, window_height) = cx.window_size();
     let drawer_width = if window_width < 900.0 { 216.0 } else { 304.0 };
     let mcp_width = if window_width < 900.0 { 248.0 } else { 360.0 };
     let copilot_width = if window_width < 900.0 { 248.0 } else { 360.0 };
-    let settings_width = if window_width < 900.0 { 248.0 } else { 360.0 };
+    let settings_width = if window_width < 700.0 {
+        window_width
+    } else if window_width < 900.0 {
+        248.0
+    } else {
+        360.0
+    };
+    let compare_width = if window_width <= 520.0 {
+        window_width
+    } else if window_width < 900.0 {
+        248.0
+    } else {
+        360.0
+    };
     let main = crate::views::timeline::view(state, cx)
         .grow(1.0)
         .shrink()
@@ -10972,14 +12691,18 @@ fn workspace_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .shrink()
         .min_h(0.0)
         .min_w(0.0);
+    let narrow_compare_full = state.comparison.open && window_width <= 520.0;
+    let narrow_settings_full = state.settings.open && window_width < 700.0;
     let mut body = row()
         .key("workspace-body")
         .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .min_w(0.0)
-        .child(workspace);
+        .min_w(0.0);
+    if !narrow_compare_full && !narrow_settings_full {
+        body = body.child(workspace);
+    }
     if let Some(dialog) = crate::views::dialogs::mcp::view(state, &kit, &tokens, mcp_width) {
         body = body.child(dialog);
     } else if let Some(dialog) =
@@ -10990,17 +12713,27 @@ fn workspace_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         crate::views::dialogs::settings::view(state, &kit, &tokens, settings_width)
     {
         body = body.child(dialog);
+    } else if let Some(dialog) =
+        crate::views::dialogs::compare::view(state, &kit, &tokens, compare_width)
+    {
+        body = body.child(dialog);
     } else if let Some(drawer) = crate::views::memory::view(state, &kit, &tokens, drawer_width) {
         body = body.child(drawer);
     }
-    col()
+    let mut root = col()
         .key("workspace-root")
         .w_full()
         .h_full()
         .min_h(0.0)
         .min_w(0.0)
         .child(crate::views::topbar::view(state, window_width))
-        .child(body)
+        .child(body);
+    if let Some(overlay) =
+        crate::views::dialogs::switcher::view(state, &kit, &tokens, window_width, window_height)
+    {
+        root = root.child(overlay);
+    }
+    root
 }
 
 fn shell_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
@@ -11051,7 +12784,9 @@ fn shell_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
         .radius(kit.radius.md)
         .fill(kit.c.bg_button_neutral)
         .border(1.0, kit.c.border_strong)
-        .on_press(|s: &mut AppState| s.dark = !s.dark)
+        .on_press(|s: &mut AppState| {
+            let _ = s.toggle_theme_preference();
+        })
         .child(
             text(toggle_label)
                 .font(kit.ty.ui_medium)
@@ -11167,6 +12902,7 @@ fn shell_view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
 pub fn setup(state: &mut AppState, wake: Waker) {
     state.math.0.set_waker(wake.clone());
     state.draft_store.set_waker(wake.clone());
+    state.preferences_store.set_waker(wake.clone());
     state.runtime.setup(wake);
 }
 
@@ -11195,6 +12931,9 @@ pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         }
     }
     if state.apply_draft_acks() {
+        changed = true;
+    }
+    if state.apply_preferences_acks() {
         changed = true;
     }
     if state.dispatch_pending_sends() {
@@ -11255,27 +12994,10 @@ pub fn poll_math_changes(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     poll(state, t, tx)
 }
 
-/// Closes the model picker or sources drawer on Escape when focus is outside their surfaces.
+/// In-window shortcut chords, quick switcher navigation and layered Escape handling. Registered
+/// both as the window key capture and the fallback `on_key` hook.
 pub fn handle_key(state: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    if crate::views::sources::handle_sources_escape(state, ev, tx) {
-        return true;
-    }
-    if crate::views::memory::handle_memory_escape(state, ev, tx) {
-        return true;
-    }
-    if crate::views::dialogs::mcp::handle_mcp_escape(state, ev, tx) {
-        return true;
-    }
-    if crate::views::dialogs::copilot::handle_copilot_escape(state, ev, tx) {
-        return true;
-    }
-    if crate::views::dialogs::settings::handle_settings_escape(state, ev, tx) {
-        return true;
-    }
-    if crate::views::topbar::handle_app_key(state, ev, tx) {
-        return true;
-    }
-    crate::views::sidebar::handle_sidebar_escape(state, ev, tx)
+    crate::shortcuts::handle_key(state, ev, tx)
 }
 
 /// Returns the deterministic `AppSpec` with registered scenes and bundled OpenMono faces.
@@ -11294,6 +13016,7 @@ pub fn app_spec() -> AppSpec<AppState> {
 /// Builds the Rune `App` configured for keyboard-accessible shell navigation.
 pub fn app() -> App<AppState> {
     let app = App::new(app_spec())
+        .on_key_capture(handle_key)
         .tab_visits_controls(true)
         .on_visibility(|state, visible, _tx| {
             state.set_window_visible(visible);
@@ -11314,10 +13037,29 @@ pub fn app_with_scene(scene: fn(&mut AppState)) -> App<AppState> {
 }
 
 /// Starts the desktop application with server selection and Rune CLI/tooling flags.
+///
+/// Server precedence: CLI `--server`, then `ANVIL_SERVER_URL`, then the saved preferences
+/// server URL, then `http://127.0.0.1:3001`. Deterministic `--scene` runs never read or write
+/// user settings. A CLI or environment override applies to this run without overwriting the
+/// saved preference.
 pub fn run() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let deterministic_hint = raw_args
+        .iter()
+        .any(|arg| arg == "--scene" || arg.starts_with("--scene="));
     let env_server = std::env::var(crate::worker::SERVER_ENV_VAR).ok();
-    let config = match resolve_startup(raw_args, env_server.as_deref(), None) {
+    let preferences_path = if deterministic_hint {
+        None
+    } else {
+        crate::preferences::default_preferences_path()
+    };
+    let loaded = preferences_path
+        .as_deref()
+        .map(crate::preferences::load_preferences_file)
+        .unwrap_or_default();
+    let saved_preference = loaded.preferences.server_url.clone();
+    let config = match resolve_startup(raw_args, env_server.as_deref(), saved_preference.as_deref())
+    {
         Ok(config) => config,
         Err(error) => {
             eprintln!("anvil-desktop: {error}");
@@ -11333,6 +13075,22 @@ pub fn run() {
             eprintln!("anvil-desktop: {error}");
             std::process::exit(2);
         }
+        if let Some(path) = preferences_path {
+            state.attach_preferences_loaded(
+                Arc::new(crate::preferences::FilePreferencesRepository::new(path)),
+                loaded.preferences,
+                loaded.warning,
+            );
+        } else {
+            let _ = state.apply_preferences_values(loaded.preferences);
+            state.preferences_notice = loaded.warning;
+        }
+        let active_origin = state
+            .runtime
+            .server_url()
+            .unwrap_or(DEFAULT_SERVER_URL)
+            .to_owned();
+        state.server_url_input.replace_text(active_origin);
         if let Some(path) = crate::drafts::default_drafts_path() {
             state.attach_draft_repository(Arc::new(crate::drafts::FileDraftRepository::new(path)));
         }

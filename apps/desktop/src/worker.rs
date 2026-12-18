@@ -3178,7 +3178,8 @@ pub fn validate_server_origin(url: &str) -> Result<String, StartupError> {
 }
 
 /// Resolves server precedence: CLI `--server`, then `ANVIL_SERVER_URL`, then the saved
-/// preference (reserved for 10.04), then the loopback default.
+/// preferences server URL, then the loopback default. CLI and environment overrides apply to
+/// the current run only; startup never rewrites the saved preference.
 pub fn select_server_url(
     cli_server: Option<&str>,
     env_server: Option<&str>,

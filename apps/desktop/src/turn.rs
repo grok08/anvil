@@ -341,6 +341,20 @@ impl LiveTurn {
         self.final_status_applied
     }
 
+    /// Terminal status once completion was received, even before prose drain applies it.
+    pub fn terminal_status(&self) -> Option<TurnStatus> {
+        if self.final_status_applied {
+            return Some(self.status);
+        }
+        self.pending_completion
+            .as_ref()
+            .map(|completion| match completion.status {
+                TurnCompletionStatus::Completed => TurnStatus::Completed,
+                TurnCompletionStatus::Interrupted => TurnStatus::Interrupted,
+                TurnCompletionStatus::Failed => TurnStatus::Failed,
+            })
+    }
+
     fn ensure_item(&mut self, item_id: &str) -> &mut LiveItem {
         if !self.item_index.contains_key(item_id) {
             let index = self.items.len();
