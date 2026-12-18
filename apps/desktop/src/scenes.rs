@@ -21,10 +21,12 @@ use anvil_client::protocol::models::{
 };
 
 use crate::app::{
-    AppState, ConnectionStatus, CopilotUi, FeedbackTarget, LoadState, McpSettingsUi,
-    McpUpdateField, McpUpdateTarget, MemoryFactsUi, MemoryInspectorUi, MemoryManageUi,
-    ProjectEditor, ProjectEditorMode, SceneMode, ScopedDiagnostic, SettingsUi, SourcesUiState,
+    AppState, ComparisonOutcome, ComparisonPhase, ComparisonUi, ConnectionStatus, CopilotUi,
+    FeedbackTarget, LoadState, McpSettingsUi, McpUpdateField, McpUpdateTarget, MemoryFactsUi,
+    MemoryInspectorUi, MemoryManageUi, ProjectEditor, ProjectEditorMode, SceneMode,
+    ScopedDiagnostic, SettingsUi, SourcesUiState,
 };
+use crate::shortcuts::QuickSwitcherUi;
 use crate::turn::TurnState;
 use crate::views::sidebar::{LocalDate, draft_key_for};
 use crate::worker::{BackendError, CopilotDeviceCode, DEFAULT_SERVER_URL, FakeClock};
@@ -91,6 +93,10 @@ pub fn theme_dark(state: &mut AppState) {
     let runtime = std::mem::take(&mut state.runtime);
     *state = AppState {
         dark: true,
+        preferences: crate::preferences::Preferences {
+            theme: crate::preferences::ThemePreference::Dark,
+            ..crate::preferences::Preferences::default()
+        },
         math,
         runtime,
         ..AppState::default()
@@ -3684,6 +3690,339 @@ pub fn quota(state: &mut AppState) {
     };
 }
 
+/// Deterministic settings scene: the provider usage and settings dock open over a usable
+/// workspace with quota ready, explicit appearance controls, text scale choices, reset
+/// appearance and the validated server URL section. Makes zero network or persistence calls.
+pub fn settings(state: &mut AppState) {
+    quota(state);
+    let active_origin = state
+        .runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    state.preferences = crate::preferences::Preferences {
+        theme: crate::preferences::ThemePreference::Light,
+        text_scale_percent: crate::preferences::DEFAULT_TEXT_SCALE_PERCENT,
+        server_url: Some(active_origin.clone()),
+    };
+    state.dark = false;
+    state.preferences_store = crate::preferences::PreferencesStore::default();
+    state.preferences_notice = None;
+    state.server_url_input = rune::TextEdit::new(active_origin);
+    state.server_switch_error = None;
+}
+
+/// Deterministic comparison scene: a nested saved answer kept visible in the split view beside
+/// one streaming candidate with a resolved model escalation and a pending tool approval. Zero
+/// network or persistence calls; preserves the configured `state.math` and `state.runtime` handles.
+pub fn compare(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-compare",
+        "Comparison review",
+        Some("project-1"),
+        Some("turn-compare-original"),
+        "2026-12-18T13:00:00.000Z",
+    );
+    let root = timeline_turn(
+        "turn-compare-root",
+        "thread-compare",
+        None,
+        "Which local database should the desktop client use?",
+        "SQLite remains the simplest local choice before comparing two answers.",
+    );
+    let mut original = timeline_turn(
+        "turn-compare-original",
+        "thread-compare",
+        Some("turn-compare-root"),
+        "Use bun:sqlite and focus the comparison on Windows.",
+        "**Original answer:** bun:sqlite keeps the comparison focused on Windows backup and WAL behavior.",
+    );
+    original.model_id = "opencode-go/deepseek-v4.1-flash".to_owned();
+    original.usage = Some(TokenUsage {
+        input_tokens: 1280,
+        output_tokens: 342,
+        reasoning_tokens: Some(64),
+        cached_input_tokens: None,
+        total_tokens: 1686,
+        cost_usd: None,
+    });
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![root, original.clone()],
+        active_path_turn_ids: vec![
+            "turn-compare-root".to_owned(),
+            "turn-compare-original".to_owned(),
+        ],
+    };
+
+    let live_clock = Arc::new(FakeClock::new(0.0));
+    let mut turns = TurnState::with_clock(live_clock.clone());
+    turns.accept_turn(
+        "thread-compare",
+        "Use bun:sqlite and focus the comparison on Windows.",
+        "opencode-go/glm-5",
+    );
+    let events = br#"data: {"type":"turn/started","threadId":"thread-compare","turnId":"turn-compare-candidate","clientMessageId":"msg-compare-candidate","resolvedModelId":"github-copilot/gpt-5.1","escalatedFromModelId":"opencode-go/glm-5","route":{"taskType":"quick_fact","effort":"grounded","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+data: {"type":"item/started","threadId":"thread-compare","turnId":"turn-compare-candidate","itemId":"itm-compare-candidate-answer","role":"bubble","itemKind":"agentMessage"}
+
+data: {"type":"item/agentMessage/delta","threadId":"thread-compare","turnId":"turn-compare-candidate","itemId":"itm-compare-candidate-answer","delta":"The comparison candidate is streaming a Windows-focused bun:sqlite answer beside the saved original."}
+
+data: {"type":"tool/approvalRequired","threadId":"thread-compare","turnId":"turn-compare-candidate","itemId":"itm-compare-candidate-tool","approvalId":"apr_scene_compare","server":"filesystem","toolName":"write_file","argsPreview":"{\"path\":\"comparison.md\"}","reason":"The candidate wants to write a comparison report."}
+
+data: {"type":"turn/completed","threadId":"thread-compare","turnId":"turn-compare-candidate","status":"completed"}
+
+"#;
+    let mut decoded = Vec::new();
+    anvil_client::read_events(&events[..], |event| decoded.push(event))
+        .expect("compare scene fixture must parse");
+    let mut seq = 0u64;
+    for event in decoded.into_iter().take(4) {
+        seq = seq.saturating_add(1);
+        turns.apply_event("thread-compare", seq, &event);
+    }
+    for _ in 0..256 {
+        if turns.next_deadline().is_none() {
+            break;
+        }
+        live_clock.advance(crate::scheduler::DEFAULT_FRAME_DURATION_SECS);
+        turns.step();
+    }
+
+    let comparison = ComparisonUi {
+        open: true,
+        thread_id: Some("thread-compare".to_owned()),
+        original_turn_id: Some("turn-compare-original".to_owned()),
+        original_turn: Some(original),
+        prior_active_leaf: Some("turn-compare-original".to_owned()),
+        model_id: Some("opencode-go/glm-5".to_owned()),
+        verify: false,
+        phase: ComparisonPhase::Streaming,
+        outcome: ComparisonOutcome::None,
+        session: 1,
+        request_id: None,
+        revert_request_id: None,
+        candidate_turn_id: Some("turn-compare-candidate".to_owned()),
+        candidate_resolved_model_id: Some("github-copilot/gpt-5.1".to_owned()),
+        candidate_escalated_from_model_id: Some("opencode-go/glm-5".to_owned()),
+        client_message_id: Some("msg-compare-candidate".to_owned()),
+        start_seq: 1,
+        error: None,
+        trigger_scope: None,
+        trigger_key: None,
+    };
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some("thread-compare".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        turn_state: turns,
+        running_thread_ids: HashSet::from(["thread-compare".to_owned()]),
+        awaiting_approval_thread_ids: HashSet::from(["thread-compare".to_owned()]),
+        comparison,
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic post-comparison result scene: the original branch is restored as the active leaf
+/// while the completed candidate branch stays preserved, with explicit Keep original / Adopt
+/// candidate controls. Zero network or persistence calls; preserves `state.math`/`state.runtime`.
+pub fn adopt(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-adopt",
+        "Comparison result review",
+        Some("project-1"),
+        Some("turn-adopt-original"),
+        "2026-12-18T14:00:00.000Z",
+    );
+    let root = timeline_turn(
+        "turn-adopt-root",
+        "thread-adopt",
+        None,
+        "Which local database should the Windows desktop client use?",
+        "bun:sqlite remains the baseline for the local desktop client.",
+    );
+    let mut original = timeline_turn(
+        "turn-adopt-original",
+        "thread-adopt",
+        Some("turn-adopt-root"),
+        "Compare bun:sqlite WAL behavior with a reviewed candidate.",
+        "**Original answer:** keep bun:sqlite WAL mode as the shipped default for Windows backup safety.",
+    );
+    original.model_id = "opencode-go/deepseek-v4.1-flash".to_owned();
+    original.usage = Some(TokenUsage {
+        input_tokens: 1280,
+        output_tokens: 342,
+        reasoning_tokens: Some(64),
+        cached_input_tokens: None,
+        total_tokens: 1686,
+        cost_usd: None,
+    });
+    let mut candidate = timeline_turn(
+        "turn-adopt-candidate",
+        "thread-adopt",
+        Some("turn-adopt-root"),
+        "Compare bun:sqlite WAL behavior with a reviewed candidate.",
+        "**Candidate answer:** completed comparison run with an alternative WAL checkpoint schedule.",
+    );
+    candidate.model_id = "github-copilot/gpt-5.1".to_owned();
+    candidate.client_message_id = "desktop-adopt-candidate".to_owned();
+    candidate.usage = Some(TokenUsage {
+        input_tokens: 1234,
+        output_tokens: 567,
+        reasoning_tokens: Some(89),
+        cached_input_tokens: None,
+        total_tokens: 1801,
+        cost_usd: None,
+    });
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![root, original.clone(), candidate],
+        active_path_turn_ids: vec![
+            "turn-adopt-root".to_owned(),
+            "turn-adopt-original".to_owned(),
+        ],
+    };
+    let comparison = ComparisonUi {
+        open: true,
+        thread_id: Some("thread-adopt".to_owned()),
+        original_turn_id: Some("turn-adopt-original".to_owned()),
+        original_turn: Some(original),
+        prior_active_leaf: Some("turn-adopt-original".to_owned()),
+        model_id: Some("opencode-go/glm-5".to_owned()),
+        verify: false,
+        phase: ComparisonPhase::Completed,
+        outcome: ComparisonOutcome::Restored,
+        session: 1,
+        request_id: None,
+        revert_request_id: None,
+        candidate_turn_id: Some("turn-adopt-candidate".to_owned()),
+        candidate_resolved_model_id: Some("github-copilot/gpt-5.1".to_owned()),
+        candidate_escalated_from_model_id: Some("opencode-go/glm-5".to_owned()),
+        client_message_id: Some("desktop-adopt-candidate".to_owned()),
+        start_seq: 1,
+        error: None,
+        trigger_scope: None,
+        trigger_key: None,
+    };
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some("thread-adopt".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        comparison,
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
+/// Deterministic quick switcher scene: an open title search with duplicate and similar thread
+/// titles, a selected result by stable ID, and zero network or persistence calls. Preserves the
+/// configured `state.math` and `state.runtime` handles.
+pub fn switcher(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let duplicate_a = sidebar_thread(
+        "thread-switcher-bun-1",
+        "Bun test runner upgrade notes",
+        Some("project-1"),
+        Some("turn-switcher-bun-1"),
+        "2026-12-18T13:00:00.000Z",
+    );
+    let duplicate_b = sidebar_thread(
+        "thread-switcher-bun-2",
+        "Bun test runner upgrade notes",
+        Some("project-1"),
+        Some("turn-switcher-bun-2"),
+        "2026-12-18T12:00:00.000Z",
+    );
+    let similar = sidebar_thread(
+        "thread-switcher-bun-3",
+        "Bun failure triage",
+        Some("project-1"),
+        Some("turn-switcher-bun-3"),
+        "2026-12-18T11:00:00.000Z",
+    );
+    let other = sidebar_thread(
+        "thread-switcher-other",
+        "SQLite WAL checklist",
+        Some("project-1"),
+        Some("turn-switcher-other"),
+        "2026-12-18T10:00:00.000Z",
+    );
+    let snapshot = sidebar_snapshot_for(duplicate_b.clone());
+    let mut query = rune::TextEdit::new("bun");
+    query.focused = true;
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![duplicate_a, duplicate_b, similar, other]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some("thread-switcher-bun-2".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        switcher: QuickSwitcherUi {
+            open: true,
+            query,
+            selected_thread_id: Some("thread-switcher-bun-2".to_owned()),
+            return_focus: Some(crate::views::composer::COMPOSER_INPUT_KEY.to_owned()),
+            session: 1,
+        },
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -3721,4 +4060,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("mcp-settings", mcp_settings),
     ("copilot", copilot),
     ("quota", quota),
+    ("settings", settings),
+    ("compare", compare),
+    ("adopt", adopt),
+    ("switcher", switcher),
 ];
