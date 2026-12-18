@@ -18,8 +18,8 @@ use anvil_desktop::drafts::{
     encode_drafts, load_drafts_file, save_drafts_file,
 };
 use anvil_desktop::views::composer::{
-    COMPOSER_INPUT_KEY, COMPOSER_NOTE_KEY, COMPOSER_REGION_KEY, COMPOSER_SEND_KEY,
-    COMPOSER_VERIFY_KEY, STARTER_PROMPTS, starter_prompt_key,
+    COMPOSER_INPUT_KEY, COMPOSER_NOTE_KEY, COMPOSER_REGION_KEY, COMPOSER_SAVE_STATUS_KEY,
+    COMPOSER_SEND_KEY, COMPOSER_VERIFY_KEY, STARTER_PROMPTS, starter_prompt_key,
 };
 use anvil_desktop::views::sidebar::LocalDate;
 use anvil_desktop::worker::{DEFAULT_SERVER_URL, FakeClock, RuntimeState, Transport};
@@ -463,6 +463,76 @@ fn keyboard_ime_multiline_and_empty_input_paths_emit_single_intent() {
     assert_eq!(ime_intent.prompt, "Hello漢字");
     assert!(!ime_intent.verify);
     assert!(rt_ime.state.submit_intents.is_empty());
+}
+
+#[test]
+fn saving_draft_status_does_not_shift_composer_hint() {
+    let repo = Arc::new(GatedRepository::default());
+    let (started, release) = repo.gate();
+    let mut state = base_state(None, None);
+    state.attach_draft_repository(repo.clone());
+    let mut rt = render(state, DEFAULT_WINDOW_SIZE, false);
+    focus_composer(&mut rt);
+    settle_frames(&mut rt, 2);
+
+    let baseline = find_by_key(&rt, COMPOSER_NOTE_KEY);
+    assert_eq!(
+        baseline.text.as_deref(),
+        Some("Enter to send · Shift+Enter for a new line")
+    );
+    assert!(!has_key(&rt, COMPOSER_SAVE_STATUS_KEY));
+
+    type_text(&mut rt, "typing");
+    assert!(
+        wait_gate_started(&started, Duration::from_secs(5)),
+        "draft save must be in flight"
+    );
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.draft_store.is_saving());
+
+    let during = find_by_key(&rt, COMPOSER_NOTE_KEY);
+    let saving = find_by_key(&rt, COMPOSER_SAVE_STATUS_KEY);
+    let send = find_by_key(&rt, COMPOSER_SEND_KEY);
+    assert_eq!(
+        during.text.as_deref(),
+        Some("Enter to send · Shift+Enter for a new line"),
+        "saving status must not replace the hint text"
+    );
+    assert_eq!(
+        during.rect[0], baseline.rect[0],
+        "hint must stay anchored while a draft save is in flight"
+    );
+    assert_eq!(saving.text.as_deref(), Some("Saving draft…"));
+    assert_eq!(saving.role, "status");
+    assert!(
+        saving.rect[2] > 0.0 && saving.rect[3] > 0.0,
+        "saving status must be visible: {:?}",
+        saving.rect
+    );
+    assert!(
+        saving.rect[0] + saving.rect[2] <= send.rect[0] + 0.5,
+        "saving status must fit before Send: saving={:?} send={:?}",
+        saving.rect,
+        send.rect
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "saving status overflowed the composer: {:?}",
+        rt.overflow_warnings()
+    );
+
+    release_gate(&release);
+    wait_until(&mut rt, "draft save completes", |rt| {
+        !rt.state.draft_store.is_saving()
+    });
+    settle_frames(&mut rt, 2);
+    assert!(!has_key(&rt, COMPOSER_SAVE_STATUS_KEY));
+    let restored = find_by_key(&rt, COMPOSER_NOTE_KEY);
+    assert_eq!(
+        restored.text.as_deref(),
+        Some("Enter to send · Shift+Enter for a new line")
+    );
+    assert_eq!(restored.rect[0], baseline.rect[0]);
 }
 
 #[test]
