@@ -4,12 +4,13 @@ use std::sync::{Arc, Mutex};
 use anvil_client::Health;
 use anvil_client::dag::latest_leaf_in_subtree;
 use anvil_client::protocol::api::{
-    AttachmentRecord, CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
-    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, MemoryInspectorSnapshot,
-    ModelCatalog, NullableField, ParentTurnId, ResolveToolApprovalRequest, RevertThreadRequest,
+    AttachmentRecord, CopilotDeviceFlowStatus, CreateMemoryFeedbackRequest, CreateProjectRequest,
+    CreateTemporalFactRequest, CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest,
+    McpServerStatus, McpTrust, MemoryInspectorSnapshot, ModelCatalog, NullableField, ParentTurnId,
+    ProviderAuthStatus, ProviderQuotaSummary, ResolveToolApprovalRequest, RevertThreadRequest,
     StartTurnRequest, SteerTurnRequest, ThreadSnapshot, ThreadSummary, TurnStatus,
-    UpdateProjectRequest, UpdateTemporalFactRequest, UpdateThreadMemoryModeRequest,
-    UpdateThreadRequest, UpdateUserProfileRequest,
+    UpdateMcpServerRequest, UpdateProjectRequest, UpdateTemporalFactRequest,
+    UpdateThreadMemoryModeRequest, UpdateThreadRequest, UpdateUserProfileRequest,
 };
 use anvil_client::protocol::events::{SourceRecord, ToolApprovalDecision};
 use anvil_client::protocol::flags::PartialExperimentFlags;
@@ -39,8 +40,9 @@ use crate::uploads::{
 };
 use crate::worker::{
     BackendError, BackendFailureKind, BackendMsg, BackendPayload, BackendReply, Clock,
-    ConnectionGen, DEFAULT_SERVER_URL, InboxPoll, MAX_MESSAGES_PER_POLL, RequestId, RuntimeError,
-    RuntimeState, ScheduledWork, StreamPacket, StreamSeq, Transport, resolve_startup,
+    ConnectionGen, CopilotDeviceCode, DEFAULT_SERVER_URL, InboxPoll, MAX_MESSAGES_PER_POLL,
+    RequestId, RuntimeError, RuntimeState, ScheduledWork, StreamPacket, StreamSeq, Transport,
+    resolve_startup,
 };
 
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1024.0, 720.0);
@@ -338,6 +340,261 @@ impl MemoryInspectorUi {
             trigger_scope: None,
             trigger_key: None,
         }
+    }
+}
+
+/// Which MCP settings read or reload request produced an in-flight reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpRequestKind {
+    List,
+    Reload,
+}
+
+/// In-flight MCP settings request, guarded by dialog generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpRequestTarget {
+    pub kind: McpRequestKind,
+    pub generation: u64,
+}
+
+/// Independently editable MCP server fields updated by PATCH.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum McpUpdateField {
+    Enabled,
+    Trust,
+}
+
+/// One in-flight MCP server PATCH, guarded by dialog generation and state order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpUpdateTarget {
+    pub server: String,
+    pub field: McpUpdateField,
+    pub request: UpdateMcpServerRequest,
+    pub generation: u64,
+    pub order: u64,
+}
+
+/// One validated single-field update value used for dedupe and display overlays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpFieldValue {
+    Enabled(bool),
+    Trust(McpTrust),
+}
+
+fn mcp_request_field_value(
+    request: &UpdateMcpServerRequest,
+) -> Option<(McpUpdateField, McpFieldValue)> {
+    match (request.enabled, request.trust) {
+        (Some(enabled), None) => Some((McpUpdateField::Enabled, McpFieldValue::Enabled(enabled))),
+        (None, Some(trust)) => Some((McpUpdateField::Trust, McpFieldValue::Trust(trust))),
+        _ => None,
+    }
+}
+
+/// Latest queued update for one server field behind an in-flight PATCH.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpQueuedUpdate {
+    pub request: UpdateMcpServerRequest,
+    pub order: u64,
+}
+
+/// On-demand MCP settings dialog state: complete server list, load status and focus trigger.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpSettingsUi {
+    pub open: bool,
+    pub servers: Option<Vec<McpServerStatus>>,
+    pub status: LoadState,
+    pub request_generation: u64,
+    pub trigger_scope: Option<String>,
+    pub trigger_key: Option<String>,
+}
+
+impl Default for McpSettingsUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            servers: None,
+            status: LoadState::Idle,
+            request_generation: 0,
+            trigger_scope: None,
+            trigger_key: None,
+        }
+    }
+}
+
+impl McpSettingsUi {
+    /// Open dialog state for deterministic scenes and focused tests.
+    pub fn ready(servers: Vec<McpServerStatus>) -> Self {
+        Self {
+            open: true,
+            servers: Some(servers),
+            status: LoadState::Ready,
+            request_generation: 1,
+            trigger_scope: None,
+            trigger_key: None,
+        }
+    }
+}
+
+/// In-flight provider auth fetch, guarded by dialog and auth-request generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopilotAuthTarget {
+    pub generation: u64,
+    pub seq: u64,
+}
+
+/// In-flight Copilot device-flow start request, guarded by dialog generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopilotStartTarget {
+    pub generation: u64,
+}
+
+/// In-flight Copilot device-flow poll, guarded by dialog generation and flow identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopilotPollTarget {
+    pub generation: u64,
+    pub flow_id: u64,
+}
+
+/// In-flight Copilot disconnect request, guarded by dialog generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopilotDisconnectTarget {
+    pub generation: u64,
+}
+
+/// Active GitHub Copilot device flow. The device code is a credential with redacted Debug output
+/// and is never rendered, persisted or placed in errors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopilotFlowUi {
+    pub id: u64,
+    pub device_code: CopilotDeviceCode,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub interval_secs: f64,
+    pub expires_at: f64,
+    pub next_poll_at: Option<f64>,
+    pub last_status: Option<CopilotDeviceFlowStatus>,
+}
+
+/// On-demand GitHub Copilot connection dialog state, isolated from chat resources.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopilotUi {
+    pub open: bool,
+    pub auth: Option<ProviderAuthStatus>,
+    pub auth_status: LoadState,
+    pub error: Option<String>,
+    pub flow: Option<CopilotFlowUi>,
+    pub generation: u64,
+    pub auth_seq: u64,
+    pub flow_seq: u64,
+    pub trigger_scope: Option<String>,
+    pub trigger_key: Option<String>,
+}
+
+impl Default for CopilotUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            auth: None,
+            auth_status: LoadState::Idle,
+            error: None,
+            flow: None,
+            generation: 0,
+            auth_seq: 0,
+            flow_seq: 0,
+            trigger_scope: None,
+            trigger_key: None,
+        }
+    }
+}
+
+impl CopilotUi {
+    /// Open dialog state for deterministic scenes and focused tests.
+    pub fn scene_flow(
+        auth: ProviderAuthStatus,
+        device_code: CopilotDeviceCode,
+        user_code: impl Into<String>,
+        verification_uri: impl Into<String>,
+        interval_secs: f64,
+        expires_at: f64,
+        next_poll_at: f64,
+    ) -> Self {
+        Self {
+            open: true,
+            auth: Some(auth),
+            auth_status: LoadState::Ready,
+            error: None,
+            flow: Some(CopilotFlowUi {
+                id: 1,
+                device_code,
+                user_code: user_code.into(),
+                verification_uri: verification_uri.into(),
+                interval_secs,
+                expires_at,
+                next_poll_at: Some(next_poll_at),
+                last_status: Some(CopilotDeviceFlowStatus::Pending),
+            }),
+            generation: 1,
+            auth_seq: 1,
+            flow_seq: 1,
+            trigger_scope: None,
+            trigger_key: None,
+        }
+    }
+}
+
+/// In-flight provider usage request, guarded by settings dialog generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotaRequestTarget {
+    pub generation: u64,
+}
+
+/// On-demand provider usage and resets dialog state, isolated from the model catalog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsUi {
+    pub open: bool,
+    pub quota: Option<ProviderQuotaSummary>,
+    pub status: LoadState,
+    /// Set when a provider connection change may have changed usage, without polling.
+    pub quota_stale: bool,
+    pub request_generation: u64,
+    pub trigger_scope: Option<String>,
+    pub trigger_key: Option<String>,
+}
+
+impl Default for SettingsUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            quota: None,
+            status: LoadState::Idle,
+            quota_stale: false,
+            request_generation: 0,
+            trigger_scope: None,
+            trigger_key: None,
+        }
+    }
+}
+
+impl SettingsUi {
+    /// Open dialog state for deterministic scenes and focused tests.
+    pub fn scene_ready(quota: Option<ProviderQuotaSummary>) -> Self {
+        Self {
+            open: true,
+            quota,
+            status: LoadState::Ready,
+            quota_stale: false,
+            request_generation: 1,
+            trigger_scope: None,
+            trigger_key: None,
+        }
+    }
+}
+
+fn redact_copilot_secret(detail: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(secret) if !secret.is_empty() => detail.replace(secret, "[redacted]"),
+        _ => detail.to_owned(),
     }
 }
 
@@ -916,6 +1173,38 @@ pub struct AppState {
     pub pending_memory_modes: HashMap<RequestId, MemoryModeTarget>,
     /// Latest desired mode for a thread while an earlier mode request is still in flight.
     pub queued_memory_modes: HashMap<String, ThreadMemoryMode>,
+    /// On-demand MCP settings dialog state, isolated from chat resources.
+    pub mcp_settings: McpSettingsUi,
+    /// In-flight MCP list/reload reads, guarded by dialog generation.
+    pub pending_mcp_requests: HashMap<RequestId, McpRequestTarget>,
+    /// In-flight MCP server PATCH updates, one per server at a time.
+    pub pending_mcp_updates: HashMap<RequestId, McpUpdateTarget>,
+    /// Latest queued per-field update for a server whose earlier PATCH is still in flight.
+    pub queued_mcp_updates: HashMap<String, HashMap<McpUpdateField, McpQueuedUpdate>>,
+    /// Scoped PATCH failure per MCP server, cleared on the next success or dialog close.
+    pub mcp_update_errors: HashMap<String, String>,
+    /// Order of each server's latest confirmed PATCH response, used to guard stale full lists.
+    pub mcp_server_update_orders: HashMap<String, u64>,
+    /// Closed-dialog update request IDs whose late replies must be consumed and ignored.
+    pub discarded_mcp_requests: HashSet<RequestId>,
+    /// On-demand GitHub Copilot connection dialog state, isolated from chat resources.
+    pub copilot: CopilotUi,
+    /// In-flight Copilot provider auth fetch, guarded by dialog and auth request generation.
+    pub pending_copilot_auth: HashMap<RequestId, CopilotAuthTarget>,
+    /// In-flight Copilot device-flow start requests, guarded by dialog generation.
+    pub pending_copilot_start: HashMap<RequestId, CopilotStartTarget>,
+    /// In-flight Copilot device-flow polls, guarded by dialog generation and flow identity.
+    pub pending_copilot_polls: HashMap<RequestId, CopilotPollTarget>,
+    /// In-flight Copilot disconnect requests, guarded by dialog generation.
+    pub pending_copilot_disconnect: HashMap<RequestId, CopilotDisconnectTarget>,
+    /// Closed/terminal Copilot request IDs whose late replies must be consumed and ignored.
+    pub discarded_copilot_requests: HashSet<RequestId>,
+    /// On-demand provider usage and resets dialog state, isolated from the model catalog.
+    pub settings: SettingsUi,
+    /// In-flight provider usage requests, guarded by dialog generation.
+    pub pending_quota_requests: HashMap<RequestId, QuotaRequestTarget>,
+    /// Closed/superseded quota request IDs whose late replies must be consumed and ignored.
+    pub discarded_quota_requests: HashSet<RequestId>,
     /// Scoped memory inspector state.
     pub memory_inspector: MemoryInspectorUi,
     /// In-flight scoped memory snapshot reads, guarded by scope and generation.
@@ -1084,6 +1373,22 @@ impl Default for AppState {
             pending_thread_projects: HashMap::new(),
             pending_memory_modes: HashMap::new(),
             queued_memory_modes: HashMap::new(),
+            mcp_settings: McpSettingsUi::default(),
+            pending_mcp_requests: HashMap::new(),
+            pending_mcp_updates: HashMap::new(),
+            queued_mcp_updates: HashMap::new(),
+            mcp_update_errors: HashMap::new(),
+            mcp_server_update_orders: HashMap::new(),
+            discarded_mcp_requests: HashSet::new(),
+            copilot: CopilotUi::default(),
+            pending_copilot_auth: HashMap::new(),
+            pending_copilot_start: HashMap::new(),
+            pending_copilot_polls: HashMap::new(),
+            pending_copilot_disconnect: HashMap::new(),
+            discarded_copilot_requests: HashSet::new(),
+            settings: SettingsUi::default(),
+            pending_quota_requests: HashMap::new(),
+            discarded_quota_requests: HashSet::new(),
             memory_inspector: MemoryInspectorUi::default(),
             pending_memory_snapshots: HashMap::new(),
             memory_facts: MemoryFactsUi::default(),
@@ -2402,6 +2707,1244 @@ impl AppState {
         }
     }
 
+    /// True while the open MCP settings dialog has a current-generation request in flight.
+    pub fn mcp_request_in_flight(&self) -> bool {
+        self.mcp_settings.open
+            && (self
+                .pending_mcp_requests
+                .values()
+                .any(|target| target.generation == self.mcp_settings.request_generation)
+                || self.mcp_update_in_flight())
+    }
+
+    /// True while a current-generation MCP list or reload request is in flight.
+    pub fn mcp_load_in_flight(&self) -> bool {
+        self.mcp_settings.open
+            && self.pending_mcp_requests.values().any(|target| {
+                target.generation == self.mcp_settings.request_generation
+                    && matches!(target.kind, McpRequestKind::List | McpRequestKind::Reload)
+            })
+    }
+
+    /// True while a current-generation MCP server PATCH is in flight.
+    pub fn mcp_update_in_flight(&self) -> bool {
+        self.mcp_settings.open
+            && self
+                .pending_mcp_updates
+                .values()
+                .any(|target| target.generation == self.mcp_settings.request_generation)
+    }
+
+    /// True while a current-generation MCP reload POST is in flight.
+    pub fn mcp_reload_in_flight(&self) -> bool {
+        self.mcp_settings.open
+            && self.pending_mcp_requests.values().any(|target| {
+                target.generation == self.mcp_settings.request_generation
+                    && target.kind == McpRequestKind::Reload
+            })
+    }
+
+    /// Latest pending or queued intent for one server field.
+    fn mcp_latest_intent_for_field(
+        &self,
+        server: &str,
+        field: McpUpdateField,
+    ) -> Option<(McpFieldValue, u64)> {
+        if !self.mcp_settings.open {
+            return None;
+        }
+        let mut latest = None;
+        if let Some(queued) = self
+            .queued_mcp_updates
+            .get(server)
+            .and_then(|fields| fields.get(&field))
+            && let Some((_, value)) = mcp_request_field_value(&queued.request)
+        {
+            latest = Some((value, queued.order));
+        }
+        for target in self.pending_mcp_updates.values() {
+            if target.server != server
+                || target.field != field
+                || target.generation != self.mcp_settings.request_generation
+            {
+                continue;
+            }
+            if let Some((_, value)) = mcp_request_field_value(&target.request)
+                && latest.is_none_or(|(_, order)| target.order > order)
+            {
+                latest = Some((value, target.order));
+            }
+        }
+        latest
+    }
+
+    /// Effective enabled value for display, including any pending or queued change.
+    pub fn mcp_server_effective_enabled(&self, server: &McpServerStatus) -> bool {
+        match self.mcp_latest_intent_for_field(&server.name, McpUpdateField::Enabled) {
+            Some((McpFieldValue::Enabled(value), _)) => value,
+            _ => server.enabled,
+        }
+    }
+
+    /// Effective trust value for display, including any pending or queued change.
+    pub fn mcp_server_effective_trust(&self, server: &McpServerStatus) -> McpTrust {
+        match self.mcp_latest_intent_for_field(&server.name, McpUpdateField::Trust) {
+            Some((McpFieldValue::Trust(value), _)) => value,
+            _ => server.trust,
+        }
+    }
+
+    /// True while the given server field has a current-generation in-flight or queued update.
+    pub fn mcp_server_field_pending(&self, server: &str, field: McpUpdateField) -> bool {
+        if !self.mcp_settings.open {
+            return false;
+        }
+        self.queued_mcp_updates
+            .get(server)
+            .is_some_and(|fields| fields.contains_key(&field))
+            || self.pending_mcp_updates.values().any(|target| {
+                target.server == server
+                    && target.field == field
+                    && target.generation == self.mcp_settings.request_generation
+            })
+    }
+
+    /// True while any update for this server is in flight or queued.
+    pub fn mcp_server_saving(&self, server: &str) -> bool {
+        if !self.mcp_settings.open {
+            return false;
+        }
+        self.queued_mcp_updates
+            .get(server)
+            .is_some_and(|fields| !fields.is_empty())
+            || self.pending_mcp_updates.values().any(|target| {
+                target.server == server && target.generation == self.mcp_settings.request_generation
+            })
+    }
+
+    /// Latest scoped update rejection for one server, retained until success or close.
+    pub fn mcp_server_update_error(&self, server: &str) -> Option<&str> {
+        self.mcp_update_errors.get(server).map(String::as_str)
+    }
+
+    /// Opens the on-demand MCP settings dialog and requests the complete server list.
+    pub fn open_mcp_settings(
+        &mut self,
+        trigger_scope: Option<String>,
+        trigger_key: Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        if self.copilot.open {
+            let _ = self.dismiss_copilot();
+            changed = true;
+        }
+        if self.memory_inspector.open {
+            let _ = self.dismiss_memory_inspector();
+            changed = true;
+        }
+        if self.settings.open {
+            let _ = self.dismiss_settings();
+            changed = true;
+        }
+        let was_open = self.mcp_settings.open;
+        changed |= !was_open;
+        self.mcp_settings.open = true;
+        if !was_open {
+            self.queued_mcp_updates.clear();
+            self.mcp_update_errors.clear();
+            self.mcp_server_update_orders.clear();
+        }
+        if self.mcp_settings.trigger_scope != trigger_scope {
+            self.mcp_settings.trigger_scope = trigger_scope;
+            changed = true;
+        }
+        if self.mcp_settings.trigger_key != trigger_key {
+            self.mcp_settings.trigger_key = trigger_key;
+            changed = true;
+        }
+        if !self.mcp_request_in_flight() {
+            changed |= self.dispatch_mcp_servers(McpRequestKind::List);
+        }
+        changed
+    }
+
+    /// Toggles the MCP settings dialog from the top-bar entry point.
+    pub fn toggle_mcp_settings(&mut self, trigger_scope: String, trigger_key: String) -> bool {
+        if self.mcp_settings.open {
+            let _ = self.dismiss_mcp_settings();
+            true
+        } else {
+            self.open_mcp_settings(Some(trigger_scope), Some(trigger_key))
+        }
+    }
+
+    /// Closes the dialog, invalidates in-flight replies and returns the focus trigger.
+    pub fn dismiss_mcp_settings(&mut self) -> Option<(String, String)> {
+        self.mcp_settings.open = false;
+        self.mcp_settings.request_generation = self.mcp_settings.request_generation.wrapping_add(1);
+        if self.mcp_settings.status == LoadState::Loading {
+            self.mcp_settings.status = LoadState::Idle;
+        }
+        let pending_updates: Vec<RequestId> = self.pending_mcp_updates.keys().copied().collect();
+        for request_id in pending_updates {
+            if self.pending_mcp_updates.remove(&request_id).is_some() {
+                self.discarded_mcp_requests.insert(request_id);
+            }
+        }
+        self.queued_mcp_updates.clear();
+        self.mcp_update_errors.clear();
+        self.mcp_server_update_orders.clear();
+        match (
+            self.mcp_settings.trigger_scope.take(),
+            self.mcp_settings.trigger_key.take(),
+        ) {
+            (Some(scope), Some(key)) => Some((scope, key)),
+            _ => None,
+        }
+    }
+
+    /// Requests `POST /api/mcp/reload`, guarding duplicate clicks/Enter while one is in flight.
+    pub fn reload_mcp_servers(&mut self) -> bool {
+        if !self.mcp_settings.open || self.mcp_request_in_flight() {
+            return false;
+        }
+        self.dispatch_mcp_servers(McpRequestKind::Reload)
+    }
+
+    fn dispatch_mcp_servers(&mut self, kind: McpRequestKind) -> bool {
+        let generation = self.mcp_settings.request_generation.wrapping_add(1);
+        self.mcp_settings.request_generation = generation;
+        let changed = self.mcp_settings.status != LoadState::Loading;
+        self.mcp_settings.status = LoadState::Loading;
+        let result = match kind {
+            McpRequestKind::List => self.runtime.request_list_mcp_servers(),
+            McpRequestKind::Reload => self.runtime.request_reload_mcp_servers(),
+        };
+        match result {
+            Ok(request_id) => {
+                self.pending_mcp_requests
+                    .insert(request_id, McpRequestTarget { kind, generation });
+            }
+            Err(error) => {
+                self.mcp_settings.status = LoadState::Failed(BackendError::from(error));
+            }
+        }
+        changed
+    }
+
+    fn apply_mcp_reply(
+        &mut self,
+        target: McpRequestTarget,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        if !self.mcp_settings.open || target.generation != self.mcp_settings.request_generation {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::McpServers(servers)) => {
+                let changed = self.mcp_settings.servers.as_ref() != Some(&servers)
+                    || self.mcp_settings.status != LoadState::Ready;
+                self.mcp_settings.servers = Some(servers);
+                self.mcp_settings.status = LoadState::Ready;
+                self.mcp_update_errors.clear();
+                self.mcp_server_update_orders.clear();
+                self.queued_mcp_updates.clear();
+                changed
+            }
+            Ok(_) => {
+                let label = match target.kind {
+                    McpRequestKind::List => "load",
+                    McpRequestKind::Reload => "reload",
+                };
+                let error = BackendError::new(format!(
+                    "Could not {label} MCP servers: unexpected server response."
+                ));
+                let changed = self.mcp_settings.status != LoadState::Failed(error.clone());
+                self.mcp_settings.status = LoadState::Failed(error);
+                changed
+            }
+            Err(error) => {
+                let label = match target.kind {
+                    McpRequestKind::List => "load",
+                    McpRequestKind::Reload => "reload",
+                };
+                let error = BackendError::with_kind(
+                    format!("Could not {label} MCP servers: {}", error.message),
+                    error.kind,
+                    error.http_status,
+                );
+                let changed = self.mcp_settings.status != LoadState::Failed(error.clone());
+                self.mcp_settings.status = LoadState::Failed(error);
+                changed
+            }
+        }
+    }
+
+    /// Requests one explicit enabled update for an MCP server.
+    pub fn set_mcp_server_enabled(&mut self, server: &str, enabled: bool) -> bool {
+        self.request_mcp_server_update(
+            server,
+            UpdateMcpServerRequest {
+                enabled: Some(enabled),
+                trust: None,
+            },
+        )
+    }
+
+    /// Requests one explicit trust update for an MCP server.
+    pub fn set_mcp_server_trust(&mut self, server: &str, trust: McpTrust) -> bool {
+        self.request_mcp_server_update(
+            server,
+            UpdateMcpServerRequest {
+                enabled: None,
+                trust: Some(trust),
+            },
+        )
+    }
+
+    /// Requests an explicit single-field MCP server update, deduplicating identical intents and
+    /// queueing the latest newer per-field intent while an earlier PATCH for that server runs.
+    pub fn request_mcp_server_update(
+        &mut self,
+        server: &str,
+        request: UpdateMcpServerRequest,
+    ) -> bool {
+        if !self.mcp_settings.open || self.mcp_load_in_flight() {
+            return false;
+        }
+        let Some((field, desired)) = mcp_request_field_value(&request) else {
+            return false;
+        };
+        let Some(confirmed) = self
+            .mcp_settings
+            .servers
+            .as_ref()
+            .and_then(|servers| servers.iter().find(|item| item.name == server))
+            .cloned()
+        else {
+            return false;
+        };
+        let confirmed_value = match field {
+            McpUpdateField::Enabled => McpFieldValue::Enabled(confirmed.enabled),
+            McpUpdateField::Trust => McpFieldValue::Trust(confirmed.trust),
+        };
+        let effective = self
+            .mcp_latest_intent_for_field(server, field)
+            .map_or(confirmed_value, |(value, _)| value);
+        if effective == desired {
+            return false;
+        }
+        let has_pending_for_server = self.pending_mcp_updates.values().any(|target| {
+            target.server == server && target.generation == self.mcp_settings.request_generation
+        });
+        if has_pending_for_server {
+            if let Some(queued) = self
+                .queued_mcp_updates
+                .get(server)
+                .and_then(|fields| fields.get(&field))
+                && mcp_request_field_value(&queued.request).map(|(_, value)| value) == Some(desired)
+            {
+                return false;
+            }
+            let order = self.next_order();
+            self.queued_mcp_updates
+                .entry(server.to_owned())
+                .or_default()
+                .insert(field, McpQueuedUpdate { request, order });
+            true
+        } else {
+            self.dispatch_mcp_update(server.to_owned(), field, request, true)
+        }
+    }
+
+    fn dispatch_mcp_update(
+        &mut self,
+        server: String,
+        field: McpUpdateField,
+        request: UpdateMcpServerRequest,
+        clear_error: bool,
+    ) -> bool {
+        let order = self.next_order();
+        match self
+            .runtime
+            .request_update_mcp_server(&server, request.clone())
+        {
+            Ok(request_id) => {
+                self.pending_mcp_updates.insert(
+                    request_id,
+                    McpUpdateTarget {
+                        server: server.clone(),
+                        field,
+                        request,
+                        generation: self.mcp_settings.request_generation,
+                        order,
+                    },
+                );
+                let mut changed = true;
+                if clear_error {
+                    changed |= self.mcp_update_errors.remove(&server).is_some();
+                }
+                changed
+            }
+            Err(error) => {
+                let message = format!(
+                    "Could not update MCP server {server}: {}",
+                    BackendError::from(error).message
+                );
+                let changed = self.mcp_update_errors.get(&server) != Some(&message);
+                self.mcp_update_errors.insert(server, message);
+                changed
+            }
+        }
+    }
+
+    fn apply_mcp_update_reply(
+        &mut self,
+        target: McpUpdateTarget,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        if !self.mcp_settings.open || target.generation != self.mcp_settings.request_generation {
+            return false;
+        }
+        let mut changed = false;
+        match result {
+            Ok(BackendReply::McpServers(servers)) => {
+                changed |= self.merge_mcp_update_servers(&target, servers);
+                changed |= self.mcp_update_errors.remove(&target.server).is_some();
+            }
+            Ok(_) => {
+                let message = format!(
+                    "Could not update MCP server {}: unexpected server response.",
+                    target.server
+                );
+                if self.mcp_update_errors.get(&target.server) != Some(&message) {
+                    self.mcp_update_errors
+                        .insert(target.server.clone(), message);
+                    changed = true;
+                }
+            }
+            Err(error) => {
+                let message = format!(
+                    "Could not update MCP server {}: {}",
+                    target.server, error.message
+                );
+                if self.mcp_update_errors.get(&target.server) != Some(&message) {
+                    self.mcp_update_errors
+                        .insert(target.server.clone(), message);
+                    changed = true;
+                }
+            }
+        }
+        let next_queued = self
+            .queued_mcp_updates
+            .get(&target.server)
+            .and_then(|fields| {
+                fields
+                    .iter()
+                    .min_by_key(|(_, update)| update.order)
+                    .map(|(field, update)| (*field, update.clone()))
+            });
+        if let Some((field, update)) = next_queued {
+            let mut remove_server = false;
+            if let Some(fields) = self.queued_mcp_updates.get_mut(&target.server) {
+                fields.remove(&field);
+                remove_server = fields.is_empty();
+            }
+            if remove_server {
+                self.queued_mcp_updates.remove(&target.server);
+            }
+            changed |=
+                self.dispatch_mcp_update(target.server.clone(), field, update.request, false);
+        }
+        changed
+    }
+
+    fn merge_mcp_update_servers(
+        &mut self,
+        target: &McpUpdateTarget,
+        incoming: Vec<McpServerStatus>,
+    ) -> bool {
+        let order = target.order;
+        let Some(current) = self.mcp_settings.servers.as_ref() else {
+            let changed = self.mcp_settings.servers.as_ref() != Some(&incoming)
+                || self.mcp_settings.status != LoadState::Ready;
+            self.mcp_settings.servers = Some(incoming);
+            self.mcp_settings.status = LoadState::Ready;
+            self.mcp_server_update_orders
+                .insert(target.server.clone(), order);
+            return changed;
+        };
+        let incoming_names: HashSet<String> =
+            incoming.iter().map(|server| server.name.clone()).collect();
+        let mut merged = Vec::with_capacity(incoming.len());
+        for entry in incoming {
+            let name = entry.name.clone();
+            let keep_existing = if name == target.server {
+                self.mcp_server_update_orders
+                    .get(&name)
+                    .is_some_and(|&applied| applied > order)
+            } else {
+                // Another server's snapshot can be older than that server's own confirmed
+                // PATCH response, so never let it overwrite a server that already updated.
+                self.mcp_server_update_orders.contains_key(&name)
+            };
+            if keep_existing
+                && let Some(existing) = current.iter().find(|server| server.name == name)
+            {
+                merged.push(existing.clone());
+            } else {
+                merged.push(entry);
+            }
+        }
+        for existing in current {
+            if !incoming_names.contains(&existing.name)
+                && self
+                    .mcp_server_update_orders
+                    .get(&existing.name)
+                    .is_some_and(|&applied| applied > order)
+            {
+                merged.push(existing.clone());
+            }
+        }
+        let watermark = self
+            .mcp_server_update_orders
+            .get(&target.server)
+            .copied()
+            .unwrap_or(0);
+        if order > watermark {
+            self.mcp_server_update_orders
+                .insert(target.server.clone(), order);
+        }
+        let changed = self.mcp_settings.servers.as_ref() != Some(&merged)
+            || self.mcp_settings.status != LoadState::Ready;
+        self.mcp_settings.servers = Some(merged);
+        self.mcp_settings.status = LoadState::Ready;
+        changed
+    }
+
+    /// True while the open Copilot dialog has a current-generation auth request in flight.
+    pub fn copilot_auth_loading(&self) -> bool {
+        self.copilot.open
+            && self.pending_copilot_auth.values().any(|target| {
+                target.generation == self.copilot.generation && target.seq == self.copilot.auth_seq
+            })
+    }
+
+    /// True while the open Copilot dialog has a current-generation start request in flight.
+    pub fn copilot_start_in_flight(&self) -> bool {
+        self.copilot.open
+            && self
+                .pending_copilot_start
+                .values()
+                .any(|target| target.generation == self.copilot.generation)
+    }
+
+    /// True while the open Copilot dialog has a current-generation disconnect request in flight.
+    pub fn copilot_disconnect_in_flight(&self) -> bool {
+        self.copilot.open
+            && self
+                .pending_copilot_disconnect
+                .values()
+                .any(|target| target.generation == self.copilot.generation)
+    }
+
+    /// True while the active Copilot device flow has a poll in flight.
+    pub fn copilot_poll_in_flight(&self) -> bool {
+        let Some(flow) = self.copilot.flow.as_ref() else {
+            return false;
+        };
+        self.copilot.open
+            && self.pending_copilot_polls.values().any(|target| {
+                target.generation == self.copilot.generation && target.flow_id == flow.id
+            })
+    }
+
+    /// Whether the latest fetched provider auth status reports Copilot connected.
+    pub fn copilot_connected(&self) -> bool {
+        self.copilot
+            .auth
+            .as_ref()
+            .is_some_and(|status| status.connected)
+    }
+
+    /// Account label from the latest provider auth status, when available.
+    pub fn copilot_account_label(&self) -> Option<&str> {
+        self.copilot
+            .auth
+            .as_ref()
+            .and_then(|status| status.account_label.as_deref())
+    }
+
+    /// Provider-reported auth error from the latest provider auth status, when available.
+    pub fn copilot_provider_error(&self) -> Option<&str> {
+        self.copilot
+            .auth
+            .as_ref()
+            .and_then(|status| status.error.as_deref())
+            .filter(|message| !message.trim().is_empty())
+    }
+
+    fn discard_pending_copilot_requests(&mut self) {
+        let ids: Vec<RequestId> = self
+            .pending_copilot_auth
+            .keys()
+            .chain(self.pending_copilot_start.keys())
+            .chain(self.pending_copilot_polls.keys())
+            .chain(self.pending_copilot_disconnect.keys())
+            .copied()
+            .collect();
+        for request_id in ids {
+            self.pending_copilot_auth.remove(&request_id);
+            self.pending_copilot_start.remove(&request_id);
+            self.pending_copilot_polls.remove(&request_id);
+            self.pending_copilot_disconnect.remove(&request_id);
+            self.discarded_copilot_requests.insert(request_id);
+        }
+    }
+
+    fn clear_copilot_flow(&mut self) {
+        self.copilot.flow = None;
+        let polls: Vec<RequestId> = self.pending_copilot_polls.keys().copied().collect();
+        for request_id in polls {
+            self.pending_copilot_polls.remove(&request_id);
+            self.discarded_copilot_requests.insert(request_id);
+        }
+    }
+
+    fn dispatch_copilot_auth(&mut self) -> bool {
+        if !self.copilot.open {
+            return false;
+        }
+        self.copilot.auth_seq = self.copilot.auth_seq.wrapping_add(1);
+        let seq = self.copilot.auth_seq;
+        let generation = self.copilot.generation;
+        let mut changed = self.copilot.auth_status != LoadState::Loading;
+        self.copilot.auth_status = LoadState::Loading;
+        match self.runtime.request_provider_auth() {
+            Ok(request_id) => {
+                self.pending_copilot_auth
+                    .insert(request_id, CopilotAuthTarget { generation, seq });
+            }
+            Err(error) => {
+                let error = BackendError::from(error);
+                let message = format!("Could not load GitHub Copilot status: {}", error.message);
+                self.copilot.auth_status = LoadState::Failed(error);
+                changed |= self.copilot.error.as_deref() != Some(message.as_str());
+                self.copilot.error = Some(message);
+            }
+        }
+        changed
+    }
+
+    /// Opens the on-demand GitHub Copilot connection dialog and fetches provider auth truth.
+    pub fn open_copilot(
+        &mut self,
+        trigger_scope: Option<String>,
+        trigger_key: Option<String>,
+    ) -> bool {
+        let mut changed = !self.copilot.open;
+        if self.mcp_settings.open {
+            let _ = self.dismiss_mcp_settings();
+            changed = true;
+        }
+        if self.memory_inspector.open {
+            let _ = self.dismiss_memory_inspector();
+            changed = true;
+        }
+        if self.settings.open {
+            let _ = self.dismiss_settings();
+            changed = true;
+        }
+        if !self.copilot.open {
+            self.discard_pending_copilot_requests();
+            self.clear_copilot_flow();
+            self.copilot.auth = None;
+            self.copilot.auth_status = LoadState::Idle;
+            self.copilot.error = None;
+        }
+        self.copilot.open = true;
+        if self.copilot.trigger_scope != trigger_scope {
+            self.copilot.trigger_scope = trigger_scope;
+            changed = true;
+        }
+        if self.copilot.trigger_key != trigger_key {
+            self.copilot.trigger_key = trigger_key;
+            changed = true;
+        }
+        changed |= self.dispatch_copilot_auth();
+        changed
+    }
+
+    /// Toggles the Copilot connection dialog from the top-bar entry point.
+    pub fn toggle_copilot(&mut self, trigger_scope: String, trigger_key: String) -> bool {
+        if self.copilot.open {
+            let _ = self.dismiss_copilot();
+            true
+        } else {
+            self.open_copilot(Some(trigger_scope), Some(trigger_key))
+        }
+    }
+
+    /// Closes the dialog, cancels polling, clears device secrets and returns the focus trigger.
+    pub fn dismiss_copilot(&mut self) -> Option<(String, String)> {
+        self.copilot.open = false;
+        self.copilot.generation = self.copilot.generation.wrapping_add(1);
+        self.copilot.auth_seq = self.copilot.auth_seq.wrapping_add(1);
+        self.discard_pending_copilot_requests();
+        self.clear_copilot_flow();
+        self.copilot.auth = None;
+        self.copilot.auth_status = LoadState::Idle;
+        self.copilot.error = None;
+        match (
+            self.copilot.trigger_scope.take(),
+            self.copilot.trigger_key.take(),
+        ) {
+            (Some(scope), Some(key)) => Some((scope, key)),
+            _ => None,
+        }
+    }
+
+    /// Retries the provider auth fetch after a failed on-demand load.
+    pub fn retry_copilot_auth(&mut self) -> bool {
+        if !self.copilot.open || self.copilot_auth_loading() {
+            return false;
+        }
+        self.copilot.error = None;
+        self.dispatch_copilot_auth()
+    }
+
+    /// Requests `POST /api/providers/github-copilot/device/start`, guarded against duplicates.
+    pub fn start_copilot_device_flow(&mut self) -> bool {
+        if !self.copilot.open
+            || self.copilot.flow.is_some()
+            || self.copilot_start_in_flight()
+            || self.copilot_disconnect_in_flight()
+            || self.copilot.auth_status == LoadState::Loading
+        {
+            return false;
+        }
+        let Some(auth) = self.copilot.auth.as_ref() else {
+            return false;
+        };
+        if auth.connected {
+            return false;
+        }
+        let generation = self.copilot.generation;
+        let _ = self.copilot.error.take();
+        match self.runtime.request_start_copilot_device_flow() {
+            Ok(request_id) => {
+                self.pending_copilot_start
+                    .insert(request_id, CopilotStartTarget { generation });
+            }
+            Err(error) => {
+                self.copilot.error = Some(format!(
+                    "Could not start GitHub Copilot device flow: {}",
+                    BackendError::from(error).message
+                ));
+            }
+        }
+        true
+    }
+
+    fn apply_copilot_auth_reply(
+        &mut self,
+        target: CopilotAuthTarget,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        if !self.copilot.open
+            || target.generation != self.copilot.generation
+            || target.seq != self.copilot.auth_seq
+        {
+            return false;
+        }
+        let previous_connected = self.copilot_connected();
+        match result {
+            Ok(BackendReply::ProviderAuth(providers)) => {
+                if let Some(status) = providers
+                    .into_iter()
+                    .find(|status| status.provider == "github-copilot")
+                {
+                    let mut changed = self.copilot.auth.as_ref() != Some(&status)
+                        || self.copilot.auth_status != LoadState::Ready
+                        || self.copilot.error.is_some();
+                    if previous_connected != status.connected {
+                        changed |= self.note_provider_change();
+                    }
+                    self.copilot.auth = Some(status);
+                    self.copilot.auth_status = LoadState::Ready;
+                    self.copilot.error = None;
+                    changed
+                } else {
+                    let error =
+                        BackendError::new("Server did not report GitHub Copilot auth status.");
+                    let message =
+                        format!("Could not load GitHub Copilot status: {}", error.message);
+                    let changed = self.copilot.auth_status != LoadState::Failed(error.clone())
+                        || self.copilot.error.as_deref() != Some(message.as_str());
+                    self.copilot.auth_status = LoadState::Failed(error);
+                    self.copilot.error = Some(message);
+                    changed
+                }
+            }
+            Ok(_) => {
+                let error = BackendError::new("unexpected server response.");
+                let message = format!("Could not load GitHub Copilot status: {}", error.message);
+                let changed = self.copilot.auth_status != LoadState::Failed(error.clone())
+                    || self.copilot.error.as_deref() != Some(message.as_str());
+                self.copilot.auth_status = LoadState::Failed(error);
+                self.copilot.error = Some(message);
+                changed
+            }
+            Err(error) => {
+                let message = format!("Could not load GitHub Copilot status: {}", error.message);
+                let changed = self.copilot.auth_status != LoadState::Failed(error.clone())
+                    || self.copilot.error.as_deref() != Some(message.as_str());
+                self.copilot.auth_status = LoadState::Failed(error);
+                self.copilot.error = Some(message);
+                changed
+            }
+        }
+    }
+
+    fn apply_copilot_start_reply(
+        &mut self,
+        target: CopilotStartTarget,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        if !self.copilot.open
+            || target.generation != self.copilot.generation
+            || self.copilot.flow.is_some()
+        {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::CopilotDeviceFlowStarted(start)) => {
+                let now = self.runtime.now();
+                self.copilot.flow_seq = self.copilot.flow_seq.wrapping_add(1);
+                let flow_id = self.copilot.flow_seq;
+                let interval_secs = f64::from(start.interval);
+                let expires_at = now + f64::from(start.expires_in);
+                self.copilot.flow = Some(CopilotFlowUi {
+                    id: flow_id,
+                    device_code: start.device_code,
+                    user_code: start.user_code,
+                    verification_uri: start.verification_uri,
+                    interval_secs,
+                    expires_at,
+                    next_poll_at: Some(now + interval_secs),
+                    last_status: Some(CopilotDeviceFlowStatus::Pending),
+                });
+                self.copilot.error = None;
+                true
+            }
+            Ok(_) => {
+                let message =
+                    "Could not start GitHub Copilot device flow: unexpected server response.";
+                let changed = self.copilot.error.as_deref() != Some(message);
+                self.copilot.error = Some(message.to_owned());
+                changed
+            }
+            Err(error) => {
+                let message = format!(
+                    "Could not start GitHub Copilot device flow: {}",
+                    error.message
+                );
+                let changed = self.copilot.error.as_deref() != Some(message.as_str());
+                self.copilot.error = Some(message);
+                changed
+            }
+        }
+    }
+
+    fn apply_copilot_poll_reply(
+        &mut self,
+        target: CopilotPollTarget,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        if !self.copilot.open
+            || target.generation != self.copilot.generation
+            || self.copilot.flow.as_ref().map(|flow| flow.id) != Some(target.flow_id)
+        {
+            return false;
+        }
+        let secret = self
+            .copilot
+            .flow
+            .as_ref()
+            .map(|flow| flow.device_code.expose().to_owned());
+        match result {
+            Ok(BackendReply::CopilotDeviceFlowPolled(poll)) => match poll.status {
+                CopilotDeviceFlowStatus::Pending => {
+                    let now = self.runtime.now();
+                    if let Some(flow) = self.copilot.flow.as_mut() {
+                        flow.last_status = Some(CopilotDeviceFlowStatus::Pending);
+                        flow.next_poll_at = Some(now + flow.interval_secs);
+                    }
+                    true
+                }
+                CopilotDeviceFlowStatus::SlowDown => {
+                    let now = self.runtime.now();
+                    if let Some(flow) = self.copilot.flow.as_mut() {
+                        flow.interval_secs += 5.0;
+                        flow.last_status = Some(CopilotDeviceFlowStatus::SlowDown);
+                        flow.next_poll_at = Some(now + flow.interval_secs);
+                    }
+                    true
+                }
+                CopilotDeviceFlowStatus::Authorized => {
+                    let account_label = poll.account_label;
+                    self.clear_copilot_flow();
+                    self.copilot.auth = Some(ProviderAuthStatus {
+                        provider: "github-copilot".to_owned(),
+                        connected: true,
+                        account_label,
+                        expires_at: None,
+                        error: None,
+                    });
+                    self.copilot.auth_status = LoadState::Ready;
+                    self.copilot.error = None;
+                    let _ = self.dispatch_copilot_auth();
+                    let _ = self.note_provider_change();
+                    self.dispatch_resource(ResourceKind::Catalog);
+                    true
+                }
+                CopilotDeviceFlowStatus::Denied => {
+                    self.clear_copilot_flow();
+                    self.copilot.error = Some("GitHub denied the authorization.".to_owned());
+                    true
+                }
+                CopilotDeviceFlowStatus::Expired => {
+                    self.clear_copilot_flow();
+                    self.copilot.error =
+                        Some("The device code expired. Request a new code.".to_owned());
+                    true
+                }
+            },
+            Ok(_) => {
+                self.clear_copilot_flow();
+                self.copilot.error = Some(
+                    "Could not check GitHub authorization: unexpected server response.".to_owned(),
+                );
+                true
+            }
+            Err(error) => {
+                self.clear_copilot_flow();
+                let detail = redact_copilot_secret(&error.message, secret.as_deref());
+                self.copilot.error =
+                    Some(format!("Could not check GitHub authorization: {detail}"));
+                true
+            }
+        }
+    }
+
+    /// Requests `DELETE /api/providers/github-copilot/auth`, guarded against double actions.
+    pub fn disconnect_copilot(&mut self) -> bool {
+        if !self.copilot.open
+            || self.copilot.flow.is_some()
+            || self.copilot_start_in_flight()
+            || self.copilot_disconnect_in_flight()
+        {
+            return false;
+        }
+        let Some(auth) = self.copilot.auth.as_ref() else {
+            return false;
+        };
+        if !auth.connected {
+            return false;
+        }
+        let generation = self.copilot.generation;
+        let _ = self.copilot.error.take();
+        match self.runtime.request_disconnect_copilot() {
+            Ok(request_id) => {
+                self.pending_copilot_disconnect
+                    .insert(request_id, CopilotDisconnectTarget { generation });
+            }
+            Err(error) => {
+                self.copilot.error = Some(format!(
+                    "Could not disconnect GitHub Copilot: {}",
+                    BackendError::from(error).message
+                ));
+            }
+        }
+        true
+    }
+
+    fn apply_copilot_disconnect_reply(
+        &mut self,
+        target: CopilotDisconnectTarget,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        if !self.copilot.open || target.generation != self.copilot.generation {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::CopilotDisconnected) => {
+                if let Some(auth) = self.copilot.auth.as_mut() {
+                    auth.connected = false;
+                    auth.account_label = None;
+                    auth.expires_at = None;
+                    auth.error = None;
+                } else {
+                    self.copilot.auth = Some(ProviderAuthStatus {
+                        provider: "github-copilot".to_owned(),
+                        connected: false,
+                        account_label: None,
+                        expires_at: None,
+                        error: None,
+                    });
+                }
+                self.copilot.error = None;
+                let _ = self.dispatch_copilot_auth();
+                let _ = self.note_provider_change();
+                self.dispatch_resource(ResourceKind::Catalog);
+                true
+            }
+            Ok(_) => {
+                self.copilot.error = Some(
+                    "Could not disconnect GitHub Copilot: unexpected server response.".to_owned(),
+                );
+                true
+            }
+            Err(error) => {
+                self.copilot.error = Some(format!(
+                    "Could not disconnect GitHub Copilot: {}",
+                    error.message
+                ));
+                true
+            }
+        }
+    }
+
+    fn copilot_next_deadline(&self) -> Option<f64> {
+        if !self.copilot.open {
+            return None;
+        }
+        let flow = self.copilot.flow.as_ref()?;
+        let mut deadline = flow.expires_at.is_finite().then_some(flow.expires_at);
+        if !self.copilot_poll_in_flight()
+            && let Some(next) = flow.next_poll_at.filter(|value| value.is_finite())
+        {
+            deadline = Some(match deadline {
+                Some(current) => current.min(next),
+                None => next,
+            });
+        }
+        deadline
+    }
+
+    fn step_copilot(&mut self) -> bool {
+        if !self.copilot.open {
+            return false;
+        }
+        let now = self.runtime.now();
+        let Some(flow) = self.copilot.flow.as_ref() else {
+            return false;
+        };
+        if now >= flow.expires_at {
+            self.clear_copilot_flow();
+            self.copilot.error = Some("The device code expired — request a new code.".to_owned());
+            return true;
+        }
+        if self.copilot_poll_in_flight() {
+            return false;
+        }
+        let Some(next_poll_at) = flow.next_poll_at else {
+            return false;
+        };
+        if now < next_poll_at {
+            return false;
+        }
+        let device_code = flow.device_code.clone();
+        let flow_id = flow.id;
+        let generation = self.copilot.generation;
+        if let Some(flow) = self.copilot.flow.as_mut() {
+            flow.next_poll_at = None;
+        }
+        match self
+            .runtime
+            .request_poll_copilot_device_flow(device_code.expose())
+        {
+            Ok(request_id) => {
+                self.pending_copilot_polls.insert(
+                    request_id,
+                    CopilotPollTarget {
+                        generation,
+                        flow_id,
+                    },
+                );
+            }
+            Err(error) => {
+                self.clear_copilot_flow();
+                let detail = redact_copilot_secret(
+                    &BackendError::from(error).message,
+                    Some(device_code.expose()),
+                );
+                self.copilot.error =
+                    Some(format!("Could not check GitHub authorization: {detail}"));
+            }
+        }
+        true
+    }
+
+    /// True while the open settings dialog has a current-generation quota request in flight.
+    pub fn quota_request_in_flight(&self) -> bool {
+        self.settings.open
+            && self
+                .pending_quota_requests
+                .values()
+                .any(|target| target.generation == self.settings.request_generation)
+    }
+
+    /// Opens the on-demand provider usage dialog, requesting quota once.
+    ///
+    /// Other right docks are dismissed without moving focus; chat and approvals stay usable.
+    pub fn open_settings(
+        &mut self,
+        trigger_scope: Option<String>,
+        trigger_key: Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        if self.mcp_settings.open {
+            let _ = self.dismiss_mcp_settings();
+            changed = true;
+        }
+        if self.copilot.open {
+            let _ = self.dismiss_copilot();
+            changed = true;
+        }
+        if self.memory_inspector.open {
+            let _ = self.dismiss_memory_inspector();
+            changed = true;
+        }
+        let was_open = self.settings.open;
+        changed |= !was_open;
+        if !was_open {
+            self.discard_pending_quota_requests();
+            self.settings.quota = None;
+            self.settings.status = LoadState::Idle;
+            self.settings.quota_stale = false;
+        }
+        self.settings.open = true;
+        if self.settings.trigger_scope != trigger_scope {
+            self.settings.trigger_scope = trigger_scope;
+            changed = true;
+        }
+        if self.settings.trigger_key != trigger_key {
+            self.settings.trigger_key = trigger_key;
+            changed = true;
+        }
+        if !was_open {
+            changed |= self.dispatch_quota_request();
+        }
+        changed
+    }
+
+    /// Toggles the provider usage dialog from the top-bar entry point.
+    pub fn toggle_settings(&mut self, trigger_scope: String, trigger_key: String) -> bool {
+        if self.settings.open {
+            let _ = self.dismiss_settings();
+            true
+        } else {
+            self.open_settings(Some(trigger_scope), Some(trigger_key))
+        }
+    }
+
+    /// Closes the dialog, discards pending quota replies and returns the focus trigger.
+    pub fn dismiss_settings(&mut self) -> Option<(String, String)> {
+        self.settings.open = false;
+        self.settings.request_generation = self.settings.request_generation.wrapping_add(1);
+        self.discard_pending_quota_requests();
+        self.settings.quota = None;
+        self.settings.status = LoadState::Idle;
+        self.settings.quota_stale = false;
+        match (
+            self.settings.trigger_scope.take(),
+            self.settings.trigger_key.take(),
+        ) {
+            (Some(scope), Some(key)) => Some((scope, key)),
+            _ => None,
+        }
+    }
+
+    /// Explicitly refreshes provider usage, guarding duplicate clicks and single in-flight work.
+    pub fn refresh_quota(&mut self) -> bool {
+        if !self.settings.open || self.quota_request_in_flight() {
+            return false;
+        }
+        self.dispatch_quota_request()
+    }
+
+    /// Notes a provider connection change without polling; explicit Refresh loads fresh usage.
+    pub fn note_provider_change(&mut self) -> bool {
+        if !self.settings.open || self.settings.quota_stale {
+            return false;
+        }
+        self.settings.quota_stale = true;
+        true
+    }
+
+    fn discard_pending_quota_requests(&mut self) {
+        let ids: Vec<RequestId> = self.pending_quota_requests.keys().copied().collect();
+        for request_id in ids {
+            if self.pending_quota_requests.remove(&request_id).is_some() {
+                self.discarded_quota_requests.insert(request_id);
+            }
+        }
+    }
+
+    fn dispatch_quota_request(&mut self) -> bool {
+        if !self.settings.open {
+            return false;
+        }
+        let generation = self.settings.request_generation.wrapping_add(1);
+        self.settings.request_generation = generation;
+        let changed = self.settings.status != LoadState::Loading;
+        self.settings.status = LoadState::Loading;
+        match self.runtime.request_quota() {
+            Ok(request_id) => {
+                self.pending_quota_requests
+                    .insert(request_id, QuotaRequestTarget { generation });
+            }
+            Err(error) => {
+                self.settings.status = LoadState::Failed(BackendError::from(error));
+            }
+        }
+        changed
+    }
+
+    fn apply_quota_reply(
+        &mut self,
+        target: QuotaRequestTarget,
+        result: Result<BackendReply, BackendError>,
+    ) -> bool {
+        if !self.settings.open || target.generation != self.settings.request_generation {
+            return false;
+        }
+        match result {
+            Ok(BackendReply::Quota(catalog)) => {
+                let quota = catalog.quota;
+                let changed = self.settings.quota != quota
+                    || self.settings.status != LoadState::Ready
+                    || self.settings.quota_stale;
+                self.settings.quota = quota;
+                self.settings.status = LoadState::Ready;
+                self.settings.quota_stale = false;
+                changed
+            }
+            Ok(_) => {
+                let error = BackendError::new("unexpected server response.");
+                let changed = self.settings.status != LoadState::Failed(error.clone());
+                self.settings.status = LoadState::Failed(error);
+                changed
+            }
+            Err(error) => {
+                let changed = self.settings.status != LoadState::Failed(error.clone());
+                self.settings.status = LoadState::Failed(error);
+                changed
+            }
+        }
+    }
+
     /// Stable scope identity for memory queries: explicit global or a project ID.
     pub fn memory_scope_key(&self) -> String {
         match &self.selected_project_id {
@@ -2447,6 +3990,18 @@ impl AppState {
         trigger_key: Option<String>,
     ) -> bool {
         let mut changed = !self.memory_inspector.open;
+        if self.mcp_settings.open {
+            let _ = self.dismiss_mcp_settings();
+            changed = true;
+        }
+        if self.copilot.open {
+            let _ = self.dismiss_copilot();
+            changed = true;
+        }
+        if self.settings.open {
+            let _ = self.dismiss_settings();
+            changed = true;
+        }
         self.memory_inspector.open = true;
         if self.memory_inspector.trigger_scope != trigger_scope {
             self.memory_inspector.trigger_scope = trigger_scope;
@@ -4341,6 +5896,21 @@ impl AppState {
         }
         match message.payload {
             BackendPayload::Reply(result) => {
+                if self.discarded_mcp_requests.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return false;
+                }
+                if self.discarded_copilot_requests.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return false;
+                }
+                if self.discarded_quota_requests.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return false;
+                }
                 if self.active_sends.contains_key(&request_id) {
                     return self.apply_send_reply(request_id, result);
                 }
@@ -4387,6 +5957,41 @@ impl AppState {
                     self.runtime.take_request(request_id);
                     self.runtime.record_applied();
                     return self.apply_memory_mode_reply(request_id, result);
+                }
+                if let Some(target) = self.pending_mcp_updates.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_mcp_update_reply(target, result);
+                }
+                if let Some(target) = self.pending_mcp_requests.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_mcp_reply(target, result);
+                }
+                if let Some(target) = self.pending_copilot_auth.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_copilot_auth_reply(target, result);
+                }
+                if let Some(target) = self.pending_copilot_start.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_copilot_start_reply(target, result);
+                }
+                if let Some(target) = self.pending_copilot_polls.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_copilot_poll_reply(target, result);
+                }
+                if let Some(target) = self.pending_copilot_disconnect.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_copilot_disconnect_reply(target, result);
+                }
+                if let Some(target) = self.pending_quota_requests.remove(&request_id) {
+                    self.runtime.take_request(request_id);
+                    self.runtime.record_applied();
+                    return self.apply_quota_reply(target, result);
                 }
                 if let Some(target) = self.pending_memory_snapshots.remove(&request_id) {
                     self.runtime.take_request(request_id);
@@ -4599,6 +6204,12 @@ impl AppState {
                     | Ok(BackendReply::ThreadUpdated(_))
                     | Ok(BackendReply::ThreadMemoryModeUpdated(_))
                     | Ok(BackendReply::ThreadDeleted { .. })
+                    | Ok(BackendReply::McpServers(_))
+                    | Ok(BackendReply::Quota(_))
+                    | Ok(BackendReply::ProviderAuth(_))
+                    | Ok(BackendReply::CopilotDeviceFlowStarted(_))
+                    | Ok(BackendReply::CopilotDeviceFlowPolled(_))
+                    | Ok(BackendReply::CopilotDisconnected)
                     | Ok(BackendReply::MemorySnapshot(_))
                     | Ok(BackendReply::ProjectCreated(_))
                     | Ok(BackendReply::ProjectUpdated(_))
@@ -9045,6 +10656,32 @@ impl AppState {
         self.pending_memory_modes.clear();
         self.queued_memory_modes.clear();
         self.memory_mode_errors.clear();
+        self.pending_mcp_requests.clear();
+        self.pending_mcp_updates.clear();
+        self.queued_mcp_updates.clear();
+        self.mcp_update_errors.clear();
+        self.mcp_server_update_orders.clear();
+        self.discarded_mcp_requests.clear();
+        self.mcp_settings.servers = None;
+        self.mcp_settings.status = LoadState::Idle;
+        self.mcp_settings.request_generation = self.mcp_settings.request_generation.wrapping_add(1);
+        self.pending_copilot_auth.clear();
+        self.pending_copilot_start.clear();
+        self.pending_copilot_polls.clear();
+        self.pending_copilot_disconnect.clear();
+        self.discarded_copilot_requests.clear();
+        self.copilot.flow = None;
+        self.copilot.auth = None;
+        self.copilot.auth_status = LoadState::Idle;
+        self.copilot.error = None;
+        self.copilot.generation = self.copilot.generation.wrapping_add(1);
+        self.copilot.auth_seq = self.copilot.auth_seq.wrapping_add(1);
+        self.pending_quota_requests.clear();
+        self.discarded_quota_requests.clear();
+        self.settings.quota = None;
+        self.settings.status = LoadState::Idle;
+        self.settings.quota_stale = false;
+        self.settings.request_generation = self.settings.request_generation.wrapping_add(1);
         self.pending_memory_snapshots.clear();
         self.pending_profile_updates.clear();
         self.pending_fact_creates.clear();
@@ -9189,6 +10826,15 @@ impl AppState {
         if self.memory_inspector.open {
             let _ = self.dispatch_memory_snapshot(false);
         }
+        if self.mcp_settings.open {
+            let _ = self.dispatch_mcp_servers(McpRequestKind::List);
+        }
+        if self.copilot.open {
+            let _ = self.dispatch_copilot_auth();
+        }
+        if self.settings.open {
+            let _ = self.dispatch_quota_request();
+        }
         let _ = changed;
         Ok(generation)
     }
@@ -9313,6 +10959,9 @@ fn workspace_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let kit = AnvilKit::kit(state.dark);
     let (window_width, _) = cx.window_size();
     let drawer_width = if window_width < 900.0 { 216.0 } else { 304.0 };
+    let mcp_width = if window_width < 900.0 { 248.0 } else { 360.0 };
+    let copilot_width = if window_width < 900.0 { 248.0 } else { 360.0 };
+    let settings_width = if window_width < 900.0 { 248.0 } else { 360.0 };
     let main = crate::views::timeline::view(state, cx)
         .grow(1.0)
         .shrink()
@@ -9331,7 +10980,17 @@ fn workspace_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .child(workspace);
-    if let Some(drawer) = crate::views::memory::view(state, &kit, &tokens, drawer_width) {
+    if let Some(dialog) = crate::views::dialogs::mcp::view(state, &kit, &tokens, mcp_width) {
+        body = body.child(dialog);
+    } else if let Some(dialog) =
+        crate::views::dialogs::copilot::view(state, &kit, &tokens, copilot_width)
+    {
+        body = body.child(dialog);
+    } else if let Some(dialog) =
+        crate::views::dialogs::settings::view(state, &kit, &tokens, settings_width)
+    {
+        body = body.child(dialog);
+    } else if let Some(drawer) = crate::views::memory::view(state, &kit, &tokens, drawer_width) {
         body = body.child(drawer);
     }
     col()
@@ -9340,7 +10999,7 @@ fn workspace_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .min_h(0.0)
         .min_w(0.0)
-        .child(crate::views::topbar::view(state))
+        .child(crate::views::topbar::view(state, window_width))
         .child(body)
 }
 
@@ -9553,6 +11212,9 @@ pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     if state.run_due_work(now) {
         changed = true;
     }
+    if state.step_copilot() {
+        changed = true;
+    }
     if state.turn_state.step() {
         changed = true;
         state.sync_turn_thread_flags();
@@ -9577,6 +11239,10 @@ pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         (Some(runtime), Some(turn)) => Some(if runtime <= turn { runtime } else { turn }),
         (runtime, turn) => runtime.or(turn),
     };
+    let due_at = match (due_at, state.copilot_next_deadline()) {
+        (Some(current), Some(copilot)) => Some(if current <= copilot { current } else { copilot }),
+        (current, copilot) => current.or(copilot),
+    };
     if let Some(due_at) = due_at {
         let delay = (due_at - now).max(0.0);
         tx.wake_at(t + delay);
@@ -9595,6 +11261,15 @@ pub fn handle_key(state: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> boo
         return true;
     }
     if crate::views::memory::handle_memory_escape(state, ev, tx) {
+        return true;
+    }
+    if crate::views::dialogs::mcp::handle_mcp_escape(state, ev, tx) {
+        return true;
+    }
+    if crate::views::dialogs::copilot::handle_copilot_escape(state, ev, tx) {
+        return true;
+    }
+    if crate::views::dialogs::settings::handle_settings_escape(state, ev, tx) {
         return true;
     }
     if crate::views::topbar::handle_app_key(state, ev, tx) {

@@ -3,6 +3,7 @@ pub mod artifacts;
 pub mod attachments;
 pub mod charts;
 pub mod composer;
+pub mod dialogs;
 pub mod facts;
 pub mod markdown;
 pub mod memory;

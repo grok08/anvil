@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use anvil_client::protocol::api::AttachmentRecord;
 use anvil_client::protocol::api::{
-    CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
-    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, MemoryInspectorSnapshot,
-    ModelCatalog, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
-    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
+    CopilotDeviceFlowPoll, CopilotDeviceFlowStart, CreateMemoryFeedbackRequest,
+    CreateProjectRequest, CreateTemporalFactRequest, CreateThreadRequest, ForkThreadRequest,
+    InterruptTurnRequest, McpServerStatus, MemoryInspectorSnapshot, ModelCatalog,
+    ProviderAuthStatus, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
+    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateMcpServerRequest, UpdateProjectRequest,
     UpdateTemporalFactRequest, UpdateThreadMemoryModeRequest, UpdateThreadRequest,
     UpdateUserProfileRequest,
 };
@@ -147,6 +148,62 @@ impl Read for CancellableStream {
 pub type ConnectionGen = u64;
 pub type RequestId = u64;
 pub type StreamSeq = u64;
+
+/// GitHub Copilot device-flow code. The raw value is a credential: it is only exposed to the
+/// client poll request and is always redacted from Debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CopilotDeviceCode(String);
+
+impl CopilotDeviceCode {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for CopilotDeviceCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CopilotDeviceCode([redacted])")
+    }
+}
+
+/// Worker reply for a started device flow with a redacted device code in Debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CopilotDeviceFlowStartReply {
+    pub device_code: CopilotDeviceCode,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u32,
+    pub interval: u32,
+}
+
+impl fmt::Debug for CopilotDeviceFlowStartReply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CopilotDeviceFlowStartReply")
+            .field("device_code", &"[redacted]")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
+impl From<CopilotDeviceFlowStart> for CopilotDeviceFlowStartReply {
+    fn from(start: CopilotDeviceFlowStart) -> Self {
+        Self {
+            device_code: CopilotDeviceCode::new(start.device_code),
+            user_code: start.user_code,
+            verification_uri: start.verification_uri,
+            expires_in: start.expires_in,
+            interval: start.interval,
+        }
+    }
+}
 
 /// Monotonic wall clock in seconds.
 pub trait Clock: Send + Sync + fmt::Debug {
@@ -328,6 +385,13 @@ pub trait Transport: Send + Sync + fmt::Debug {
         })
     }
 
+    fn catalog_with_quota(&self) -> Result<ModelCatalog, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
     fn list_projects(&self) -> Result<Vec<Project>, ClientError> {
         Err(ClientError::InvalidRequest {
             parameter: "transport",
@@ -354,6 +418,62 @@ pub trait Transport: Send + Sync + fmt::Debug {
     }
 
     fn delete_project(&self, _project_id: &str) -> Result<(), ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn list_mcp_servers(&self) -> Result<Vec<McpServerStatus>, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn reload_mcp_servers(&self) -> Result<Vec<McpServerStatus>, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn update_mcp_server(
+        &self,
+        _name: &str,
+        _request: &UpdateMcpServerRequest,
+    ) -> Result<Vec<McpServerStatus>, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn provider_auth(&self) -> Result<Vec<ProviderAuthStatus>, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn start_copilot_device_flow(&self) -> Result<CopilotDeviceFlowStart, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn poll_copilot_device_flow(
+        &self,
+        _device_code: &str,
+    ) -> Result<CopilotDeviceFlowPoll, ClientError> {
+        Err(ClientError::InvalidRequest {
+            parameter: "transport",
+            reason: "unsupported in transport",
+        })
+    }
+
+    fn disconnect_copilot(&self) -> Result<(), ClientError> {
         Err(ClientError::InvalidRequest {
             parameter: "transport",
             reason: "unsupported in transport",
@@ -598,6 +718,10 @@ impl Transport for HttpTransport {
         self.client.catalog()
     }
 
+    fn catalog_with_quota(&self) -> Result<ModelCatalog, ClientError> {
+        self.client.catalog_with_quota()
+    }
+
     fn list_projects(&self) -> Result<Vec<Project>, ClientError> {
         self.client.list_projects()
     }
@@ -616,6 +740,41 @@ impl Transport for HttpTransport {
 
     fn delete_project(&self, project_id: &str) -> Result<(), ClientError> {
         self.client.delete_project(project_id)
+    }
+
+    fn list_mcp_servers(&self) -> Result<Vec<McpServerStatus>, ClientError> {
+        self.client.list_mcp_servers()
+    }
+
+    fn reload_mcp_servers(&self) -> Result<Vec<McpServerStatus>, ClientError> {
+        self.client.reload_mcp_servers()
+    }
+
+    fn update_mcp_server(
+        &self,
+        name: &str,
+        request: &UpdateMcpServerRequest,
+    ) -> Result<Vec<McpServerStatus>, ClientError> {
+        self.client.update_mcp_server(name, request)
+    }
+
+    fn provider_auth(&self) -> Result<Vec<ProviderAuthStatus>, ClientError> {
+        self.client.provider_auth()
+    }
+
+    fn start_copilot_device_flow(&self) -> Result<CopilotDeviceFlowStart, ClientError> {
+        self.client.start_copilot_device_flow()
+    }
+
+    fn poll_copilot_device_flow(
+        &self,
+        device_code: &str,
+    ) -> Result<CopilotDeviceFlowPoll, ClientError> {
+        self.client.poll_copilot_device_flow(device_code)
+    }
+
+    fn disconnect_copilot(&self) -> Result<(), ClientError> {
+        self.client.disconnect_copilot()
     }
 
     fn list_threads(&self) -> Result<Vec<ThreadSummary>, ClientError> {
@@ -772,12 +931,18 @@ impl Transport for HttpTransport {
 pub enum BackendReply {
     Health(Health),
     Catalog(ModelCatalog),
+    Quota(ModelCatalog),
     Projects(Vec<Project>),
     ProjectCreated(Project),
     ProjectUpdated(Project),
     ProjectDeleted {
         project_id: String,
     },
+    McpServers(Vec<McpServerStatus>),
+    ProviderAuth(Vec<ProviderAuthStatus>),
+    CopilotDeviceFlowStarted(CopilotDeviceFlowStartReply),
+    CopilotDeviceFlowPolled(CopilotDeviceFlowPoll),
+    CopilotDisconnected,
     Threads(Vec<ThreadSummary>),
     ThreadSnapshot(ThreadSnapshot),
     ThreadCreated(ThreadSummary),
@@ -1004,6 +1169,10 @@ pub enum Command {
         generation: ConnectionGen,
         request_id: RequestId,
     },
+    Quota {
+        generation: ConnectionGen,
+        request_id: RequestId,
+    },
     Projects {
         generation: ConnectionGen,
         request_id: RequestId,
@@ -1023,6 +1192,37 @@ pub enum Command {
         generation: ConnectionGen,
         request_id: RequestId,
         project_id: String,
+    },
+    ListMcpServers {
+        generation: ConnectionGen,
+        request_id: RequestId,
+    },
+    ReloadMcpServers {
+        generation: ConnectionGen,
+        request_id: RequestId,
+    },
+    UpdateMcpServer {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        name: String,
+        request: UpdateMcpServerRequest,
+    },
+    ProviderAuth {
+        generation: ConnectionGen,
+        request_id: RequestId,
+    },
+    StartCopilotDeviceFlow {
+        generation: ConnectionGen,
+        request_id: RequestId,
+    },
+    PollCopilotDeviceFlow {
+        generation: ConnectionGen,
+        request_id: RequestId,
+        device_code: CopilotDeviceCode,
+    },
+    DisconnectCopilot {
+        generation: ConnectionGen,
+        request_id: RequestId,
     },
     Threads {
         generation: ConnectionGen,
@@ -1193,10 +1393,18 @@ impl Command {
         match self {
             Self::Health { generation, .. }
             | Self::Catalog { generation, .. }
+            | Self::Quota { generation, .. }
             | Self::Projects { generation, .. }
             | Self::CreateProject { generation, .. }
             | Self::UpdateProject { generation, .. }
             | Self::DeleteProject { generation, .. }
+            | Self::ListMcpServers { generation, .. }
+            | Self::ReloadMcpServers { generation, .. }
+            | Self::UpdateMcpServer { generation, .. }
+            | Self::ProviderAuth { generation, .. }
+            | Self::StartCopilotDeviceFlow { generation, .. }
+            | Self::PollCopilotDeviceFlow { generation, .. }
+            | Self::DisconnectCopilot { generation, .. }
             | Self::Threads { generation, .. }
             | Self::ThreadSnapshot { generation, .. }
             | Self::CreateThread { generation, .. }
@@ -1227,10 +1435,18 @@ impl Command {
         match self {
             Self::Health { request_id, .. }
             | Self::Catalog { request_id, .. }
+            | Self::Quota { request_id, .. }
             | Self::Projects { request_id, .. }
             | Self::CreateProject { request_id, .. }
             | Self::UpdateProject { request_id, .. }
             | Self::DeleteProject { request_id, .. }
+            | Self::ListMcpServers { request_id, .. }
+            | Self::ReloadMcpServers { request_id, .. }
+            | Self::UpdateMcpServer { request_id, .. }
+            | Self::ProviderAuth { request_id, .. }
+            | Self::StartCopilotDeviceFlow { request_id, .. }
+            | Self::PollCopilotDeviceFlow { request_id, .. }
+            | Self::DisconnectCopilot { request_id, .. }
             | Self::Threads { request_id, .. }
             | Self::ThreadSnapshot { request_id, .. }
             | Self::CreateThread { request_id, .. }
@@ -1268,6 +1484,10 @@ impl Command {
                 .catalog()
                 .map(BackendReply::Catalog)
                 .map_err(BackendError::from),
+            Self::Quota { .. } => transport
+                .catalog_with_quota()
+                .map(BackendReply::Quota)
+                .map_err(BackendError::from),
             Self::Projects { .. } => transport
                 .list_projects()
                 .map(BackendReply::Projects)
@@ -1289,6 +1509,35 @@ impl Command {
                 .map(|()| BackendReply::ProjectDeleted {
                     project_id: project_id.clone(),
                 })
+                .map_err(BackendError::from),
+            Self::ListMcpServers { .. } => transport
+                .list_mcp_servers()
+                .map(BackendReply::McpServers)
+                .map_err(BackendError::from),
+            Self::ReloadMcpServers { .. } => transport
+                .reload_mcp_servers()
+                .map(BackendReply::McpServers)
+                .map_err(BackendError::from),
+            Self::UpdateMcpServer { name, request, .. } => transport
+                .update_mcp_server(name, request)
+                .map(BackendReply::McpServers)
+                .map_err(BackendError::from),
+            Self::ProviderAuth { .. } => transport
+                .provider_auth()
+                .map(BackendReply::ProviderAuth)
+                .map_err(BackendError::from),
+            Self::StartCopilotDeviceFlow { .. } => transport
+                .start_copilot_device_flow()
+                .map(CopilotDeviceFlowStartReply::from)
+                .map(BackendReply::CopilotDeviceFlowStarted)
+                .map_err(BackendError::from),
+            Self::PollCopilotDeviceFlow { device_code, .. } => transport
+                .poll_copilot_device_flow(device_code.expose())
+                .map(BackendReply::CopilotDeviceFlowPolled)
+                .map_err(BackendError::from),
+            Self::DisconnectCopilot { .. } => transport
+                .disconnect_copilot()
+                .map(|()| BackendReply::CopilotDisconnected)
                 .map_err(BackendError::from),
             Self::Threads { .. } => transport
                 .list_threads()
@@ -1686,6 +1935,8 @@ fn worker_loop(
                 | Command::CreateProject { .. }
                 | Command::UpdateProject { .. }
                 | Command::DeleteProject { .. }
+                | Command::UpdateMcpServer { .. }
+                | Command::DisconnectCopilot { .. }
                 | Command::OpenTurn { .. }
                 | Command::OpenSteer { .. }
                 | Command::RevertThread { .. }
@@ -2357,6 +2608,13 @@ impl RuntimeState {
         })
     }
 
+    pub fn request_quota(&mut self) -> Result<RequestId, RuntimeError> {
+        self.request_with(|generation, request_id| Command::Quota {
+            generation,
+            request_id,
+        })
+    }
+
     pub fn request_projects(&mut self) -> Result<RequestId, RuntimeError> {
         self.request_with(|generation, request_id| Command::Projects {
             generation,
@@ -2395,6 +2653,69 @@ impl RuntimeState {
             generation,
             request_id,
             project_id,
+        })
+    }
+
+    pub fn request_list_mcp_servers(&mut self) -> Result<RequestId, RuntimeError> {
+        self.request_with(|generation, request_id| Command::ListMcpServers {
+            generation,
+            request_id,
+        })
+    }
+
+    pub fn request_reload_mcp_servers(&mut self) -> Result<RequestId, RuntimeError> {
+        self.request_with(|generation, request_id| Command::ReloadMcpServers {
+            generation,
+            request_id,
+        })
+    }
+
+    pub fn request_update_mcp_server(
+        &mut self,
+        name: &str,
+        request: UpdateMcpServerRequest,
+    ) -> Result<RequestId, RuntimeError> {
+        let name = name.to_owned();
+        self.request_with(move |generation, request_id| Command::UpdateMcpServer {
+            generation,
+            request_id,
+            name,
+            request,
+        })
+    }
+
+    pub fn request_provider_auth(&mut self) -> Result<RequestId, RuntimeError> {
+        self.request_with(|generation, request_id| Command::ProviderAuth {
+            generation,
+            request_id,
+        })
+    }
+
+    pub fn request_start_copilot_device_flow(&mut self) -> Result<RequestId, RuntimeError> {
+        self.request_with(|generation, request_id| Command::StartCopilotDeviceFlow {
+            generation,
+            request_id,
+        })
+    }
+
+    pub fn request_poll_copilot_device_flow(
+        &mut self,
+        device_code: &str,
+    ) -> Result<RequestId, RuntimeError> {
+        let device_code = CopilotDeviceCode::new(device_code);
+        self.request_with(
+            move |generation, request_id| Command::PollCopilotDeviceFlow {
+                generation,
+                request_id,
+                device_code,
+            },
+        )
+    }
+
+    pub fn request_disconnect_copilot(&mut self) -> Result<RequestId, RuntimeError> {
+        self.request_with(|generation, request_id| Command::DisconnectCopilot {
+            generation,
+            request_id,
         })
     }
 

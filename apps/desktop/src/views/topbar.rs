@@ -17,6 +17,9 @@ pub const MEMORY_MODE_NOTE_KEY: &str = "memory-mode-note";
 pub const MEMORY_MODE_STATUS_KEY: &str = "memory-mode-status";
 pub const MEMORY_MODE_ERROR_KEY: &str = "memory-mode-error";
 pub const MEMORY_INSPECTOR_TRIGGER_KEY: &str = "memory-inspector-trigger";
+pub const MCP_SETTINGS_TRIGGER_KEY: &str = "mcp-settings-trigger";
+pub const COPILOT_TRIGGER_KEY: &str = "copilot-trigger";
+pub const SETTINGS_TRIGGER_KEY: &str = "settings-trigger";
 
 pub fn memory_mode_option_key(mode: ThreadMemoryMode) -> String {
     let wire = match mode {
@@ -50,6 +53,51 @@ const MEMORY_MODE_ORDER: [ThreadMemoryMode; 3] = [
     ThreadMemoryMode::ReadOnly,
     ThreadMemoryMode::Incognito,
 ];
+
+/// Top-bar spacing switches to a tighter single-row style below 600 px so
+/// every trigger stays reachable inside narrow windows without hiding controls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TopbarLayout {
+    compact: bool,
+}
+
+impl TopbarLayout {
+    const COMPACT_BREAKPOINT: f32 = 600.0;
+
+    fn for_width(window_width: f32) -> Self {
+        Self {
+            compact: window_width < Self::COMPACT_BREAKPOINT,
+        }
+    }
+
+    fn root_px(self) -> f32 {
+        if self.compact { 4.0 } else { 12.0 }
+    }
+
+    fn root_py(self) -> f32 {
+        if self.compact { 4.0 } else { 8.0 }
+    }
+
+    fn header_gap(self) -> f32 {
+        if self.compact { 4.0 } else { 8.0 }
+    }
+
+    fn trigger_px(self) -> f32 {
+        if self.compact { 4.0 } else { 10.0 }
+    }
+
+    fn trigger_py(self) -> f32 {
+        if self.compact { 4.0 } else { 6.0 }
+    }
+
+    fn badge_px(self) -> f32 {
+        if self.compact { 4.0 } else { 8.0 }
+    }
+
+    fn badge_py(self) -> f32 {
+        if self.compact { 2.0 } else { 4.0 }
+    }
+}
 /// Formatted display title and raw provider hint derived from a wire model ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelLabel {
@@ -213,7 +261,7 @@ fn option_badge(label: &str, color: rune::Color, fill: rune::Color, kit: &Kit) -
         .child(text(label).font(kit.ty.caption()).color(color))
 }
 
-fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: TopbarLayout) -> El {
     let request_id = state.selected_model_request_id();
     let formatted = format_model_label(&request_id);
     let title = formatted.title;
@@ -256,8 +304,8 @@ fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
     .grow(1.0)
     .shrink()
     .items_center()
-    .px(10.0)
-    .py(6.0)
+    .px(layout.trigger_px())
+    .py(layout.trigger_py())
     .fill(if state.model_picker_open {
         tokens.accent
     } else {
@@ -301,7 +349,12 @@ fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
     trigger
 }
 
-fn memory_mode_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+fn memory_mode_trigger(
+    state: &AppState,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+    layout: TopbarLayout,
+) -> El {
     let mode = state.active_memory_mode();
     let label = memory_mode_label(mode);
     let pending = state.memory_mode_pending_for_selected();
@@ -336,8 +389,8 @@ fn memory_mode_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El 
         .press_on_return()
         .focus_ring(2.0, 2.0, kit.c.border_focus)
         .shrink_by(0.0)
-        .px(10.0)
-        .py(6.0)
+        .px(layout.trigger_px())
+        .py(layout.trigger_py())
         .radius(kit.radius.md)
         .fill(fill)
         .border(1.0, kit.c.border_strong)
@@ -352,7 +405,12 @@ fn memory_mode_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El 
         )
 }
 
-fn memory_inspector_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+fn memory_inspector_trigger(
+    state: &AppState,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+    layout: TopbarLayout,
+) -> El {
     let count = state.active_memory_count_for_current_scope();
     let open = state.memory_inspector.open;
     let (visible, accessible) = match count {
@@ -375,8 +433,8 @@ fn memory_inspector_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -
         .press_on_return()
         .focus_ring(2.0, 2.0, kit.c.border_focus)
         .shrink_by(0.0)
-        .px(10.0)
-        .py(6.0)
+        .px(layout.trigger_px())
+        .py(layout.trigger_py())
         .radius(kit.radius.md)
         .fill(if open {
             tokens.accent
@@ -551,7 +609,168 @@ fn memory_mode_panel(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         )
 }
 
-fn connection_badge(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+fn mcp_settings_trigger(
+    state: &AppState,
+    kit: &Kit,
+    tokens: &AnvilTokens,
+    layout: TopbarLayout,
+) -> El {
+    let open = state.mcp_settings.open;
+    let state_label = if open { "open" } else { "closed" };
+    let count = state.mcp_settings.servers.as_ref().map(|servers| {
+        let connected = servers.iter().filter(|server| server.connected).count();
+        format!("{connected} of {} connected", servers.len())
+    });
+    let accessible = match &count {
+        Some(count) => format!("Open MCP servers settings: {count}"),
+        None => "Open MCP servers settings".to_owned(),
+    };
+    let description = match &count {
+        Some(_) => format!("{accessible}; settings {state_label}"),
+        None => format!("View MCP server status and reload configuration; settings {state_label}"),
+    };
+    el().key(MCP_SETTINGS_TRIGGER_KEY)
+        .role("button")
+        .label(accessible)
+        .description(description)
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .shrink_by(0.0)
+        .px(layout.trigger_px())
+        .py(layout.trigger_py())
+        .radius(kit.radius.md)
+        .fill(if open {
+            tokens.accent
+        } else {
+            kit.c.bg_button_neutral
+        })
+        .border(1.0, kit.c.border_strong)
+        .expanded(open)
+        .on_press(|state: &mut AppState, tx: &mut Tx| {
+            let ring = tx.by_keys();
+            if state.mcp_settings.open {
+                if let Some((scope, key)) = state.dismiss_mcp_settings() {
+                    tx.focus_in(scope, key, ring);
+                }
+            } else {
+                state.open_mcp_settings(
+                    Some("topbar".to_owned()),
+                    Some(MCP_SETTINGS_TRIGGER_KEY.to_owned()),
+                );
+            }
+        })
+        .child(
+            text("MCP")
+                .key("mcp-settings-trigger-label")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+}
+
+fn copilot_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: TopbarLayout) -> El {
+    let open = state.copilot.open;
+    let connection_state = if state.copilot_connected() {
+        "connected"
+    } else if state.copilot.flow.is_some() {
+        "device flow in progress"
+    } else {
+        "not connected"
+    };
+    let accessible = format!("GitHub Copilot connection settings: {connection_state}");
+    let dialog_state = if open { "open" } else { "closed" };
+    el().key(COPILOT_TRIGGER_KEY)
+        .role("button")
+        .label(accessible)
+        .description(format!(
+            "Open GitHub Copilot connection settings; dialog {dialog_state}"
+        ))
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .shrink_by(0.0)
+        .px(layout.trigger_px())
+        .py(layout.trigger_py())
+        .radius(kit.radius.md)
+        .fill(if open {
+            tokens.accent
+        } else {
+            kit.c.bg_button_neutral
+        })
+        .border(1.0, kit.c.border_strong)
+        .expanded(open)
+        .on_press(|state: &mut AppState, tx: &mut Tx| {
+            let ring = tx.by_keys();
+            if state.copilot.open {
+                if let Some((scope, key)) = state.dismiss_copilot() {
+                    tx.focus_in(scope, key, ring);
+                }
+            } else {
+                state.open_copilot(
+                    Some("topbar".to_owned()),
+                    Some(COPILOT_TRIGGER_KEY.to_owned()),
+                );
+            }
+        })
+        .child(
+            text("Copilot")
+                .key("copilot-trigger-label")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+}
+
+fn settings_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: TopbarLayout) -> El {
+    let open = state.settings.open;
+    let state_label = if open { "open" } else { "closed" };
+    el().key(SETTINGS_TRIGGER_KEY)
+        .role("button")
+        .label(format!("Provider usage and settings: {state_label}"))
+        .description(format!(
+            "Open provider usage, quotas, limits and reset times; dialog {state_label}"
+        ))
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .shrink_by(0.0)
+        .px(layout.trigger_px())
+        .py(layout.trigger_py())
+        .radius(kit.radius.md)
+        .fill(if open {
+            tokens.accent
+        } else {
+            kit.c.bg_button_neutral
+        })
+        .border(1.0, kit.c.border_strong)
+        .expanded(open)
+        .on_press(|state: &mut AppState, tx: &mut Tx| {
+            let ring = tx.by_keys();
+            if state.settings.open {
+                if let Some((scope, key)) = state.dismiss_settings() {
+                    tx.focus_in(scope, key, ring);
+                }
+            } else {
+                state.open_settings(
+                    Some("topbar".to_owned()),
+                    Some(SETTINGS_TRIGGER_KEY.to_owned()),
+                );
+            }
+        })
+        .child(
+            text("Usage")
+                .key("settings-trigger-label")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+}
+
+fn connection_badge(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: TopbarLayout) -> El {
     let (short, full, color) = match &state.connection_status {
         ConnectionStatus::Disconnected => (
             "Not connected",
@@ -579,15 +798,15 @@ fn connection_badge(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .role("status")
         .label(full)
         .shrink_by(0.0)
-        .px(8.0)
-        .py(4.0)
+        .px(layout.badge_px())
+        .py(layout.badge_py())
         .radius(kit.radius.md)
         .fill(tokens.surface_sunken)
         .border(1.0, kit.c.border_base)
         .child(text(short).font(kit.ty.caption()).color(color).truncate())
 }
 
-fn theme_toggle(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
+fn theme_toggle(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: TopbarLayout) -> El {
     let toggle_label = if state.dark {
         "Theme: Dark"
     } else {
@@ -602,8 +821,8 @@ fn theme_toggle(state: &AppState, kit: &Kit, tokens: &AnvilTokens) -> El {
         .press_on_return()
         .focus_ring(2.0, 2.0, kit.c.border_focus)
         .shrink_by(0.0)
-        .px(10.0)
-        .py(6.0)
+        .px(layout.trigger_px())
+        .py(layout.trigger_py())
         .radius(kit.radius.md)
         .fill(kit.c.bg_button_neutral)
         .border(1.0, kit.c.border_strong)
@@ -1021,21 +1240,25 @@ pub fn handle_app_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
 /// Workspace top bar with the selected model trigger, connection badge, theme toggle and the
 /// searchable grouped model picker when open.
-pub fn view(state: &AppState) -> El {
+pub fn view(state: &AppState, window_width: f32) -> El {
     let tokens = AnvilKit::tokens(state.dark);
     let kit = AnvilKit::kit(state.dark);
+    let layout = TopbarLayout::for_width(window_width);
 
     let header = row()
         .key("topbar-header")
         .w_full()
         .min_w(0.0)
         .items_center()
-        .gap(8.0)
-        .child(model_trigger(state, &kit, &tokens))
-        .child(memory_inspector_trigger(state, &kit, &tokens))
-        .child(memory_mode_trigger(state, &kit, &tokens))
-        .child(connection_badge(state, &kit, &tokens))
-        .child(theme_toggle(state, &kit, &tokens));
+        .gap(layout.header_gap())
+        .child(model_trigger(state, &kit, &tokens, layout))
+        .child(memory_inspector_trigger(state, &kit, &tokens, layout))
+        .child(memory_mode_trigger(state, &kit, &tokens, layout))
+        .child(mcp_settings_trigger(state, &kit, &tokens, layout))
+        .child(copilot_trigger(state, &kit, &tokens, layout))
+        .child(settings_trigger(state, &kit, &tokens, layout))
+        .child(connection_badge(state, &kit, &tokens, layout))
+        .child(theme_toggle(state, &kit, &tokens, layout));
 
     let mut root = col()
         .key("topbar")
@@ -1044,9 +1267,9 @@ pub fn view(state: &AppState) -> El {
         .w_full()
         .min_w(0.0)
         .shrink_by(0.0)
-        .px(12.0)
-        .py(8.0)
-        .gap(8.0)
+        .px(layout.root_px())
+        .py(layout.root_py())
+        .gap(layout.header_gap())
         .fill(kit.c.bg_deep)
         .border(1.0, kit.c.border_base)
         .child(header);
