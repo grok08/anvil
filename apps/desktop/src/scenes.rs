@@ -2651,6 +2651,701 @@ pub fn attachments(state: &mut AppState) {
     }
 }
 
+/// Deterministic artifact-card scene (08.02): a saved completed turn with two
+/// completed artifacts (a chart and an inert HTML artifact) plus an unlabeled
+/// artifact item with missing metadata, followed by a live failed turn whose
+/// artifact item was aborted midway. Isolated from network and persistence;
+/// preserves the configured `MathClient`/runtime handles and marks its terminal
+/// live turn refresh as handled.
+pub fn artifacts(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-artifacts",
+        "Artifact cards review",
+        Some("project-1"),
+        Some("turn-artifacts-live"),
+        "2026-12-18T10:00:00.000Z",
+    );
+    let artifact_item = |id: &str,
+                         turn_id: &str,
+                         seq: u32,
+                         artifact_id: Option<&str>,
+                         mime_type: Option<&str>,
+                         title: Option<&str>,
+                         content: &str| {
+        TurnItemRecord {
+            id: id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            seq,
+            role: ItemDisplayRole::Keep,
+            kind: TurnItemKind::Artifact,
+            content: TurnItemContent {
+                text: content.to_owned(),
+                summary_index: None,
+                artifact_id: artifact_id.map(str::to_owned),
+                mime_type: mime_type.map(str::to_owned),
+                title: title.map(str::to_owned),
+            },
+            created_at: "2026-12-18T10:00:04.000Z".to_owned(),
+        }
+    };
+    let saved_turn_id = "turn-artifacts-saved";
+    let saved = TurnRecord {
+        id: saved_turn_id.to_owned(),
+        thread_id: "thread-artifacts".to_owned(),
+        parent_turn_id: None,
+        client_message_id: "client-artifacts-saved".to_owned(),
+        user_text: "Build a quarterly spend chart and a release dashboard.".to_owned(),
+        status: TurnStatus::Completed,
+        route: None,
+        model_id: "opencode-go/deepseek-v4.1-flash".to_owned(),
+        usage: None,
+        error: None,
+        created_at: "2026-12-18T10:00:00.000Z".to_owned(),
+        completed_at: Some("2026-12-18T10:00:05.000Z".to_owned()),
+        items: vec![
+            sidebar_item(
+                "item-artifacts-user",
+                saved_turn_id,
+                1,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::UserMessage,
+                "Build a quarterly spend chart and a release dashboard.",
+            ),
+            sidebar_item(
+                "item-artifacts-answer",
+                saved_turn_id,
+                2,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::AgentMessage,
+                "Here are the completed artifacts.",
+            ),
+            artifact_item(
+                "item-artifacts-spend",
+                saved_turn_id,
+                3,
+                Some("art-spend"),
+                Some("application/vnd.anvil.chart+json"),
+                Some("Quarterly Spend"),
+                "{\"type\":\"bar\",\"title\":\"Quarterly Spend\",\"xKey\":\"quarter\",\"data\":[{\"quarter\":\"Q1\",\"spend\":1200},{\"quarter\":\"Q2\",\"spend\":1750}]}",
+            ),
+            artifact_item(
+                "item-artifacts-dashboard",
+                saved_turn_id,
+                4,
+                Some("art-dashboard"),
+                Some("text/html"),
+                Some("Release Dashboard"),
+                "<div class=\"dashboard\"><h1>Release Health</h1><p>All systems nominal.</p></div>",
+            ),
+            artifact_item(
+                "item-artifacts-unlabeled",
+                saved_turn_id,
+                5,
+                None,
+                None,
+                None,
+                "unlabeled artifact payload",
+            ),
+        ],
+        sources: Vec::new(),
+        memory_citations: Vec::new(),
+        attachments: Vec::new(),
+    };
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![saved],
+        active_path_turn_ids: vec![saved_turn_id.to_owned()],
+    };
+
+    let live_clock = Arc::new(FakeClock::new(0.0));
+    let mut turns = TurnState::with_clock(live_clock.clone());
+    turns.accept_turn(
+        "thread-artifacts",
+        "Start a draft chart before the stream drops.",
+        "opencode-go/deepseek-v4.1-flash",
+    );
+    let events = br#"data: {"type":"turn/started","threadId":"thread-artifacts","turnId":"turn-artifacts-live","clientMessageId":"msg-artifacts-live","resolvedModelId":"opencode-go/deepseek-v4.1-flash","route":{"taskType":"math_data","effort":"grounded","answerShape":"artifact","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"profile_only","candidateSkillNames":[],"shouldClarify":false}}
+
+data: {"type":"item/started","threadId":"thread-artifacts","turnId":"turn-artifacts-live","itemId":"item-artifacts-live","role":"keep","itemKind":"artifact"}
+
+data: {"type":"item/artifact/delta","threadId":"thread-artifacts","turnId":"turn-artifacts-live","itemId":"item-artifacts-live","artifactId":"art-live-draft","mimeType":"application/vnd.anvil.chart+json","title":"Draft chart","delta":"{\"type\":\"bar\",\"data\":[{\"label\":\"Q1\","}
+
+data: {"type":"turn/completed","threadId":"thread-artifacts","turnId":"turn-artifacts-live","status":"failed","error":{"code":"stream_error","message":"Stream interrupted before the artifact finished.","retryable":true}}
+
+"#;
+    let mut decoded = Vec::new();
+    anvil_client::read_events(&events[..], |event| decoded.push(event))
+        .expect("artifacts scene fixture must parse");
+    let mut seq = 0u64;
+    for event in decoded {
+        seq = seq.saturating_add(1);
+        turns.apply_event("thread-artifacts", seq, &event);
+    }
+    for _ in 0..256 {
+        if turns.next_deadline().is_none() {
+            break;
+        }
+        live_clock.advance(crate::scheduler::DEFAULT_FRAME_DURATION_SECS);
+        turns.step();
+    }
+
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-artifacts".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        turn_state: turns,
+        completed_refresh_turns: HashMap::from([(
+            "thread-artifacts".to_owned(),
+            "turn-artifacts-live".to_owned(),
+        )]),
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+    // Keep the review capture anchored at the top so the completed saved turn is visible.
+    let scope = state.timeline_scope();
+    state.timeline_scroll.set_at_bottom(&scope, false);
+}
+
+/// Deterministic native chart and sortable table scene (08.03): one saved completed turn with
+/// bar (two series, negative/missing values, long labels), line (two series, long labels,
+/// disabled sorting), area and pie (labeled table fallbacks), a mixed-type table and an invalid
+/// JSON chart. Isolated from network and persistence; preserves `state.math`/`state.runtime`.
+pub fn charts(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-charts",
+        "Native chart views review",
+        Some("project-1"),
+        Some("turn-charts-saved"),
+        "2026-12-18T10:00:00.000Z",
+    );
+    let artifact_item = |id: &str,
+                         turn_id: &str,
+                         seq: u32,
+                         artifact_id: &str,
+                         mime_type: &str,
+                         title: &str,
+                         content: &str| {
+        TurnItemRecord {
+            id: id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            seq,
+            role: ItemDisplayRole::Keep,
+            kind: TurnItemKind::Artifact,
+            content: TurnItemContent {
+                text: content.to_owned(),
+                summary_index: None,
+                artifact_id: Some(artifact_id.to_owned()),
+                mime_type: Some(mime_type.to_owned()),
+                title: Some(title.to_owned()),
+            },
+            created_at: "2026-12-18T10:00:04.000Z".to_owned(),
+        }
+    };
+    let saved_turn_id = "turn-charts-saved";
+    let mime = "application/vnd.anvil.chart+json";
+    let bar_content = r##"{"type":"bar","title":"Latency by release train","subtitle":"Lower is better","xLabel":"Release train","yLabel":"Milliseconds","xKey":"train","columns":[{"key":"train","label":"Release train"},{"key":"compute","label":"Compute","type":"number"},{"key":"network","label":"Network","type":"number"}],"series":[{"key":"compute","label":"Compute","color":"var(--brand)"},{"key":"network","label":"Network","color":"#38bdf8"}],"data":[{"train":"2026 Q1 Windows baseline build","compute":-12,"network":16},{"train":"2026 Q2 cached catalog refresh","compute":24,"network":30},{"train":"2026 Q3 background index warm","compute":null,"network":-4},{"train":"2026 Q4 short","compute":8,"network":0}],"sortable":true,"exportCsv":true}"##;
+    let line_content = r#"{"type":"line","title":"Cached response trend","xKey":"day","columns":[{"key":"day","label":"Day"},{"key":"cached","label":"Cached seconds"},{"key":"uncached","label":"Uncached seconds"}],"series":[{"key":"cached","label":"Cached"},{"key":"uncached","label":"Uncached"}],"data":[{"day":"Mon 2026-12-14","cached":0.4,"uncached":1.2},{"day":"Tue 2026-12-15","cached":null,"uncached":0.9},{"day":"Wed 2026-12-16","cached":0.2,"uncached":null},{"day":"Thu 2026-12-17","cached":0.1,"uncached":-0.3}],"sortable":false,"showTable":false,"exportCsv":false}"#;
+    let area_content = r#"{"type":"area","title":"Storage growth","xKey":"day","data":[{"day":"Mon","used":12},{"day":"Tue","used":18},{"day":"Wed","used":15}],"sortable":true}"#;
+    let pie_content = r#"{"type":"pie","title":"Share split","data":[{"name":"Alpha","value":40},{"name":"Beta","value":60}],"sortable":true}"#;
+    let table_content = r#"{"type":"table","title":"Mixed cells","columns":[{"key":"item","label":"Item"},{"key":"cost","label":"Cost, USD","type":"currency"},{"key":"rate","label":"Rate","type":"percent"},{"key":"note","label":"Note"}],"rows":[{"item":"Alpha","cost":1200,"rate":0.125,"note":null},{"item":"Beta, Inc.","cost":"$1,450.50","rate":"12.5%","note":true},{"item":"Gamma \"quoted\"","cost":0,"rate":"n/a","note":"line1\nline2"}],"sortable":false,"exportCsv":true}"#;
+    let invalid_content = r#"{"type":"bar","data":[{"label":"Q1","#;
+    let saved = TurnRecord {
+        id: saved_turn_id.to_owned(),
+        thread_id: "thread-charts".to_owned(),
+        parent_turn_id: None,
+        client_message_id: "client-charts-saved".to_owned(),
+        user_text: "Render every chart type with native views and sortable tables.".to_owned(),
+        status: TurnStatus::Completed,
+        route: None,
+        model_id: "opencode-go/deepseek-v4.1-flash".to_owned(),
+        usage: None,
+        error: None,
+        created_at: "2026-12-18T10:00:00.000Z".to_owned(),
+        completed_at: Some("2026-12-18T10:00:05.000Z".to_owned()),
+        items: vec![
+            sidebar_item(
+                "item-charts-user",
+                saved_turn_id,
+                1,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::UserMessage,
+                "Render every chart type with native views and sortable tables.",
+            ),
+            sidebar_item(
+                "item-charts-answer",
+                saved_turn_id,
+                2,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::AgentMessage,
+                "Here are the chart and table artifacts.",
+            ),
+            artifact_item(
+                "item-charts-bar",
+                saved_turn_id,
+                3,
+                "art-chart-bar",
+                mime,
+                "Latency by release train",
+                bar_content,
+            ),
+            artifact_item(
+                "item-charts-line",
+                saved_turn_id,
+                4,
+                "art-chart-line",
+                mime,
+                "Cached response trend",
+                line_content,
+            ),
+            artifact_item(
+                "item-charts-area",
+                saved_turn_id,
+                5,
+                "art-chart-area",
+                mime,
+                "Storage growth",
+                area_content,
+            ),
+            artifact_item(
+                "item-charts-pie",
+                saved_turn_id,
+                6,
+                "art-chart-pie",
+                mime,
+                "Share split",
+                pie_content,
+            ),
+            artifact_item(
+                "item-charts-table",
+                saved_turn_id,
+                7,
+                "art-chart-table",
+                mime,
+                "Mixed cells",
+                table_content,
+            ),
+            artifact_item(
+                "item-charts-invalid",
+                saved_turn_id,
+                8,
+                "art-chart-invalid",
+                mime,
+                "Broken chart",
+                invalid_content,
+            ),
+        ],
+        sources: Vec::new(),
+        memory_citations: Vec::new(),
+        attachments: Vec::new(),
+    };
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![saved],
+        active_path_turn_ids: vec![saved_turn_id.to_owned()],
+    };
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-charts".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+    // Keep the review capture anchored at the top so the native charts are visible.
+    let scope = state.timeline_scope();
+    state.timeline_scroll.set_at_bottom(&scope, false);
+}
+
+/// Deterministic SVG preview and export scene (08.04): one saved completed turn
+/// with a safe local static SVG, malformed markup, active markup (event handler
+/// and script) and an external resource attempt. Safe SVG renders locally;
+/// rejected inputs keep their exact inert source visible and copyable, and all
+/// completed cards expose save-dialog export controls. Isolated from network
+/// and persistence; preserves `state.math`/`state.runtime`.
+pub fn svg(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-svg",
+        "SVG preview and export review",
+        Some("project-1"),
+        Some("turn-svg-export"),
+        "2026-12-18T10:00:00.000Z",
+    );
+    let svg_item =
+        |id: &str, turn_id: &str, seq: u32, artifact_id: &str, title: &str, content: &str| {
+            TurnItemRecord {
+                id: id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                seq,
+                role: ItemDisplayRole::Keep,
+                kind: TurnItemKind::Artifact,
+                content: TurnItemContent {
+                    text: content.to_owned(),
+                    summary_index: None,
+                    artifact_id: Some(artifact_id.to_owned()),
+                    mime_type: Some("image/svg+xml".to_owned()),
+                    title: Some(title.to_owned()),
+                },
+                created_at: "2026-12-18T10:00:04.000Z".to_owned(),
+            }
+        };
+    let safe_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 120" width="320" height="120">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#245cb4"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="320" height="120" rx="12" fill="#f8fafc"/>
+  <rect x="18" y="22" width="84" height="76" rx="8" fill="url(#sky)"/>
+  <circle cx="150" cy="60" r="32" fill="#34d399"/>
+  <path d="M200 88 L238 26 L276 88 Z" fill="#fb7185"/>
+  <line x1="18" y1="104" x2="302" y2="104" stroke="#171717" stroke-width="2"/>
+</svg>"##;
+    let malformed_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="20" height="20""##;
+    let active_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" onload="alert(1)"><script>window.__anvil_executed = true;</script><rect width="32" height="32" fill="#245cb4"/></svg>"##;
+    let external_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><image href="https://example.invalid/tracker.png" width="32" height="32"/><rect width="16" height="16" fill="#34d399"/></svg>"##;
+    let saved_turn_id = "turn-svg-export";
+    let saved = TurnRecord {
+        id: saved_turn_id.to_owned(),
+        thread_id: "thread-svg".to_owned(),
+        parent_turn_id: None,
+        client_message_id: "client-svg-export".to_owned(),
+        user_text: "Render a local SVG diagram and test unsafe SVG fallbacks.".to_owned(),
+        status: TurnStatus::Completed,
+        route: None,
+        model_id: "opencode-go/deepseek-v4.1-flash".to_owned(),
+        usage: None,
+        error: None,
+        created_at: "2026-12-18T10:00:00.000Z".to_owned(),
+        completed_at: Some("2026-12-18T10:00:05.000Z".to_owned()),
+        items: vec![
+            sidebar_item(
+                "item-svg-user",
+                saved_turn_id,
+                1,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::UserMessage,
+                "Render a local SVG diagram and test unsafe SVG fallbacks.",
+            ),
+            sidebar_item(
+                "item-svg-answer",
+                saved_turn_id,
+                2,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::AgentMessage,
+                "Here are the static SVG previews and safe source fallbacks.",
+            ),
+            svg_item(
+                "item-svg-safe",
+                saved_turn_id,
+                3,
+                "art-svg-safe",
+                "Release Metrics Diagram",
+                safe_svg,
+            ),
+            svg_item(
+                "item-svg-malformed",
+                saved_turn_id,
+                4,
+                "art-svg-malformed",
+                "Broken Vector",
+                malformed_svg,
+            ),
+            svg_item(
+                "item-svg-active",
+                saved_turn_id,
+                5,
+                "art-svg-active",
+                "Active Markup Attempt",
+                active_svg,
+            ),
+            svg_item(
+                "item-svg-external",
+                saved_turn_id,
+                6,
+                "art-svg-external",
+                "External Resource Attempt",
+                external_svg,
+            ),
+        ],
+        sources: Vec::new(),
+        memory_citations: Vec::new(),
+        attachments: Vec::new(),
+    };
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![saved],
+        active_path_turn_ids: vec![saved_turn_id.to_owned()],
+    };
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-svg".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+    // Keep the review capture anchored at the top so the safe SVG preview is visible.
+    let scope = state.timeline_scope();
+    state.timeline_scroll.set_at_bottom(&scope, false);
+}
+
+/// Deterministic safe HTML handoff scene (08.05): one saved completed turn with
+/// benign HTML fixtures containing inline scripts, a malformed head and external
+/// references, plus a failed saved turn whose incomplete HTML artifact stays
+/// inert. Completed HTML renders only as inert syntax-highlighted selectable
+/// source with exact copy and explicit Export .html; no browser/webview opens
+/// and no network requests are made. Isolated from network and persistence;
+/// preserves `state.math`/`state.runtime`.
+pub fn html(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let thread = sidebar_thread(
+        "thread-html",
+        "Safe HTML handoff review",
+        Some("project-1"),
+        Some("turn-html-incomplete"),
+        "2026-12-18T10:00:00.000Z",
+    );
+    let html_item =
+        |id: &str, turn_id: &str, seq: u32, artifact_id: &str, title: &str, content: &str| {
+            TurnItemRecord {
+                id: id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                seq,
+                role: ItemDisplayRole::Keep,
+                kind: TurnItemKind::Artifact,
+                content: TurnItemContent {
+                    text: content.to_owned(),
+                    summary_index: None,
+                    artifact_id: Some(artifact_id.to_owned()),
+                    mime_type: Some("text/html".to_owned()),
+                    title: Some(title.to_owned()),
+                },
+                created_at: "2026-12-18T10:00:04.000Z".to_owned(),
+            }
+        };
+    let inline_script_html = r#"<!doctype html>
+<html lang="en">
+<head>
+  <title>Release Checklist</title>
+  <script>window.__anvil_html_executed = true;</script>
+</head>
+<body>
+  <h1>Release Checklist</h1>
+  <p>Inline script fixture stays inert.</p>
+  <script>document.body.setAttribute("data-ran", "yes");</script>
+</body>
+</html>"#;
+    let malformed_head_html = r#"<!doctype html>
+<html>
+<head>
+  <title>Unclosed Head Demo
+  <meta name="viewport" content="width=device-width">
+<body>
+  <h1>Unclosed head still stays inert</h1>
+  <style>body { background: #fee; }</style>
+</body>
+</html>"#;
+    let external_reference_html = r#"<!doctype html>
+<html>
+<head>
+  <title>External Assets</title>
+  <link rel="stylesheet" href="https://example.invalid/tracker.css">
+  <script src="https://example.invalid/tracker.js"></script>
+</head>
+<body>
+  <h1>External assets</h1>
+  <img src="https://example.invalid/pixel.png" alt="tracking pixel">
+  <a href="https://example.invalid/docs">External docs</a>
+</body>
+</html>"#;
+    let incomplete_html = r#"<section class="draft"><h1>Partial HTML draft</h1>"#;
+
+    let saved_turn_id = "turn-html-complete";
+    let saved = TurnRecord {
+        id: saved_turn_id.to_owned(),
+        thread_id: "thread-html".to_owned(),
+        parent_turn_id: None,
+        client_message_id: "client-html-complete".to_owned(),
+        user_text:
+            "Build benign HTML artifacts with scripts, a malformed head and external references."
+                .to_owned(),
+        status: TurnStatus::Completed,
+        route: None,
+        model_id: "opencode-go/deepseek-v4.1-flash".to_owned(),
+        usage: None,
+        error: None,
+        created_at: "2026-12-18T10:00:00.000Z".to_owned(),
+        completed_at: Some("2026-12-18T10:00:05.000Z".to_owned()),
+        items: vec![
+            sidebar_item(
+                "item-html-user",
+                saved_turn_id,
+                1,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::UserMessage,
+                "Build benign HTML artifacts with scripts, a malformed head and external references.",
+            ),
+            sidebar_item(
+                "item-html-answer",
+                saved_turn_id,
+                2,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::AgentMessage,
+                "Completed HTML artifacts stay inert in desktop; review the highlighted source or export the file.",
+            ),
+            html_item(
+                "item-html-inline",
+                saved_turn_id,
+                3,
+                "art-html-inline",
+                "Release Checklist",
+                inline_script_html,
+            ),
+            html_item(
+                "item-html-malformed",
+                saved_turn_id,
+                4,
+                "art-html-malformed",
+                "Unclosed Head Demo",
+                malformed_head_html,
+            ),
+            html_item(
+                "item-html-external",
+                saved_turn_id,
+                5,
+                "art-html-external",
+                "External Assets",
+                external_reference_html,
+            ),
+        ],
+        sources: Vec::new(),
+        memory_citations: Vec::new(),
+        attachments: Vec::new(),
+    };
+
+    let failed_turn_id = "turn-html-incomplete";
+    let failed = TurnRecord {
+        id: failed_turn_id.to_owned(),
+        thread_id: "thread-html".to_owned(),
+        parent_turn_id: Some(saved_turn_id.to_owned()),
+        client_message_id: "client-html-incomplete".to_owned(),
+        user_text: "Start a second HTML artifact that does not finish.".to_owned(),
+        status: TurnStatus::Failed,
+        route: None,
+        model_id: "opencode-go/deepseek-v4.1-flash".to_owned(),
+        usage: None,
+        error: None,
+        created_at: "2026-12-18T10:00:06.000Z".to_owned(),
+        completed_at: Some("2026-12-18T10:00:07.000Z".to_owned()),
+        items: vec![
+            sidebar_item(
+                "item-html-failed-user",
+                failed_turn_id,
+                1,
+                ItemDisplayRole::Bubble,
+                TurnItemKind::UserMessage,
+                "Start a second HTML artifact that does not finish.",
+            ),
+            html_item(
+                "item-html-incomplete",
+                failed_turn_id,
+                2,
+                "art-html-incomplete",
+                "Incomplete HTML Draft",
+                incomplete_html,
+            ),
+        ],
+        sources: Vec::new(),
+        memory_citations: Vec::new(),
+        attachments: Vec::new(),
+    };
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![saved, failed],
+        active_path_turn_ids: vec![saved_turn_id.to_owned(), failed_turn_id.to_owned()],
+    };
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![thread]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-html".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+    // Keep the review capture anchored at the top so the completed HTML cards are visible.
+    let scope = state.timeline_scope();
+    state.timeline_scroll.set_at_bottom(&scope, false);
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -2680,4 +3375,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("upload", upload),
     ("staging", staging),
     ("attachments", attachments),
+    ("artifacts", artifacts),
+    ("charts", charts),
+    ("svg", svg),
+    ("html", html),
 ];
