@@ -22,10 +22,12 @@ use crate::attachments::{
 };
 use crate::error::{ClientError, EndpointError, HttpError, SchemaError, TransportError};
 use crate::protocol::api::{
-    AttachmentRecord, CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
-    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, MemoryInspectorSnapshot,
-    ModelCatalog, NullableField, ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest,
-    SteerTurnRequest, ThreadSnapshot, ThreadSummary, UpdateProjectRequest,
+    AttachmentRecord, CopilotDeviceFlowPoll, CopilotDeviceFlowPollRequest, CopilotDeviceFlowStart,
+    CreateMemoryFeedbackRequest, CreateProjectRequest, CreateTemporalFactRequest,
+    CreateThreadRequest, ForkThreadRequest, InterruptTurnRequest, McpServerStatus,
+    MemoryInspectorSnapshot, ModelCatalog, NullableField, ProviderAuthStatus,
+    ResolveToolApprovalRequest, RevertThreadRequest, StartTurnRequest, SteerTurnRequest,
+    ThreadSnapshot, ThreadSummary, UpdateMcpServerRequest, UpdateProjectRequest,
     UpdateTemporalFactRequest, UpdateThreadMemoryModeRequest, UpdateThreadRequest,
     UpdateUserProfileRequest,
 };
@@ -121,6 +123,15 @@ impl Client {
         let display_path = "/api/models";
         let path = with_query(display_path, &[("includeQuota", "false")]);
         self.send_json("GET", &path, display_path, None)
+    }
+
+    /// `GET /api/models` including provider usage/quota, matching the web `fetchModels`.
+    ///
+    /// The normal [`Self::catalog`] path keeps `includeQuota=false`; callers request
+    /// quota explicitly only when the usage view needs it.
+    pub fn catalog_with_quota(&self) -> Result<ModelCatalog, ClientError> {
+        let path = "/api/models";
+        self.send_json("GET", path, path, None)
     }
 
     /// `GET /api/projects`
@@ -365,6 +376,93 @@ impl Client {
         let body = encode_json("POST", path, &normalized)?;
         let envelope: FeedbackEnvelope = self.send_json("POST", path, path, Some(&body))?;
         Ok(envelope.feedback)
+    }
+
+    /// `GET /api/mcp/servers`, returning the complete server list inside the `servers` envelope.
+    pub fn list_mcp_servers(&self) -> Result<Vec<McpServerStatus>, ClientError> {
+        let path = "/api/mcp/servers";
+        let envelope: McpServersEnvelope = self.send_json("GET", path, path, None)?;
+        Ok(envelope.servers)
+    }
+
+    /// `POST /api/mcp/reload`, returning the complete refreshed server list inside `servers`.
+    pub fn reload_mcp_servers(&self) -> Result<Vec<McpServerStatus>, ClientError> {
+        let path = "/api/mcp/reload";
+        let envelope: McpServersEnvelope = self.send_json("POST", path, path, None)?;
+        Ok(envelope.servers)
+    }
+
+    /// `PATCH /api/mcp/servers/:name` with exactly one of `enabled` or `trust`.
+    ///
+    /// The server name is percent-encoded as one RFC 3986 path segment. Requests
+    /// carrying both fields or neither are rejected before any network I/O, and
+    /// the serialized body contains only the selected field.
+    pub fn update_mcp_server(
+        &self,
+        name: &str,
+        request: &UpdateMcpServerRequest,
+    ) -> Result<Vec<McpServerStatus>, ClientError> {
+        let path = mcp_server_path(name)?;
+        match (&request.enabled, &request.trust) {
+            (Some(_), None) | (None, Some(_)) => {}
+            _ => {
+                return Err(ClientError::InvalidRequest {
+                    parameter: "request",
+                    reason: "must contain exactly one of enabled or trust",
+                });
+            }
+        }
+        let normalized = UpdateMcpServerRequest {
+            enabled: request.enabled,
+            trust: request.trust,
+        };
+        let body = encode_json("PATCH", &path, &normalized)?;
+        let envelope: McpServersEnvelope = self.send_json("PATCH", &path, &path, Some(&body))?;
+        Ok(envelope.servers)
+    }
+
+    /// `GET /api/providers/auth`, returning the complete provider list inside `providers`.
+    pub fn provider_auth(&self) -> Result<Vec<ProviderAuthStatus>, ClientError> {
+        let path = "/api/providers/auth";
+        let envelope: ProvidersEnvelope = self.send_json("GET", path, path, None)?;
+        Ok(envelope.providers)
+    }
+
+    /// `POST /api/providers/github-copilot/device/start`, returning the bare device-flow object.
+    pub fn start_copilot_device_flow(&self) -> Result<CopilotDeviceFlowStart, ClientError> {
+        let path = "/api/providers/github-copilot/device/start";
+        self.send_json("POST", path, path, None)
+    }
+
+    /// `POST /api/providers/github-copilot/device/poll` with the exact `deviceCode` body.
+    ///
+    /// The device code is a credential: it is only placed in the request body, never in
+    /// errors or diagnostics. An empty code is rejected before any network I/O.
+    pub fn poll_copilot_device_flow(
+        &self,
+        device_code: &str,
+    ) -> Result<CopilotDeviceFlowPoll, ClientError> {
+        if device_code.is_empty() {
+            return Err(ClientError::InvalidRequest {
+                parameter: "deviceCode",
+                reason: "must not be empty",
+            });
+        }
+        let path = "/api/providers/github-copilot/device/poll";
+        let request = CopilotDeviceFlowPollRequest {
+            device_code: device_code.to_owned(),
+        };
+        let body = encode_json("POST", path, &request)?;
+        self.send_json("POST", path, path, Some(&body))
+    }
+
+    /// `DELETE /api/providers/github-copilot/auth`.
+    ///
+    /// Disconnecting is only confirmed when the server returns a successful response.
+    pub fn disconnect_copilot(&self) -> Result<(), ClientError> {
+        let path = "/api/providers/github-copilot/auth";
+        let _: serde_json::Value = self.send_json("DELETE", path, path, None)?;
+        Ok(())
     }
 
     /// `GET /api/threads`
@@ -769,6 +867,16 @@ struct AttachmentEnvelope {
 }
 
 #[derive(Deserialize)]
+struct McpServersEnvelope {
+    servers: Vec<McpServerStatus>,
+}
+
+#[derive(Deserialize)]
+struct ProvidersEnvelope {
+    providers: Vec<ProviderAuthStatus>,
+}
+
+#[derive(Deserialize)]
 struct ThreadEnvelope {
     thread: ThreadSummary,
 }
@@ -897,6 +1005,16 @@ fn is_loopback_host(host: &str) -> bool {
         Ok(address) => address.is_loopback(),
         Err(_) => false,
     }
+}
+
+fn mcp_server_path(name: &str) -> Result<String, ClientError> {
+    if name.is_empty() {
+        return Err(ClientError::InvalidRequest {
+            parameter: "name",
+            reason: "must not be empty",
+        });
+    }
+    Ok(format!("/api/mcp/servers/{}", encode_path_segment(name)))
 }
 
 fn attachment_path(attachment_id: &str) -> Result<String, ClientError> {
