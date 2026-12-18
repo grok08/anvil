@@ -229,11 +229,7 @@ fn render_action_row(
         .label("Answer actions")
         .w_full()
         .min_w(0.0)
-        .gap(4.0)
-        .padding(6.0)
-        .radius(kit.radius.md)
-        .fill(kit.c.bg_base)
-        .border(1.0, kit.c.border_base);
+        .gap(4.0);
 
     if let Some(model) = data.model_id.filter(|model| !model.trim().is_empty()) {
         action = action.child(
@@ -752,11 +748,7 @@ pub fn view(
         .w_full()
         .max_w(CONTENT_MAX_WIDTH)
         .min_w(0.0)
-        .padding(12.0)
         .gap(8.0)
-        .radius(kit.radius.md)
-        .fill(tokens.surface_sunken)
-        .border(1.0, kit.c.border_base)
         .child(
             text(format!("You: {}", turn.user_text))
                 .key(format!("timeline-user-{}", turn.id))
@@ -1213,11 +1205,7 @@ pub fn live_view(
         .w_full()
         .max_w(CONTENT_MAX_WIDTH)
         .min_w(0.0)
-        .padding(12.0)
-        .gap(8.0)
-        .radius(kit.radius.md)
-        .fill(tokens.surface_sunken)
-        .border(1.0, kit.c.border_base);
+        .gap(8.0);
 
     if !live.user_text.is_empty() {
         turn_col = turn_col.child(
@@ -1378,11 +1366,7 @@ pub fn pending_view(pending: &PendingTurn, kit: &Kit, tokens: &AnvilTokens) -> E
         .w_full()
         .max_w(CONTENT_MAX_WIDTH)
         .min_w(0.0)
-        .padding(12.0)
         .gap(8.0)
-        .radius(kit.radius.md)
-        .fill(kit.c.bg_base)
-        .border(1.0, kit.c.border_base)
         .child(
             text(format!("You: {}", pending.prompt))
                 .key(format!("timeline-pending-user-{}", pending.thread_id))

@@ -10,6 +10,7 @@ use anvil_client::{ClientError, Health};
 use anvil_desktop::app::{
     AppState, DEFAULT_WINDOW_SIZE, LoadState, SceneMode, TimelineScrollState,
 };
+use anvil_desktop::views::answer::action_row_key;
 use anvil_desktop::views::composer::{
     COMPOSER_INPUT_KEY, COMPOSER_REGION_KEY, STARTER_PROMPTS, starter_prompt_key,
 };
@@ -338,6 +339,64 @@ fn loading_conversation_state_renders_cleanly_before_snapshot_arrives() {
         rt_failed.overflow_warnings().is_empty(),
         "{:?}",
         rt_failed.overflow_warnings()
+    );
+}
+
+#[test]
+fn turn_articles_render_flat_without_card_chrome() {
+    let snapshot = ThreadSnapshot {
+        thread: thread(
+            "thread-flat",
+            "Flat answer",
+            "2026-12-16T10:00:00.000Z",
+            Some("turn-flat"),
+        ),
+        turns: vec![turn(
+            "turn-flat",
+            "thread-flat",
+            None,
+            "Why is this flat?",
+            "Because answers should read directly on the conversation surface.",
+        )],
+        active_path_turn_ids: vec!["turn-flat".to_owned()],
+    };
+    let rt = render(
+        base_state(Some("thread-flat"), Some(snapshot)),
+        DEFAULT_WINDOW_SIZE,
+        false,
+    );
+    let article = find_by_key(&rt, "timeline-turn-turn-flat");
+    assert!(
+        article.effective_fill.is_none(),
+        "turn article must not paint a card surface: {article:?}"
+    );
+    assert!(
+        article.border_color.is_none(),
+        "turn article must not draw a card border: {article:?}"
+    );
+    assert_eq!(article.radius, 0.0, "turn article must not be rounded");
+    assert_eq!(
+        article.inset, [0.0; 4],
+        "turn article must not pad content into a card"
+    );
+    let action = find_by_key(&rt, &action_row_key("thread-flat", "turn-flat"));
+    assert!(
+        action.effective_fill.is_none(),
+        "answer actions must not paint a card surface: {action:?}"
+    );
+    assert!(
+        action.border_color.is_none(),
+        "answer actions must not draw a card border: {action:?}"
+    );
+    assert_eq!(action.radius, 0.0, "answer actions must not be rounded");
+    assert_eq!(
+        action.inset, [0.0; 4],
+        "answer actions must not pad content into a card"
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
     );
 }
 
