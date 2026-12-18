@@ -1,9 +1,11 @@
 //! Workspace top bar with an accessible, searchable, provider-grouped model picker.
 
+use std::sync::OnceLock;
+
 use anvil_client::protocol::api::ModelCatalog;
 use anvil_client::protocol::memory::ThreadMemoryMode;
 use anvil_client::protocol::models::{AUTO_MODEL_ID, ModelProfile};
-use rune::{Current, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use rune::{Current, El, Key, KeyEvent, Pixels, ScrollSpec, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::app::{AppState, ConnectionStatus};
@@ -20,6 +22,7 @@ pub const MEMORY_INSPECTOR_TRIGGER_KEY: &str = "memory-inspector-trigger";
 pub const MCP_SETTINGS_TRIGGER_KEY: &str = "mcp-settings-trigger";
 pub const COPILOT_TRIGGER_KEY: &str = "copilot-trigger";
 pub const SETTINGS_TRIGGER_KEY: &str = "settings-trigger";
+pub const ANVIL_LOGO_KEY: &str = "anvil-logo";
 
 pub fn memory_mode_option_key(mode: ThreadMemoryMode) -> String {
     let wire = match mode {
@@ -304,11 +307,7 @@ fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: Topb
         false,
         kit,
     );
-    if layout.stacked {
-        trigger = trigger.w_full();
-    } else {
-        trigger = trigger.grow(1.0).shrink();
-    }
+    trigger = trigger.grow(1.0).shrink();
     let mut trigger = trigger
         .items_center()
         .px(layout.trigger_px())
@@ -354,6 +353,28 @@ fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: Topb
         );
     }
     trigger
+}
+
+const ANVIL_LOGO_PNG: &[u8] = include_bytes!("../../assets/anvil-icon.png");
+
+fn anvil_logo_pixels() -> &'static Pixels {
+    static LOGO: OnceLock<Pixels> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        let rgba = rune::raster_rgba_cover(ANVIL_LOGO_PNG, 64, rune::ImageLimits::new())
+            .expect("embedded Anvil logo PNG must decode");
+        Pixels::from_rgba(64, 64, rgba)
+    })
+}
+
+fn anvil_logo(layout: TopbarLayout) -> El {
+    let size = if layout.compact { 20.0 } else { 24.0 };
+    el().key(ANVIL_LOGO_KEY)
+        .role("img")
+        .label("Anvil")
+        .description("Anvil logo")
+        .size(size, size)
+        .shrink_by(0.0)
+        .pixels_fit(anvil_logo_pixels(), SurfaceFit::Fit)
 }
 
 fn memory_mode_trigger(
@@ -1260,7 +1281,15 @@ pub fn view(state: &AppState, window_width: f32) -> El {
             .w_full()
             .min_w(0.0)
             .gap(layout.header_gap())
-            .child(model_trigger(state, &kit, &tokens, layout))
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(layout.header_gap())
+                    .child(anvil_logo(layout))
+                    .child(model_trigger(state, &kit, &tokens, layout)),
+            )
             .child(
                 row()
                     .key("topbar-controls")
@@ -1285,6 +1314,7 @@ pub fn view(state: &AppState, window_width: f32) -> El {
             .items_center()
             .flex_wrap()
             .gap(layout.header_gap())
+            .child(anvil_logo(layout))
             .child(model_trigger(state, &kit, &tokens, layout))
             .child(memory_inspector_trigger(state, &kit, &tokens, layout))
             .child(memory_mode_trigger(state, &kit, &tokens, layout))

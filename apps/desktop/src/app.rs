@@ -13095,5 +13095,9 @@ pub fn run() {
             state.attach_draft_repository(Arc::new(crate::drafts::FileDraftRepository::new(path)));
         }
     }
+    #[cfg(target_os = "windows")]
+    rune::set_app_icon_resource(1);
+    #[cfg(not(target_os = "windows"))]
+    let _ = rune::set_app_icon(include_bytes!("../assets/anvil-icon.png").to_vec());
     app().args(config.rune_args).with_state(state).run();
 }

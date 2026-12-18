@@ -34,6 +34,7 @@ use anvil_desktop::views::dialogs::settings::{
     SETTINGS_SERVER_SWITCH_KEY, SETTINGS_THEME_CURRENT_KEY, SETTINGS_THEME_DARK_KEY,
     SETTINGS_THEME_GROUP_KEY, SETTINGS_THEME_LIGHT_KEY, quota_meter_key, text_scale_option_key,
 };
+use anvil_desktop::views::topbar::ANVIL_LOGO_KEY;
 use anvil_desktop::worker::{
     BackendMsg, BackendPayload, BackendReply, DEFAULT_SERVER_URL, FakeClock, RuntimeState,
     Transport, resolve_startup,
@@ -1631,6 +1632,12 @@ fn topbar_theme_toggle_and_settings_controls_activate_by_keyboard_and_persist() 
     state.attach_preferences_repository(repo.clone());
     open_settings_ready(&mut state, DEFAULT_SERVER_URL);
     let mut rt = render(state, DEFAULT_WINDOW_SIZE, false);
+
+    let logo = find_by_key(&rt, ANVIL_LOGO_KEY);
+    assert_eq!(logo.role, "img");
+    assert_eq!(logo.label.as_deref(), Some("Anvil"));
+    assert_eq!(logo.description.as_deref(), Some("Anvil logo"));
+    assert!(logo.rect[2] > 0.0 && logo.rect[3] > 0.0, "{:?}", logo.rect);
 
     assert_eq!(
         find_by_key(&rt, "theme-toggle").label.as_deref(),

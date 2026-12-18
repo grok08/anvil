@@ -29,7 +29,7 @@ use anvil_desktop::views::dialogs::copilot::{
 };
 use anvil_desktop::views::sidebar::LocalDate;
 use anvil_desktop::views::topbar::{
-    COPILOT_TRIGGER_KEY, MCP_SETTINGS_TRIGGER_KEY, MEMORY_INSPECTOR_TRIGGER_KEY,
+    ANVIL_LOGO_KEY, COPILOT_TRIGGER_KEY, MCP_SETTINGS_TRIGGER_KEY, MEMORY_INSPECTOR_TRIGGER_KEY,
     MEMORY_MODE_TRIGGER_KEY, MODEL_PICKER_TRIGGER_KEY, SETTINGS_TRIGGER_KEY,
 };
 use anvil_desktop::worker::{
@@ -2378,6 +2378,7 @@ fn keyboard_escape_and_close_restore_focus_and_closed_dialog_leaves_no_overlay()
 fn topbar_fits_all_controls_in_one_row_at_480_width_without_overflow() {
     let _guard = lock_copilot_test();
     let controls = [
+        ANVIL_LOGO_KEY,
         MODEL_PICKER_TRIGGER_KEY,
         MEMORY_INSPECTOR_TRIGGER_KEY,
         MEMORY_MODE_TRIGGER_KEY,
