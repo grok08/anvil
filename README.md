@@ -6,7 +6,7 @@
 
 [![Anvil Desktop demo](docs/media/anvil-desktop-demo.gif)](docs/media/anvil-desktop-demo.mp4)
 
-**Watch the full 29-second demo:** [docs/media/anvil-desktop-demo.mp4](docs/media/anvil-desktop-demo.mp4). The GIF above is a 14-second preview.
+**Watch the full 29-second demo:** [docs/media/anvil-desktop-demo.mp4](docs/media/anvil-desktop-demo.mp4) (1920×1296). The GIF above is a 12-second preview.
 
 The tour is rendered from Anvil Desktop's deterministic scenes with sample data only: rich answers and actions, grounded citations, live streaming and steering, tool approvals, the work timeline, memory inspection, charts and artifacts, model comparison, keyboard-first navigation, and persisted preferences.
 
