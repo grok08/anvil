@@ -1,0 +1,45 @@
+{
+  "type": "table",
+  "title": "Mixed values",
+  "columns": [
+    {
+      "key": "label",
+      "label": "Label"
+    },
+    {
+      "key": "value",
+      "label": "Amount"
+    },
+    {
+      "key": "flag",
+      "label": "Flag"
+    }
+  ],
+  "data": [
+    {
+      "label": "Ten",
+      "value": "$1,000",
+      "flag": true
+    },
+    {
+      "label": "Two",
+      "value": "10%",
+      "flag": false
+    },
+    {
+      "label": "None",
+      "value": null,
+      "flag": null
+    },
+    {
+      "label": "Alpha",
+      "value": "apple",
+      "flag": true
+    },
+    {
+      "label": "Twenty",
+      "value": 20,
+      "flag": false
+    }
+  ]
+}

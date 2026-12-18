@@ -1,0 +1,39 @@
+{
+  "type": "bar",
+  "title": "Quarterly Spend",
+  "xLabel": "Quarter",
+  "yLabel": "USD",
+  "columns": [
+    "quarter",
+    {
+      "key": "compute",
+      "label": "Compute",
+      "type": "currency"
+    },
+    {
+      "key": "growth",
+      "label": "Growth",
+      "type": "percent"
+    }
+  ],
+  "series": [
+    "compute",
+    {
+      "key": "growth",
+      "label": "Growth",
+      "color": "#38bdf8"
+    }
+  ],
+  "rows": [
+    {
+      "quarter": "Q1",
+      "compute": 1200,
+      "growth": 0.12
+    },
+    {
+      "quarter": "Q2",
+      "compute": 1450,
+      "growth": 0.2
+    }
+  ]
+}

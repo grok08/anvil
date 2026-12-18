@@ -1,0 +1,17 @@
+{
+  "type": "bar",
+  "columns": [
+    "name",
+    "status"
+  ],
+  "data": [
+    {
+      "name": "Alpha",
+      "status": "ok"
+    },
+    {
+      "name": "Beta",
+      "status": "failed"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "type": "bar",
+  "title": "Empty columns",
+  "columns": [],
+  "data": [
+    {
+      "label": "A",
+      "value": 1
+    },
+    {
+      "label": "B",
+      "value": 2
+    }
+  ]
+}

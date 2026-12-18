@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attachments;
+pub mod charts;
 pub mod citations;
 pub mod dag;
 pub mod error;
@@ -10,6 +11,11 @@ pub mod sse;
 
 pub use attachments::{
     AttachmentDownload, AttachmentUpload, MAX_ATTACHMENT_BYTES, read_attachment_bytes,
+};
+pub use charts::{
+    CHART_PALETTE, ChartParseError, ChartParseResult, NormalizedChartColumn, NormalizedChartSeries,
+    NormalizedChartSpec, SortDirection, chart_spec_to_csv, chart_value_as_number,
+    normalize_chart_spec, parse_chart_artifact, sort_chart_rows,
 };
 pub use citations::{
     CITATION_DESTINATION_PREFIX, linkify_valid_citations, parse_canonical_source_id,

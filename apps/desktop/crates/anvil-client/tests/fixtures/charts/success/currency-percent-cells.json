@@ -1,0 +1,46 @@
+{
+  "type": "table",
+  "title": "Mixed cells",
+  "columns": [
+    {
+      "key": "item",
+      "label": "Item"
+    },
+    {
+      "key": "cost",
+      "label": "Cost, USD",
+      "type": "currency"
+    },
+    {
+      "key": "rate",
+      "label": "Rate",
+      "type": "percent"
+    },
+    {
+      "key": "note",
+      "label": "Note"
+    }
+  ],
+  "rows": [
+    {
+      "item": "Alpha",
+      "cost": 1200,
+      "rate": 0.125,
+      "note": null
+    },
+    {
+      "item": "Beta, Inc.",
+      "cost": "$1,450.50",
+      "rate": "12.5%",
+      "note": true
+    },
+    {
+      "item": "Gamma \"quoted\"",
+      "cost": 0,
+      "rate": "n/a",
+      "note": "line1\nline2"
+    }
+  ],
+  "sortable": false,
+  "exportCsv": true
+}

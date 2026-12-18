@@ -1,0 +1,16 @@
+{
+  "type": "line",
+  "title": "Data wins",
+  "data": [
+    {
+      "x": "kept",
+      "y": 1
+    }
+  ],
+  "rows": [
+    {
+      "x": "ignored",
+      "y": 2
+    }
+  ]
+}

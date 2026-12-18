@@ -30,6 +30,10 @@ import {
   UpdateThreadRequestSchema,
   UpdateUserProfileRequestSchema,
 } from "../../../../../packages/protocol/src/index.ts";
+import {
+  chartSpecToCsv,
+  parseChartArtifact,
+} from "../../../../../apps/web/src/components/ChartArtifactView.tsx";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixturesRoot = join(here, "fixtures");
@@ -212,6 +216,212 @@ for (const collection of invalidCollections) {
   }
   for (const rel of files) {
     assertFails(rel, collection.schema);
+  }
+}
+
+// Representative chart inputs are checked against the web parser and CSV
+// export so Rust normalization tests and browser behavior share expectations.
+interface ChartExpectation {
+  csv: string;
+  type: string;
+  title: string;
+  xKey: string;
+  columns: string[];
+  series: string[];
+  sortable: boolean;
+  showTable: boolean;
+  exportCsv: boolean;
+}
+
+const defaultChartFlags = {
+  sortable: true,
+  showTable: true,
+  exportCsv: true,
+} as const;
+
+const chartExpectations: Record<string, ChartExpectation> = {
+  "charts/success/area-data.json": {
+    csv: "day,used\nMon,12\nTue,18",
+    type: "area",
+    title: "Storage",
+    xKey: "day",
+    columns: ["day", "used"],
+    series: ["used"],
+    ...defaultChartFlags,
+  },
+  "charts/success/bar-data.json": {
+    csv: "quarter,Compute,Growth\nQ1,1200,0.12\nQ2,1450.5,0.2",
+    type: "bar",
+    title: "Quarterly Spend",
+    xKey: "quarter",
+    columns: ["quarter", "Compute", "Growth"],
+    series: ["compute", "growth"],
+    ...defaultChartFlags,
+  },
+  "charts/success/columns-empty.json": {
+    csv: "label,value\nA,1\nB,2",
+    type: "bar",
+    title: "Empty columns",
+    xKey: "label",
+    columns: ["label", "value"],
+    series: ["value"],
+    ...defaultChartFlags,
+  },
+  "charts/success/currency-percent-cells.json": {
+    csv:
+      'Item,"Cost, USD",Rate,Note\nAlpha,1200,0.125,\n"Beta, Inc.","$1,450.50",12.5%,true\n"Gamma ""quoted""",0,n/a,"line1\nline2"',
+    type: "table",
+    title: "Mixed cells",
+    xKey: "item",
+    columns: ["Item", "Cost, USD", "Rate", "Note"],
+    series: ["cost", "rate"],
+    sortable: false,
+    showTable: true,
+    exportCsv: true,
+  },
+  "charts/success/data-takes-precedence.json": {
+    csv: "x,y\nkept,1",
+    type: "line",
+    title: "Data wins",
+    xKey: "x",
+    columns: ["x", "y"],
+    series: ["y"],
+    ...defaultChartFlags,
+  },
+  "charts/success/equivalent-data.json": {
+    csv: "quarter,Compute,Growth\nQ1,1200,0.12\nQ2,1450,0.2",
+    type: "bar",
+    title: "Quarterly Spend",
+    xKey: "quarter",
+    columns: ["quarter", "Compute", "Growth"],
+    series: ["compute", "growth"],
+    ...defaultChartFlags,
+  },
+  "charts/success/equivalent-rows.json": {
+    csv: "quarter,Compute,Growth\nQ1,1200,0.12\nQ2,1450,0.2",
+    type: "bar",
+    title: "Quarterly Spend",
+    xKey: "quarter",
+    columns: ["quarter", "Compute", "Growth"],
+    series: ["compute", "growth"],
+    ...defaultChartFlags,
+  },
+  "charts/success/line-rows.json": {
+    csv: "month,Latency\n2026-01,120.5\n2026-02,98",
+    type: "line",
+    title: "Latency",
+    xKey: "month",
+    columns: ["month", "Latency"],
+    series: ["latency"],
+    sortable: false,
+    showTable: false,
+    exportCsv: false,
+  },
+  "charts/success/mixed-values.json": {
+    csv: 'Label,Amount,Flag\nTen,"$1,000",true\nTwo,10%,false\nNone,,\nAlpha,apple,true\nTwenty,20,false',
+    type: "table",
+    title: "Mixed values",
+    xKey: "label",
+    columns: ["Label", "Amount", "Flag"],
+    series: ["value"],
+    ...defaultChartFlags,
+  },
+  "charts/success/no-series-table.json": {
+    csv: "name,status\nAlpha,ok\nBeta,failed",
+    type: "table",
+    title: "Data table",
+    xKey: "name",
+    columns: ["name", "status"],
+    series: [],
+    ...defaultChartFlags,
+  },
+  "charts/success/pie-data.json": {
+    csv: "name,value\nA,40\nB,60",
+    type: "pie",
+    title: "Share",
+    xKey: "name",
+    columns: ["name", "value"],
+    series: ["value"],
+    ...defaultChartFlags,
+  },
+  "charts/success/table-rows.json": {
+    csv: "name,value\nAlpha,1\nBeta,2",
+    type: "table",
+    title: "Items",
+    xKey: "name",
+    columns: ["name", "value"],
+    series: ["value"],
+    ...defaultChartFlags,
+  },
+};
+
+const actualChartFiles = new Set(listJsonFiles("charts/success"));
+for (const rel of actualChartFiles) {
+  if (!(rel in chartExpectations)) {
+    fail(`${rel}: missing representative chart expectation`);
+  }
+}
+for (const [rel, expected] of Object.entries(chartExpectations)) {
+  if (!actualChartFiles.has(rel)) {
+    fail(`${rel}: expected representative chart fixture is missing`);
+    continue;
+  }
+  const value = readJson(rel);
+  if (value === undefined) {
+    continue;
+  }
+  const parsed = parseChartArtifact(JSON.stringify(value));
+  checked += 1;
+  if (!parsed.ok) {
+    fail(`${rel}: web parseChartArtifact rejected fixture (${parsed.error})`);
+    continue;
+  }
+  const spec = parsed.spec;
+  const csv = chartSpecToCsv(spec);
+  const mismatches: string[] = [];
+  if (csv !== expected.csv) {
+    mismatches.push(`csv ${JSON.stringify(csv)} != ${JSON.stringify(expected.csv)}`);
+  }
+  if (spec.type !== expected.type) {
+    mismatches.push(`type ${spec.type} != ${expected.type}`);
+  }
+  if (spec.title !== expected.title) {
+    mismatches.push(`title ${spec.title} != ${expected.title}`);
+  }
+  if (spec.xKey !== expected.xKey) {
+    mismatches.push(`xKey ${spec.xKey} != ${expected.xKey}`);
+  }
+  const columnLabels = spec.columns.map((column) => column.label);
+  if (JSON.stringify(columnLabels) !== JSON.stringify(expected.columns)) {
+    mismatches.push(`columns ${JSON.stringify(columnLabels)} != ${JSON.stringify(expected.columns)}`);
+  }
+  const seriesKeys = spec.series.map((series) => series.key);
+  if (JSON.stringify(seriesKeys) !== JSON.stringify(expected.series)) {
+    mismatches.push(`series ${JSON.stringify(seriesKeys)} != ${JSON.stringify(expected.series)}`);
+  }
+  if (
+    spec.sortable !== expected.sortable ||
+    spec.showTable !== expected.showTable ||
+    spec.exportCsv !== expected.exportCsv
+  ) {
+    mismatches.push(
+      `flags sortable=${spec.sortable} showTable=${spec.showTable} exportCsv=${spec.exportCsv}`,
+    );
+  }
+  for (const mismatch of mismatches) {
+    fail(`${rel}: web chart normalization mismatch (${mismatch})`);
+  }
+}
+
+for (const rel of listJsonFiles("charts/invalid")) {
+  const value = readJson(rel);
+  if (value === undefined) {
+    continue;
+  }
+  const parsed = parseChartArtifact(JSON.stringify(value));
+  checked += 1;
+  if (parsed.ok) {
+    fail(`${rel}: web parseChartArtifact unexpectedly accepted invalid fixture`);
   }
 }
 
