@@ -2943,3 +2943,210 @@ fn installed_release_gui_broken_install_reset_fails_closed_zero_unrelated_connec
         Duration::from_millis(300),
     );
 }
+
+#[test]
+#[ignore = "explicit opt-in release qualification; requires local packaging build; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test release_check -- --include-ignored --test-threads=1"]
+fn installed_release_gui_web_parity_and_comparison_opt_in() {
+    let _guard = serial();
+    require_artifacts();
+    let root = test_root("installed web parity");
+    let paths = IsolatedPaths::create(&root);
+    fs::create_dir_all(paths.temp.join("runtime")).expect("create isolated runtime temp");
+    let copied_installer = copy_installer_to_fresh_dir(&paths, &root);
+    let install_dir = root.join("Web Parity Install With Spaces");
+    let log = root.join("parity-install.log");
+    let installed = run_program(
+        &copied_installer,
+        &installer_args(&install_dir, &log, false),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        installed.success(),
+        "isolated web-parity install failed: {}",
+        installed.diagnostics()
+    );
+
+    let fixture = ReleaseFixtureServer::start(&paths, &root, None, "parity");
+    let port: u16 = fixture
+        .base_url()
+        .rsplit(':')
+        .next()
+        .and_then(|value| value.parse().ok())
+        .expect("fixture port");
+    let server_arg = format!("--server={}", fixture.base_url());
+    let mut desktop = DesktopProcess::launch(&install_dir, &[server_arg], &paths, &root, "parity");
+    let pid = desktop.child.as_ref().expect("desktop process").id();
+    desktop.wait_window();
+
+    wait_uia_contains(
+        pid,
+        "connected installed parity desktop",
+        &["Connection: Connected", "Parity answer review"],
+        Duration::from_secs(20),
+        &paths,
+    );
+
+    // Select the parity answer thread through the installed app's real sidebar.
+    uia_invoke(pid, "Parity answer review", true, &paths);
+    let parity_dump = wait_uia_contains(
+        pid,
+        "installed parity math, charts and HTML outcomes",
+        &[
+            "Parity math answer ready",
+            "\\int_0^1 x^2 \\, dx = \\frac{1}{3}",
+            "Chart preview: Latency by release train",
+            "Chart preview: Cached response trend",
+            "Requested chart type: Area",
+            "Requested chart type: Pie",
+            "SVG preview image: Release Metrics Diagram",
+            "HTML source preview: Release Checklist",
+            "Export .html",
+        ],
+        Duration::from_secs(25),
+        &paths,
+    );
+    assert!(
+        parity_dump.contains("Open in Browser is unavailable")
+            || parity_dump.contains("Open in Browser is unavailable:")
+            || parity_dump.contains("inert"),
+        "installed HTML preview must expose inert/unavailable guidance:\n{parity_dump}"
+    );
+    assert!(
+        !parity_dump
+            .lines()
+            .any(|line| line.starts_with("Heading\tRelease Checklist")),
+        "HTML fixture must remain inert source, not rendered heading markup:\n{parity_dump}"
+    );
+    let screenshot = root.join("installed-parity.png");
+    let shot = run_uia(pid, "screenshot", None, Some(&screenshot), false, &paths);
+    assert!(
+        shot.success(),
+        "installed parity screenshot capture failed: {}",
+        shot.diagnostics()
+    );
+    assert!(
+        screenshot.is_file()
+            && fs::metadata(&screenshot)
+                .expect("screenshot metadata")
+                .len()
+                > 0,
+        "installed parity screenshot missing at {}; capture output: {}",
+        screenshot.display(),
+        shot.stdout
+    );
+
+    // Long saved conversation: 1000 parent-linked turns; virtualized tail remains readable.
+    uia_invoke(pid, "Long saved conversation", true, &paths);
+    wait_uia_contains(
+        pid,
+        "installed long saved conversation tail",
+        &["Long saved answer 1000 displays the tail."],
+        Duration::from_secs(20),
+        &paths,
+    );
+
+    // Comparison + approval + 120-segment candidate stream + explicit adoption.
+    uia_invoke(pid, "Compare approval review", true, &paths);
+    wait_uia_contains(
+        pid,
+        "installed compare thread selected",
+        &["Original compare answer."],
+        Duration::from_secs(20),
+        &paths,
+    );
+    uia_invoke(pid, "Compare with another model", false, &paths);
+    wait_uia_contains(
+        pid,
+        "comparison split view opened",
+        &["Compare models", "Run candidate"],
+        Duration::from_secs(15),
+        &paths,
+    );
+    uia_invoke(pid, "Run candidate", false, &paths);
+    let turn_log = fixture.wait_log_contains("TURN thread=thread-compare", Duration::from_secs(15));
+    for expected in [
+        "\"parentTurnId\":null",
+        "\"modelId\":\"opencode-go/glm-5\"",
+        "\"readOnlyMemory\":true",
+        "\"input\":\"Compare release readiness.\"",
+        "\"clientMessageId\":\"desktop-",
+    ] {
+        assert!(
+            turn_log.contains(expected),
+            "comparison candidate wire request missing {expected}:\n{turn_log}"
+        );
+    }
+    wait_uia_contains(
+        pid,
+        "comparison candidate approval card",
+        &["Approve", "Always allow in thread", "Deny"],
+        Duration::from_secs(20),
+        &paths,
+    );
+    uia_invoke(pid, "Approve", false, &paths);
+    fixture.wait_log_contains(
+        "APPROVAL thread=thread-compare approval=apr-release-turn-compare-candidate-1 body={\"decision\":\"approve\"}",
+        Duration::from_secs(10),
+    );
+    fixture.wait_log_contains(
+        "SSE_COMPLETE thread=thread-compare",
+        Duration::from_secs(30),
+    );
+    let restored_dump = wait_uia_contains(
+        pid,
+        "comparison candidate completed and original branch restored",
+        &[
+            "Candidate stream complete.",
+            "Original branch active; candidate branch preserved.",
+            "Adopt candidate",
+        ],
+        Duration::from_secs(25),
+        &paths,
+    );
+    assert!(
+        !restored_dump.contains("Candidate stream failed"),
+        "candidate must complete cleanly"
+    );
+    fixture.wait_log_contains(
+        "REVERT thread=thread-compare body={\"toTurnId\":\"turn-compare-1\"}",
+        Duration::from_secs(10),
+    );
+    uia_invoke(pid, "Adopt candidate", false, &paths);
+    wait_uia_contains(
+        pid,
+        "comparison adopted candidate branch",
+        &["Candidate branch active; original branch preserved."],
+        Duration::from_secs(20),
+        &paths,
+    );
+    fixture.wait_log_contains(
+        "REVERT thread=thread-compare body={\"toTurnId\":\"turn-compare-candidate-1\"}",
+        Duration::from_secs(10),
+    );
+    let verify_log = fixture.log_text();
+    assert_eq!(
+        verify_log.matches("TURN thread=thread-compare").count(),
+        1,
+        "exactly one comparison candidate POST expected:\n{verify_log}"
+    );
+    assert_eq!(
+        verify_log.matches("APPROVAL thread=thread-compare").count(),
+        1,
+        "exactly one approval decision POST expected:\n{verify_log}"
+    );
+
+    let mut fixture = fixture;
+    assert!(fixture.is_alive());
+    desktop.close_gracefully(None);
+    assert_no_processes_under(&install_dir, "after web-parity desktop exit");
+    assert!(
+        fixture.is_alive(),
+        "web-parity external fixture must survive installed desktop exit"
+    );
+    fixture.stop("parity");
+    assert!(
+        wait_port_closed(port, Duration::from_secs(5)),
+        "web-parity fixture should release its port after stop"
+    );
+}
