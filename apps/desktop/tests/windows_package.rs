@@ -1,0 +1,1116 @@
+#![cfg(windows)]
+//! Windows packaging, installer, managed bundled-server, and isolated-fixture integration tests
+//! for task 11.04. Every test writes only under `apps/desktop/target/test-data/windows-package`
+//! (or reads the packaging output under `apps/desktop/target/windows-package`). No global Bun,
+//! Rust, provider credentials or real user profile data are used by spawned processes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anvil_client::protocol::api::{
+    CreateThreadRequest, ModelCatalog, ThreadSnapshot, ThreadSummary, TurnStatus,
+};
+use anvil_client::protocol::events::TurnItemKind;
+use anvil_client::{AttachmentUpload, Client};
+use anvil_desktop::app;
+use anvil_desktop::app::{AppState, ConnectionStatus, DEFAULT_WINDOW_SIZE, LoadState, SceneMode};
+use anvil_desktop::views::composer::COMPOSER_INPUT_KEY;
+use anvil_desktop::views::sidebar::LocalDate;
+use anvil_desktop::worker::{FakeClock, HttpTransport, RuntimeState};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SYNTHETIC_SECRET: &str = "anvil-synthetic-sentinel-9f3c2e7a-not-a-real-credential";
+const BUILTIN_SKILLS: [&str; 5] = [
+    "ambiguity-clarifier",
+    "code-debug",
+    "comparison-decision",
+    "structured-explainer",
+    "technical-writing",
+];
+
+static SERIAL: Mutex<()> = Mutex::new(());
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .canonicalize()
+        .expect("canonical repository root")
+}
+
+fn package_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("windows-package")
+}
+
+fn stage_dir() -> PathBuf {
+    package_root().join("stage")
+}
+
+fn installer_path() -> PathBuf {
+    package_root().join(format!("Anvil-Desktop-Setup-{APP_VERSION}.exe"))
+}
+
+fn payload_zip_path() -> PathBuf {
+    package_root().join(format!("Anvil-Desktop-Payload-{APP_VERSION}.zip"))
+}
+
+fn test_base() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-data")
+        .join("windows-package")
+}
+
+fn test_root(name: &str) -> PathBuf {
+    let base = test_base();
+    fs::create_dir_all(&base).expect("create windows-package test base under target");
+    let base_canonical = base
+        .canonicalize()
+        .expect("canonical test base under target");
+    let mut attempt = 0u32;
+    loop {
+        let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after unix epoch")
+            .as_nanos();
+        let candidate = base.join(format!(
+            "{name}-{}-{id}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                let canonical = candidate.canonicalize().expect("canonical fresh test root");
+                assert!(
+                    canonical.starts_with(&base_canonical),
+                    "test root escaped ignored target base: {}",
+                    canonical.display()
+                );
+                return candidate;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                attempt += 1;
+                assert!(
+                    attempt < 32,
+                    "could not allocate a fresh exclusive test root under {}",
+                    base.display()
+                );
+            }
+            Err(error) => panic!(
+                "create fresh exclusive test root under {}: {error}",
+                candidate.display()
+            ),
+        }
+    }
+}
+
+fn require_artifacts() {
+    for path in [installer_path(), payload_zip_path(), stage_dir()] {
+        assert!(
+            path.exists(),
+            "packaging artifact missing at {}; run powershell -NoProfile -ExecutionPolicy Bypass -File apps/desktop/packaging/windows/build.ps1 from the repository root first, then run this explicit packaging suite with --include-ignored --test-threads=1",
+            path.display()
+        );
+    }
+}
+
+fn system_env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+struct IsolatedPaths {
+    home: PathBuf,
+    appdata: PathBuf,
+    localappdata: PathBuf,
+    temp: PathBuf,
+    rune_dirs: PathBuf,
+    programs: PathBuf,
+    desktop: PathBuf,
+}
+
+impl IsolatedPaths {
+    fn create(root: &Path) -> Self {
+        let paths = Self {
+            home: root.join("user").join("home"),
+            appdata: root.join("user").join("appdata"),
+            localappdata: root.join("user").join("localappdata"),
+            temp: root.join("user").join("temp"),
+            rune_dirs: root.join("rune-dirs"),
+            programs: root.join("shell").join("Programs"),
+            desktop: root.join("shell").join("Desktop"),
+        };
+        for dir in [
+            &paths.home,
+            &paths.appdata,
+            &paths.localappdata,
+            &paths.temp,
+            &paths.rune_dirs,
+            &paths.programs,
+            &paths.desktop,
+        ] {
+            fs::create_dir_all(dir).expect("create isolated environment directory");
+        }
+        paths
+    }
+
+    fn app_data_dir(&self) -> PathBuf {
+        self.rune_dirs.join("data").join("com.anvil.desktop")
+    }
+
+    fn envs(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let system_root =
+            system_env_value("SystemRoot").unwrap_or_else(|| r"C:\Windows".to_owned());
+        let path = format!(r"{system_root}\System32;{system_root}");
+        let mut envs: Vec<(String, String)> = Vec::new();
+        for key in [
+            "SystemRoot",
+            "WINDIR",
+            "ComSpec",
+            "OS",
+            "PATHEXT",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "SystemDrive",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+        ] {
+            if let Some(value) = system_env_value(key) {
+                envs.push((key.to_owned(), value));
+            }
+        }
+        let mut set = |key: &str, value: String| {
+            if let Some(existing) = envs.iter_mut().find(|(k, _)| k == key) {
+                existing.1 = value;
+            } else {
+                envs.push((key.to_owned(), value));
+            }
+        };
+        set("PATH", path);
+        set("USERPROFILE", self.home.display().to_string());
+        set("HOME", self.home.display().to_string());
+        set("APPDATA", self.appdata.display().to_string());
+        set("LOCALAPPDATA", self.localappdata.display().to_string());
+        set("TEMP", self.temp.display().to_string());
+        set("TMP", self.temp.display().to_string());
+        set("RUNE_DIRS_ROOT", self.rune_dirs.display().to_string());
+        set(
+            "ANVIL_MCP_CONFIG",
+            self.home
+                .join(".anvil")
+                .join("mcp.json")
+                .display()
+                .to_string(),
+        );
+        set(
+            "ANVIL_AUTH_FILE",
+            self.home
+                .join(".anvil")
+                .join("auth.json")
+                .display()
+                .to_string(),
+        );
+        set("ANVIL_SEARCH_PROVIDER", "none".to_owned());
+        set("ANVIL_SANDBOX_PREPARE", "off".to_owned());
+        set("OPENCODE_API_KEY", SYNTHETIC_SECRET.to_owned());
+        set("OPENAI_API_KEY", SYNTHETIC_SECRET.to_owned());
+        set("OPENROUTER_API_KEY", SYNTHETIC_SECRET.to_owned());
+        set(
+            "ANVIL_INSTALLER_PROGRAMS_DIR",
+            self.programs.display().to_string(),
+        );
+        set(
+            "ANVIL_INSTALLER_DESKTOP_DIR",
+            self.desktop.display().to_string(),
+        );
+        for (key, value) in extra {
+            set(key, (*value).to_owned());
+        }
+        envs
+    }
+}
+
+struct CommandOutcome {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+impl CommandOutcome {
+    fn success(&self) -> bool {
+        self.status.success()
+    }
+
+    fn code(&self) -> Option<i32> {
+        self.status.code()
+    }
+
+    fn diagnostics(&self) -> String {
+        format!(
+            "status={:?}\nstdout:\n{}\nstderr:\n{}",
+            self.status, self.stdout, self.stderr
+        )
+    }
+}
+
+fn run_program(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    envs: &[(String, String)],
+) -> CommandOutcome {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("spawn {}: {error}", program.display()));
+    CommandOutcome {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+fn installer_args(install_dir: &Path, log_path: &Path) -> Vec<String> {
+    vec![
+        "/S".to_owned(),
+        format!("/InstallDir={}", install_dir.display()),
+        "/NoShellIntegration".to_owned(),
+        "/NoLaunch".to_owned(),
+        format!("/LogFile={}", log_path.display()),
+    ]
+}
+
+fn powershell_exe() -> PathBuf {
+    let system_root = system_env_value("SystemRoot").unwrap_or_else(|| r"C:\Windows".to_owned());
+    PathBuf::from(system_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+fn write_shortcut(
+    lnk_path: &Path,
+    target_path: &Path,
+    envs: &[(String, String)],
+    paths: &IsolatedPaths,
+) {
+    if let Some(parent) = lnk_path.parent() {
+        fs::create_dir_all(parent).expect("create isolated shortcut directory");
+    }
+    let escaped_lnk = lnk_path.display().to_string().replace('\'', "''");
+    let escaped_target = target_path.display().to_string().replace('\'', "''");
+    let command = format!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{escaped_lnk}'); $s.TargetPath='{escaped_target}'; $s.Save()"
+    );
+    let outcome = run_program(
+        &powershell_exe(),
+        &[
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            command,
+        ],
+        &paths.temp,
+        envs,
+    );
+    assert!(
+        outcome.success(),
+        "creating isolated shortcut failed: {}",
+        outcome.diagnostics()
+    );
+}
+
+fn lock_file_exclusive(path: &Path) -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+        .unwrap_or_else(|error| panic!("lock {} exclusively: {error}", path.display()))
+}
+
+fn assert_no_synthetic_secret_in_tree(root: &Path, label: &str) {
+    let sentinel = SYNTHETIC_SECRET.as_bytes();
+    for (relative, path) in all_files(root) {
+        let length = fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("metadata {}: {error}", path.display()))
+            .len();
+        if length > 16 * 1024 * 1024 {
+            continue;
+        }
+        let bytes =
+            fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        assert!(
+            !bytes
+                .windows(sentinel.len())
+                .any(|window| window == sentinel),
+            "{label} file {relative} leaked the synthetic credential sentinel"
+        );
+    }
+}
+
+fn uninstall_args(install_dir: &Path, log_path: &Path) -> Vec<String> {
+    vec![
+        "/S".to_owned(),
+        "/Uninstall".to_owned(),
+        format!("/InstallDir={}", install_dir.display()),
+        "/NoShellIntegration".to_owned(),
+        "/NoLaunch".to_owned(),
+        format!("/LogFile={}", log_path.display()),
+    ]
+}
+
+fn install_no_shell(
+    paths: &IsolatedPaths,
+    root: &Path,
+    install_dir: &Path,
+    extra_env: &[(&str, &str)],
+) -> CommandOutcome {
+    let log = root.join("install.log");
+    run_program(
+        &installer_path(),
+        &installer_args(install_dir, &log),
+        &paths.temp,
+        &paths.envs(extra_env),
+    )
+}
+
+fn make_junction(link: &Path, target: &Path, paths: &IsolatedPaths) {
+    let system_root = system_env_value("SystemRoot").unwrap_or_else(|| r"C:\Windows".to_owned());
+    let cmd = PathBuf::from(system_root).join("System32").join("cmd.exe");
+    let outcome = run_program(
+        &cmd,
+        &[
+            "/d".to_owned(),
+            "/c".to_owned(),
+            "mklink".to_owned(),
+            "/J".to_owned(),
+            link.display().to_string(),
+            target.display().to_string(),
+        ],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        outcome.success(),
+        "creating isolated junction failed: {}",
+        outcome.diagnostics()
+    );
+}
+
+fn lock_directory_exclusive(path: &Path) -> File {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { win32::create_file_exclusive_directory(wide.as_ptr()) };
+    assert!(
+        handle != -1,
+        "lock directory exclusively {} failed with Win32 handle {handle}",
+        path.display()
+    );
+    unsafe { File::from_raw_handle(handle as RawHandle) }
+}
+
+fn stage_relative_files() -> BTreeMap<String, u64> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, u64>) {
+        for entry in fs::read_dir(dir).expect("read stage directory") {
+            let entry = entry.expect("stage entry");
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(base)
+                    .expect("relative stage path")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, entry.metadata().expect("stage metadata").len());
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    walk(&stage_dir(), &stage_dir(), &mut files);
+    files
+}
+
+fn stage_relative_files_no_manifest() -> BTreeMap<String, u64> {
+    let mut files = stage_relative_files();
+    files.remove("manifest.json");
+    files
+}
+
+fn all_files(root: &Path) -> BTreeMap<String, PathBuf> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, PathBuf>) {
+        for entry in fs::read_dir(dir).expect("read directory") {
+            let entry = entry.expect("directory entry");
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(base)
+                    .expect("relative path")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, path);
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    if root.exists() {
+        walk(root, root, &mut files);
+    }
+    files
+}
+
+fn assert_installed_matches_stage(install_dir: &Path) {
+    let installed = all_files(install_dir);
+    let stage = all_files(&stage_dir());
+    assert!(
+        installed.contains_key(".anvil-install"),
+        "installed layout must have an ownership marker"
+    );
+    for (relative, stage_path) in &stage {
+        let installed_path = installed
+            .get(relative)
+            .unwrap_or_else(|| panic!("installed layout missing {relative}"));
+        let stage_len = fs::metadata(stage_path).expect("stage metadata").len();
+        let installed_len = fs::metadata(installed_path)
+            .expect("installed metadata")
+            .len();
+        assert_eq!(
+            stage_len, installed_len,
+            "installed size differs for {relative}"
+        );
+        if stage_len <= 2 * 1024 * 1024
+            || relative == "server/app/index.js"
+            || relative == "server/app/pyodide-worker.ts"
+        {
+            assert_eq!(
+                fs::read(stage_path).expect("read stage file"),
+                fs::read(installed_path).expect("read installed file"),
+                "installed bytes differ for {relative}"
+            );
+        }
+    }
+    for relative in installed.keys() {
+        assert!(
+            relative == ".anvil-install" || stage.contains_key(relative),
+            "unexpected installed file {relative}"
+        );
+    }
+    let marker = fs::read_to_string(install_dir.join(".anvil-install")).expect("read marker");
+    assert!(marker.contains("app=anvil-desktop\n"));
+    assert!(marker.contains(&format!("version={APP_VERSION}\n")));
+    let expected_line = format!("install_dir={}\n", install_dir.display());
+    assert!(
+        marker
+            .to_lowercase()
+            .contains(&expected_line.to_lowercase()),
+        "marker install_dir mismatch:\n{marker}"
+    );
+}
+
+fn wait_for_dir_gone(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !path.exists() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_shortcut_translation(
+    lnk_path: &Path,
+    envs: &[(String, String)],
+    paths: &IsolatedPaths,
+) -> String {
+    let system_root = system_env_value("SystemRoot").unwrap_or_else(|| r"C:\Windows".to_owned());
+    let powershell = PathBuf::from(&system_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let escaped = lnk_path.display().to_string().replace('\'', "''");
+    let command = format!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{escaped}'); [Console]::Out.Write($s.TargetPath)"
+    );
+    let outcome = run_program(
+        &powershell,
+        &[
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            command,
+        ],
+        &paths.temp,
+        envs,
+    );
+    assert!(
+        outcome.success(),
+        "PowerShell shortcut inspection failed: {}",
+        outcome.diagnostics()
+    );
+    outcome.stdout.trim().to_owned()
+}
+
+#[cfg(windows)]
+mod win32 {
+    type Hwnd = isize;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            callback: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, buffer: *mut u16, max_count: i32) -> i32;
+        fn PostMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut std::ffi::c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: isize,
+        ) -> isize;
+    }
+
+    pub unsafe fn create_file_exclusive_directory(file_name: *const u16) -> isize {
+        unsafe {
+            CreateFileW(
+                file_name,
+                0x80000000, // GENERIC_READ allows listing, while share mode omits FILE_SHARE_DELETE
+                3,          // FILE_SHARE_READ | FILE_SHARE_WRITE, no delete: blocks rename/delete
+                std::ptr::null_mut(),
+                3,          // OPEN_EXISTING
+                0x02000000, // FILE_FLAG_BACKUP_SEMANTICS
+                0,
+            )
+        }
+    }
+
+    const WM_CLOSE: u32 = 0x0010;
+
+    struct Search {
+        process_id: u32,
+        found: Hwnd,
+        title: String,
+    }
+
+    unsafe extern "system" fn enum_callback(hwnd: Hwnd, lparam: isize) -> i32 {
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid != search.process_id || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut buffer = [0u16; 512];
+        let len = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+        if len <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buffer[..len as usize]);
+        if title.contains("Anvil") {
+            search.found = hwnd;
+            search.title = title;
+            return 0;
+        }
+        1
+    }
+
+    pub fn find_anvil_window(process_id: u32) -> Option<isize> {
+        let mut search = Search {
+            process_id,
+            found: 0,
+            title: String::new(),
+        };
+        unsafe {
+            EnumWindows(Some(enum_callback), (&mut search as *mut Search) as isize);
+        }
+        if search.found != 0 {
+            Some(search.found)
+        } else {
+            None
+        }
+    }
+
+    pub fn post_close(hwnd: isize) {
+        unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Default tests runnable without built packaging artifacts or port 3001
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_roots_are_fresh_exclusive_under_ignored_target_without_recursive_removal() {
+    let first = test_root("default root check");
+    let base = test_base().canonicalize().expect("canonical test base");
+    let canonical = first.canonicalize().expect("canonical first root");
+    assert!(
+        canonical.starts_with(&base),
+        "root must stay under ignored target/test-data: {}",
+        canonical.display()
+    );
+    let sentinel = first.join("existing-user-file.txt");
+    fs::write(&sentinel, "must survive root allocation").expect("write root sentinel");
+    let second = test_root("default root check");
+    assert_ne!(first, second, "test roots must be unique");
+    assert_eq!(
+        fs::read_to_string(&sentinel).expect("read root sentinel"),
+        "must survive root allocation",
+        "allocating another root must never recursively remove an existing directory"
+    );
+    assert!(
+        second
+            .canonicalize()
+            .expect("canonical second root")
+            .starts_with(&base)
+    );
+}
+
+#[test]
+fn isolated_environment_is_clean_and_uses_synthetic_sentinel_without_real_credentials() {
+    let root = test_root("default env check");
+    let paths = IsolatedPaths::create(&root);
+    let envs = paths.envs(&[]);
+    let map: BTreeMap<String, String> = envs.iter().cloned().collect();
+    assert_eq!(
+        map.get("OPENCODE_API_KEY").map(String::as_str),
+        Some(SYNTHETIC_SECRET)
+    );
+    assert_eq!(
+        map.get("OPENAI_API_KEY").map(String::as_str),
+        Some(SYNTHETIC_SECRET)
+    );
+    assert_eq!(
+        map.get("OPENROUTER_API_KEY").map(String::as_str),
+        Some(SYNTHETIC_SECRET)
+    );
+    assert_eq!(
+        map.get("USERPROFILE").map(PathBuf::from),
+        Some(paths.home.clone())
+    );
+    assert_eq!(map.get("HOME").map(PathBuf::from), Some(paths.home.clone()));
+    assert_eq!(
+        map.get("APPDATA").map(PathBuf::from),
+        Some(paths.appdata.clone())
+    );
+    assert_eq!(
+        map.get("LOCALAPPDATA").map(PathBuf::from),
+        Some(paths.localappdata.clone())
+    );
+    assert_eq!(
+        map.get("RUNE_DIRS_ROOT").map(PathBuf::from),
+        Some(paths.rune_dirs.clone())
+    );
+    assert_eq!(
+        map.get("ANVIL_INSTALLER_PROGRAMS_DIR").map(PathBuf::from),
+        Some(paths.programs.clone())
+    );
+    assert_eq!(
+        map.get("ANVIL_INSTALLER_DESKTOP_DIR").map(PathBuf::from),
+        Some(paths.desktop.clone())
+    );
+    assert!(
+        !map.get("PATH")
+            .expect("isolated PATH")
+            .to_ascii_lowercase()
+            .contains("node_modules"),
+        "PATH must not inherit repository/global tool directories"
+    );
+    let allowed = [
+        "SystemRoot",
+        "WINDIR",
+        "ComSpec",
+        "OS",
+        "PATHEXT",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "SystemDrive",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "PATH",
+        "USERPROFILE",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "RUNE_DIRS_ROOT",
+        "ANVIL_MCP_CONFIG",
+        "ANVIL_AUTH_FILE",
+        "ANVIL_SEARCH_PROVIDER",
+        "ANVIL_SANDBOX_PREPARE",
+        "OPENCODE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANVIL_INSTALLER_PROGRAMS_DIR",
+        "ANVIL_INSTALLER_DESKTOP_DIR",
+    ];
+    for key in map.keys() {
+        assert!(
+            allowed.contains(&key.as_str()),
+            "isolated child environment unexpectedly inherited key {key}"
+        );
+    }
+    let mut command = Command::new("unused");
+    command.env_clear();
+    for (key, value) in &envs {
+        command.env(key, value);
+    }
+    let applied: BTreeMap<String, String> = command
+        .get_envs()
+        .filter_map(|(key, value)| {
+            Some((
+                key.to_string_lossy().into_owned(),
+                value?.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
+    assert_eq!(applied, map);
+}
+
+#[test]
+fn packaged_documentation_and_installer_sources_keep_accuracy_and_safety_contracts() {
+    let packaging = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("packaging")
+        .join("windows");
+    let readme = fs::read_to_string(packaging.join("README.txt")).expect("packaged README source");
+    let readme_normalized = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    for expected in [
+        "unauthenticated loopback",
+        "not an authentication boundary",
+        "readiness token",
+        "any other local program",
+        "manifest.json",
+        "preserved",
+        "unrelated same-name shortcuts",
+        "ANVIL_INSTALLER_PROGRAMS_DIR",
+        "ANVIL_INSTALLER_DESKTOP_DIR",
+    ] {
+        assert!(
+            readme_normalized.contains(expected),
+            "README.txt source must document {expected}"
+        );
+    }
+    for forbidden in [
+        "Only the Anvil Desktop application may connect",
+        "remain outside that boundary",
+    ] {
+        assert!(
+            !readme.contains(forbidden),
+            "README.txt source must not contain the false claim: {forbidden}"
+        );
+    }
+    let core = fs::read_to_string(packaging.join("installer").join("InstallerCore.cs"))
+        .expect("read InstallerCore.cs");
+    for expected in [
+        "manifest_sha256",
+        "EnsureNoReparseTraversal",
+        "EnsureNoReparseTree",
+        "BuildOwnedDeletionPlan",
+        "ValidateShortcutDestinations",
+        "overlaps Anvil Desktop user data",
+        "EnsureFilesDeletable",
+        "DeleteDisposableTree",
+        "Recovery copies were preserved",
+    ] {
+        assert!(
+            core.contains(expected),
+            "InstallerCore.cs must keep safety mechanism {expected}"
+        );
+    }
+    let listing = core.to_ascii_lowercase();
+    assert!(
+        !listing.contains("cmd.exe") && !listing.contains("ping -n 2"),
+        "InstallerCore.cs must not schedule shell-based self deletion"
+    );
+    let uninstaller = fs::read_to_string(packaging.join("installer").join("Uninstaller.cs"))
+        .expect("read Uninstaller.cs");
+    assert!(
+        !uninstaller.to_ascii_lowercase().contains("cmd.exe") && !uninstaller.contains("ping -n 2"),
+        "Uninstaller.cs must not spawn cmd.exe or ping for self deletion"
+    );
+    assert!(
+        uninstaller.contains("RetainSelfWithoutShell"),
+        "Uninstaller.cs must retain its temporary copy without shell execution"
+    );
+    let installer = fs::read_to_string(packaging.join("installer").join("Installer.cs"))
+        .expect("read Installer.cs");
+    assert!(
+        installer.contains("/InstallDir requires a non-empty absolute path."),
+        "Installer.cs must reject explicit empty /InstallDir"
+    );
+    let build = fs::read_to_string(packaging.join("build.ps1")).expect("read build.ps1");
+    for expected in [
+        "Assert-NoReparseChain",
+        "Assert-TreeHasNoReparse",
+        "Remove-DisposableTree",
+        "Remove-SafeFile",
+    ] {
+        assert!(
+            build.contains(expected),
+            "build.ps1 must guard staging cleanup with {expected}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 1: package inventory, layout, manifest, licenses, and secret hygiene
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "explicit opt-in Windows packaging test; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test windows_package -- --include-ignored --test-threads=1"]
+fn package_layout_inventory_manifest_and_secret_hygiene() {
+    let _guard = serial();
+    require_artifacts();
+    let stage = stage_dir();
+    let stage_files = stage_relative_files();
+    let stage_no_manifest = stage_relative_files_no_manifest();
+
+    let required = [
+        "anvil-desktop.exe",
+        "server/runtime/bun.exe",
+        "server/app/launcher.js",
+        "server/app/index.js",
+        "server/app/pyodide-worker.ts",
+        "server/app/pyodide.asm.mjs",
+        "server/app/pyodide.asm.wasm",
+        "server/app/python_stdlib.zip",
+        "server/app/pyodide-lock.json",
+        "server/web/index.html",
+        "server/web/fonts/openmono-1.001/OFL.txt",
+        "server/web/fonts/openmono-1.001/OpenMono-Regular.woff2",
+        "server/web/fonts/openmono-1.001/OpenMono-Bold.woff2",
+        "server/web/fonts/openmono-1.001/OpenMono-Italic.woff2",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.txt",
+        "README.txt",
+        "licenses/OpenMono-OFL.txt",
+        "Uninstall.exe",
+        "manifest.json",
+    ];
+    for relative in required {
+        let info = fs::metadata(stage.join(relative))
+            .unwrap_or_else(|_| panic!("missing packaged file {relative}"));
+        assert!(info.len() > 0, "packaged file is empty: {relative}");
+    }
+
+    let skill_count = stage_files
+        .keys()
+        .filter(|path| path.starts_with("server/skills/") && path.ends_with("/SKILL.md"))
+        .count();
+    assert_eq!(skill_count, BUILTIN_SKILLS.len(), "built-in skill count");
+    for skill in BUILTIN_SKILLS {
+        let relative = format!("server/skills/{skill}/SKILL.md");
+        assert!(
+            stage.join(&relative).is_file(),
+            "packaged skill missing: {relative}"
+        );
+        assert_eq!(
+            fs::read(stage.join(&relative)).expect("read packaged skill"),
+            fs::read(
+                repo_root()
+                    .join("packages/skills/skills")
+                    .join(skill)
+                    .join("SKILL.md")
+            )
+            .expect("read source skill"),
+            "packaged skill differs from source: {relative}"
+        );
+    }
+
+    let bundled_skills = fs::read_dir(stage.join("server/skills"))
+        .expect("read packaged skills dir")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .count();
+    assert_eq!(bundled_skills, BUILTIN_SKILLS.len());
+
+    for relative in stage_files.keys() {
+        let lower = relative.to_ascii_lowercase();
+        let components: Vec<&str> = lower.split('/').collect();
+        for component in &components {
+            assert!(
+                !matches!(
+                    *component,
+                    "node_modules" | ".git" | ".github" | ".env" | ".anvil"
+                ),
+                "package must not contain development/secret path: {relative}"
+            );
+        }
+        assert!(
+            !component_is_env_file(&lower),
+            "package must not contain .env files: {relative}"
+        );
+    }
+    assert!(
+        !stage_files.keys().any(|path| {
+            path.contains("/target/")
+                || path.starts_with("target/")
+                || path.starts_with("packages/")
+                || path.starts_with("apps/")
+        }),
+        "package must not contain repository source trees"
+    );
+
+    assert_eq!(
+        fs::read(stage.join("LICENSE")).expect("packaged LICENSE"),
+        fs::read(repo_root().join("LICENSE")).expect("root LICENSE"),
+        "root MIT license must be shipped unchanged"
+    );
+    assert_eq!(
+        fs::read(stage.join("licenses/OpenMono-OFL.txt")).expect("packaged OFL license"),
+        fs::read(repo_root().join("apps/web/public/fonts/openmono-1.001/OFL.txt"))
+            .expect("source OFL license"),
+        "OpenMono OFL license must be shipped unchanged"
+    );
+    let readme = fs::read_to_string(stage.join("README.txt")).expect("packaged README");
+    for expected in [
+        "%APPDATA%",
+        "OPENCODE_API_KEY",
+        "ANVIL_SERVER_URL",
+        "ANVIL_MCP_CONFIG",
+        "No global Bun",
+        "shutdown",
+        "unauthenticated loopback",
+        "not an authentication boundary",
+        "readiness token",
+        "manifest.json",
+        "preserved",
+    ] {
+        assert!(
+            readme.contains(expected),
+            "README.txt must document {expected}"
+        );
+    }
+    for forbidden in [
+        "Only the Anvil Desktop application may connect",
+        "remain outside that boundary",
+    ] {
+        assert!(
+            !readme.contains(forbidden),
+            "README.txt must not repeat the false exclusivity claim: {forbidden}"
+        );
+    }
+    let notices = fs::read_to_string(stage.join("THIRD_PARTY_NOTICES.txt"))
+        .expect("packaged THIRD_PARTY_NOTICES");
+    assert!(notices.contains("OpenMono"));
+    assert!(notices.contains("SIL Open Font License"));
+    assert!(notices.contains("Pyodide"));
+    assert!(notices.contains("Bun"));
+
+    let manifest_path = stage.join("manifest.json");
+    let manifest_text = fs::read_to_string(&manifest_path).expect("read manifest.json");
+    assert!(
+        manifest_text.contains("\"app\":  \"anvil-desktop\"")
+            || manifest_text.contains("\"app\": \"anvil-desktop\"")
+    );
+    assert!(manifest_text.contains(APP_VERSION));
+    let manifest_sha_count = manifest_text.matches("\"sha256\"").count();
+    assert_eq!(
+        manifest_sha_count,
+        stage_no_manifest.len(),
+        "manifest must hash every payload file except itself"
+    );
+    for relative in stage_no_manifest.keys() {
+        assert!(
+            manifest_text.contains(relative),
+            "manifest missing payload path {relative}"
+        );
+    }
+
+    let installer_info = fs::metadata(installer_path()).expect("installer metadata");
+    let payload_info = fs::metadata(payload_zip_path()).expect("payload metadata");
+    assert!(installer_info.len() > payload_info.len());
+    let mut installer = File::open(installer_path()).expect("open installer");
+    let total = installer.metadata().expect("installer metadata").len();
+    use std::io::{Seek, SeekFrom};
+    installer
+        .seek(SeekFrom::End(-56))
+        .expect("seek installer footer");
+    let mut footer = [0u8; 56];
+    installer
+        .read_exact(&mut footer)
+        .expect("read installer footer");
+    assert_eq!(&footer[..8], b"ANVILPKG");
+    let offset = i64::from_le_bytes(footer[8..16].try_into().unwrap());
+    let length = i64::from_le_bytes(footer[16..24].try_into().unwrap());
+    assert!(offset > 0 && length > 0);
+    assert_eq!(
+        offset as u64 + length as u64 + 56,
+        total,
+        "installer footer bounds must cover the embedded payload"
+    );
+    assert_eq!(length as u64, payload_info.len());
+
+    // Secret hygiene is checked without reading any real root .env or credentials: the stage
+    // inventory forbids development/secret paths and must not contain the synthetic sentinel
+    // injected into every isolated child process environment by these tests.
+    assert_no_synthetic_secret_in_tree(&stage, "packaged stage");
+
+    let build_info =
+        fs::read_to_string(package_root().join("build-info.json")).expect("read build-info.json");
+    assert!(build_info.contains(&payload_info.len().to_string()));
+    assert!(build_info.contains(&installer_info.len().to_string()));
+}
+
+fn component_is_env_file(lower_path: &str) -> bool {
+    lower_path
+        .split('/')
+        .any(|component| component == ".env" || component.starts_with(".env."))
+}
