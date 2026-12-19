@@ -677,6 +677,544 @@ fn assert_no_synthetic_secret_in_tree(root: &Path, label: &str) {
     }
 }
 
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+    listener.local_addr().expect("ephemeral address").port()
+}
+
+fn ensure_port_free(port: u16) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|error| {
+        panic!(
+            "port {port} must be free before this isolated release check; stop any unrelated listener first: {error}"
+        )
+    });
+    drop(listener);
+}
+
+fn wait_port_closed(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let address: SocketAddr = format!("127.0.0.1:{port}")
+            .parse()
+            .expect("loopback address");
+        if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Own exclusive unrelated loopback listener used to prove the broken-install path never
+/// attempts even a transport connection before or after Reset server.
+struct ExclusiveLoopbackListener {
+    listener: TcpListener,
+    observed: Vec<String>,
+}
+
+impl ExclusiveLoopbackListener {
+    fn bind(port: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|error| {
+            panic!(
+                "port {port} must be free for the exclusive broken-install regression listener; stop any unrelated listener first: {error}"
+            )
+        });
+        listener
+            .set_nonblocking(true)
+            .expect("set exclusive regression listener nonblocking");
+        Self {
+            listener,
+            observed: Vec::new(),
+        }
+    }
+
+    fn drain_connections(&mut self) {
+        loop {
+            match self.listener.accept() {
+                Ok((mut stream, address)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+                    let mut buffer = [0u8; 2048];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let request_line = String::from_utf8_lossy(&buffer[..read])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    self.observed.push(format!("{address} {request_line}"));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    self.observed.push(format!(
+                        "listener error indicating a connection attempt: {error}"
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    fn assert_no_connections_for(&mut self, label: &str, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        loop {
+            self.drain_connections();
+            assert!(
+                self.observed.is_empty(),
+                "{label}: observed unexpected connection(s) to the exclusive unrelated listener on 127.0.0.1:3001: {:?}",
+                self.observed
+            );
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            thread::sleep((deadline - now).min(Duration::from_millis(25)));
+        }
+    }
+}
+
+struct RawHttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl RawHttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn raw_http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> io::Result<RawHttpResponse> {
+    let address: SocketAddr = format!("127.0.0.1:{port}")
+        .parse()
+        .expect("loopback address");
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()?;
+    let mut response = Vec::new();
+    stream.take(4 * 1024 * 1024).read_to_end(&mut response)?;
+    let head_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| io::Error::other("incomplete HTTP response headers"))?;
+    let head = String::from_utf8_lossy(&response[..head_end]).into_owned();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::other("missing HTTP status"))?;
+    let mut parsed_headers = Vec::new();
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            parsed_headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    Ok(RawHttpResponse {
+        status,
+        headers: parsed_headers,
+        body: response[head_end + 4..].to_vec(),
+    })
+}
+
+fn assert_health_contract(port: u16) {
+    let response = raw_http_request(
+        port,
+        "GET",
+        "/api/health",
+        &[("Accept", "application/json")],
+        &[],
+    )
+    .expect("raw health request");
+    assert_eq!(response.status, 200, "health HTTP status");
+    let media_type = response
+        .header("content-type")
+        .expect("health Content-Type")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    assert_eq!(media_type, "application/json", "health media type");
+    assert!(
+        response.header("transfer-encoding").is_none(),
+        "health must use Content-Length framing"
+    );
+    let content_length: usize = response
+        .header("content-length")
+        .expect("health Content-Length")
+        .parse()
+        .expect("numeric health Content-Length");
+    assert_eq!(content_length, response.body.len());
+    let expected = format!("{{\"ok\":true,\"version\":\"{APP_VERSION}\"}}");
+    assert_eq!(String::from_utf8_lossy(&response.body), expected);
+}
+
+fn wait_health(port: u16, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match raw_http_request(
+            port,
+            "GET",
+            "/api/health",
+            &[("Accept", "application/json")],
+            &[],
+        ) {
+            Ok(response) if response.status == 200 => {
+                assert_health_contract(port);
+                return;
+            }
+            Ok(response) => {
+                if Instant::now() >= deadline {
+                    panic!(
+                        "timed out waiting for health on port {port}; last HTTP status {}",
+                        response.status
+                    );
+                }
+            }
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    panic!("timed out waiting for health on port {port}: {error}");
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win32 window, process-image and UIA helpers
+// ---------------------------------------------------------------------------
+
+mod win32 {
+    use std::path::Path;
+
+    type Hwnd = isize;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        size: u32,
+        usage: u32,
+        process_id: u32,
+        default_heap_id: usize,
+        module_id: u32,
+        threads: u32,
+        parent_process_id: u32,
+        pri_class_base: i32,
+        flags: u32,
+        exe_file: [u16; 260],
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            callback: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, buffer: *mut u16, max_count: i32) -> i32;
+        fn PostMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> isize;
+        fn QueryFullProcessImageNameW(
+            process: isize,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    const WM_CLOSE: u32 = 0x0010;
+
+    struct Search {
+        process_id: u32,
+        found: Hwnd,
+    }
+
+    unsafe extern "system" fn enum_callback(hwnd: Hwnd, lparam: isize) -> i32 {
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid != search.process_id || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut buffer = [0u16; 512];
+        let len = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+        if len <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buffer[..len as usize]);
+        if title == "Anvil" {
+            search.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    pub fn find_anvil_window(process_id: u32) -> Option<isize> {
+        let mut search = Search {
+            process_id,
+            found: 0,
+        };
+        unsafe {
+            EnumWindows(Some(enum_callback), (&mut search as *mut Search) as isize);
+        }
+        (search.found != 0).then_some(search.found)
+    }
+
+    pub fn post_close(hwnd: isize) {
+        unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+
+    pub fn processes_under(root: &Path) -> Vec<(u32, String)> {
+        let normalized_root = root
+            .canonicalize()
+            .unwrap_or_else(|_| root.to_path_buf())
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let prefix = if normalized_root.ends_with('\\') {
+            normalized_root
+        } else {
+            format!("{normalized_root}\\")
+        };
+        let mut found = Vec::new();
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(0x0000_0002, 0);
+            if snapshot == -1 || snapshot == 0 {
+                return found;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut ok = Process32FirstW(snapshot, &mut entry) != 0;
+            while ok {
+                let pid = entry.process_id;
+                if pid != 0 {
+                    let handle = OpenProcess(0x1000, 0, pid);
+                    if handle != 0 {
+                        let mut buffer = [0u16; 1024];
+                        let mut size = buffer.len() as u32;
+                        if QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size)
+                            != 0
+                        {
+                            let path = String::from_utf16_lossy(&buffer[..size as usize])
+                                .to_ascii_lowercase();
+                            if path.starts_with(&prefix) {
+                                found.push((
+                                    pid,
+                                    String::from_utf16_lossy(&buffer[..size as usize]),
+                                ));
+                            }
+                        }
+                        CloseHandle(handle);
+                    }
+                }
+                entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+                ok = Process32NextW(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+        }
+        found
+    }
+}
+
+fn assert_no_processes_under(root: &Path, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let found = win32::processes_under(root);
+        if found.is_empty() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "{label}: orphaned processes still run from {}: {found:?}",
+                root.display()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct DesktopProcess {
+    child: Option<Child>,
+    log_path: PathBuf,
+    exited: bool,
+}
+
+impl DesktopProcess {
+    fn launch(
+        install_dir: &Path,
+        args: &[String],
+        paths: &IsolatedPaths,
+        root: &Path,
+        label: &str,
+    ) -> Self {
+        let log_path = root.join(format!("{label}-desktop.log"));
+        let log = File::create(&log_path).expect("create desktop log");
+        let log_err = log.try_clone().expect("clone desktop log");
+        let exe = install_dir.join("anvil-desktop.exe");
+        let mut command = Command::new(&exe);
+        command
+            .args(args)
+            .current_dir(&paths.home)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err));
+        for (key, value) in paths.envs(&[]) {
+            command.env(key, value);
+        }
+        let child = command
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn installed desktop {}: {error}", exe.display()));
+        Self {
+            child: Some(child),
+            log_path,
+            exited: false,
+        }
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn wait_window(&mut self) -> isize {
+        let pid = self.child.as_ref().expect("running desktop process").id();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            if let Some(hwnd) = win32::find_anvil_window(pid) {
+                return hwnd;
+            }
+            let child = self.child.as_mut().expect("running desktop");
+            if let Ok(Some(status)) = child.try_wait() {
+                self.exited = true;
+                panic!(
+                    "installed desktop exited before opening its window: {status}; log:\n{}",
+                    self.log()
+                );
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.exited = true;
+                panic!(
+                    "installed desktop did not open a visible Anvil window; log:\n{}",
+                    self.log()
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn close_gracefully(&mut self, expected_port: Option<u16>) {
+        let pid = self.child.as_ref().expect("running desktop process").id();
+        let hwnd = self
+            .wait_window_or_running(pid)
+            .expect("Anvil window handle");
+        win32::post_close(hwnd);
+        let exit_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let child = self.child.as_mut().expect("running desktop");
+            match child.try_wait().expect("poll desktop process") {
+                Some(status) => {
+                    self.exited = true;
+                    assert!(
+                        status.success(),
+                        "installed desktop WM_CLOSE exit was not clean: {status}; log:\n{}",
+                        self.log()
+                    );
+                    break;
+                }
+                None if Instant::now() >= exit_deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.exited = true;
+                    panic!(
+                        "installed desktop did not exit within 15s after WM_CLOSE; log:\n{}",
+                        self.log()
+                    );
+                }
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        if let Some(port) = expected_port {
+            assert!(
+                wait_port_closed(port, Duration::from_secs(5)),
+                "managed server port {port} remained open after installed desktop exit; log:\n{}",
+                self.log()
+            );
+        }
+    }
+
+    fn wait_window_or_running(&self, pid: u32) -> Option<isize> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(hwnd) = win32::find_anvil_window(pid) {
+                return Some(hwnd);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn close_or_kill(&mut self) {
+        if self.exited {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            if let Ok(None) = child.try_wait() {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+        self.exited = true;
+    }
+}
+
+impl Drop for DesktopProcess {
+    fn drop(&mut self) {
+        self.close_or_kill();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Default tests: clean checkout, no artifacts, no GUI, no network
 // ---------------------------------------------------------------------------
@@ -1639,4 +2177,248 @@ fn installed_release_lifecycle_upgrade_rollback_uninstall_preserves_data_opt_in(
     for (path, hash) in &data_hashes {
         assert_eq!(&sha256_file(path), hash, "shortcut uninstall changed data");
     }
+}
+
+#[test]
+#[ignore = "explicit opt-in release qualification; requires local packaging build; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test release_check -- --include-ignored --test-threads=1"]
+fn installed_release_gui_managed_server_memory_files_restart_no_orphan_opt_in() {
+    let _guard = serial();
+    require_artifacts();
+    ensure_port_free(3001);
+    let root = test_root("installed managed server");
+    let paths = IsolatedPaths::create(&root);
+    fs::create_dir_all(paths.temp.join("runtime")).expect("create isolated runtime temp");
+    let copied_installer = copy_installer_to_fresh_dir(&paths, &root);
+    let install_dir = root.join("Managed Install With Spaces");
+    let log = root.join("managed-install.log");
+    let installed = run_program(
+        &copied_installer,
+        &installer_args(&install_dir, &log, false),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        installed.success(),
+        "isolated managed install failed: {}",
+        installed.diagnostics()
+    );
+    assert_eq!(
+        sha256_file(&install_dir.join("anvil-desktop.exe")),
+        load_identity()["desktop_exe_sha256"]
+    );
+
+    let mut desktop = DesktopProcess::launch(&install_dir, &[], &paths, &root, "managed");
+    let pid = desktop.child.as_ref().expect("desktop process").id();
+    desktop.wait_window();
+    wait_health(3001, Duration::from_secs(30));
+    wait_uia_contains(
+        pid,
+        "managed installed desktop connected",
+        &["Connection: Connected"],
+        Duration::from_secs(15),
+        &paths,
+    );
+
+    // Packaged web client is also served by the bundled server.
+    let web_index = raw_http_request(3001, "GET", "/", &[], &[]).expect("web index request");
+    assert_eq!(web_index.status, 200);
+    let content_type = web_index.header("content-type").unwrap_or("");
+    assert!(
+        content_type.to_ascii_lowercase().contains("text/html"),
+        "web index Content-Type: {content_type}"
+    );
+    let web_html = String::from_utf8_lossy(&web_index.body);
+    assert!(
+        web_html.contains("<div id=\"root\">"),
+        "web index body: {web_html}"
+    );
+    assert!(
+        web_html.contains("/assets/index-"),
+        "web index script missing"
+    );
+
+    let client = Client::new("http://127.0.0.1:3001").expect("managed loopback client");
+    assert_eq!(client.health().expect("client health").version, APP_VERSION);
+    let catalog: ModelCatalog = client.catalog().expect("managed catalog");
+    let skill_names: BTreeSet<String> = catalog
+        .skills
+        .iter()
+        .map(|skill| skill.name.clone())
+        .collect();
+    for expected in BUILTIN_SKILLS {
+        assert!(
+            skill_names.contains(expected),
+            "bundled catalog missing skill {expected}: {skill_names:?}"
+        );
+    }
+
+    let project = client
+        .create_project(&CreateProjectRequest {
+            name: "Release Qualification Project".to_owned(),
+            description: Some("Installed memory and files".to_owned()),
+            custom_instructions: Some("Keep release verification isolated.".to_owned()),
+        })
+        .expect("create installed project");
+    let updated_project = client
+        .update_project(
+            &project.id,
+            &UpdateProjectRequest {
+                name: None,
+                description: Some("Updated installed project description".to_owned()),
+                custom_instructions: None,
+            },
+        )
+        .expect("update installed project");
+    assert_eq!(
+        updated_project.description,
+        "Updated installed project description"
+    );
+    let projects = client.list_projects().expect("list installed projects");
+    assert!(
+        projects.iter().any(|item| item.id == project.id
+            && item.description == "Updated installed project description"),
+        "installed project must be listed: {projects:?}"
+    );
+
+    let mut expertise = BTreeMap::new();
+    expertise.insert("rust".to_owned(), ExpertiseLevel::Expert);
+    let profile = client
+        .update_user_profile(&UpdateUserProfileRequest {
+            custom_instructions: Some("Installed release profile instructions.".to_owned()),
+            expertise_map: Some(expertise),
+            style_preferences: None,
+        })
+        .expect("update installed profile");
+    assert_eq!(
+        profile.custom_instructions,
+        "Installed release profile instructions."
+    );
+    let fact = client
+        .create_temporal_fact(&CreateTemporalFactRequest {
+            bucket: FactBucket::SavedMemory,
+            project_id: NullableField::Null,
+            entity: "release".to_owned(),
+            statement: "Installed local release data persists.".to_owned(),
+            confidence: 0.9,
+            pinned: false,
+        })
+        .expect("create installed temporal fact");
+    let memory = client
+        .get_memory_snapshot(None, false)
+        .expect("read installed memory");
+    assert_eq!(
+        memory.profile.custom_instructions,
+        "Installed release profile instructions."
+    );
+    assert!(
+        memory
+            .facts
+            .iter()
+            .any(|item| item.id == fact.id
+                && item.statement == "Installed local release data persists."),
+        "installed memory fact missing: {memory:?}"
+    );
+
+    let thread = client
+        .create_thread(&CreateThreadRequest {
+            title: Some("Installed release persistence".to_owned()),
+            memory_mode: Some(ThreadMemoryMode::Full),
+            project_id: NullableField::Value(project.id.clone()),
+        })
+        .expect("create installed thread");
+    assert_eq!(thread.project_id.as_deref(), Some(project.id.as_str()));
+    let upload_bytes = b"installed release binary file\n\x00\x01\xffpayload".to_vec();
+    let upload = AttachmentUpload::new(
+        "installed-release.bin",
+        "application/octet-stream",
+        upload_bytes.clone(),
+    )
+    .expect("build installed upload");
+    let attachment = client
+        .upload_attachment(&upload, Some(&thread.id))
+        .expect("upload installed attachment");
+    assert_eq!(attachment.thread_id.as_deref(), Some(thread.id.as_str()));
+    assert_eq!(attachment.size_bytes, upload_bytes.len() as u64);
+    let downloaded = client
+        .download_attachment(&attachment.id)
+        .expect("download installed attachment");
+    assert_eq!(downloaded.bytes, upload_bytes);
+    assert_eq!(
+        downloaded.filename.as_deref(),
+        Some("installed-release.bin")
+    );
+
+    let app_data = paths.app_data_dir();
+    let db_path = app_data.join("server").join("anvil.db");
+    let uploads_dir = app_data.join("server").join("uploads");
+    assert!(
+        db_path.is_file() && fs::metadata(&db_path).expect("db metadata").len() > 0,
+        "installed DB missing in isolated app data: {}",
+        db_path.display()
+    );
+    assert!(
+        !install_dir.join("server").join("anvil.db").exists()
+            && !install_dir.join("server").join("uploads").exists(),
+        "server data must not live in the install folder"
+    );
+    assert!(
+        all_files(&uploads_dir)
+            .values()
+            .any(|path| fs::read(path).ok().as_deref() == Some(upload_bytes.as_slice())),
+        "uploaded bytes missing from isolated app data uploads"
+    );
+
+    desktop.close_gracefully(Some(3001));
+    assert_no_processes_under(&install_dir, "after managed desktop exit");
+
+    // Relaunch the installed desktop against the same isolated app data.
+    let mut relaunched =
+        DesktopProcess::launch(&install_dir, &[], &paths, &root, "managed-relaunch");
+    relaunched.wait_window();
+    wait_health(3001, Duration::from_secs(30));
+    let client = Client::new("http://127.0.0.1:3001").expect("relaunched client");
+    let projects = client.list_projects().expect("projects after restart");
+    assert!(
+        projects.iter().any(|item| item.id == project.id
+            && item.description == "Updated installed project description"),
+        "project must persist across installed restart"
+    );
+    let memory = client
+        .get_memory_snapshot(None, false)
+        .expect("memory after restart");
+    assert_eq!(
+        memory.profile.custom_instructions,
+        "Installed release profile instructions."
+    );
+    assert!(
+        memory
+            .facts
+            .iter()
+            .any(|item| item.id == fact.id
+                && item.statement == "Installed local release data persists."),
+        "memory fact must persist across installed restart"
+    );
+    let threads = client.list_threads().expect("threads after restart");
+    assert!(
+        threads
+            .iter()
+            .any(|item| item.id == thread.id && item.title == "Installed release persistence"),
+        "thread must persist across installed restart: {threads:?}"
+    );
+    let snapshot: ThreadSnapshot = client
+        .get_thread_snapshot(&thread.id)
+        .expect("thread snapshot after restart");
+    assert_eq!(snapshot.thread.id, thread.id);
+    let downloaded = client
+        .download_attachment(&attachment.id)
+        .expect("download attachment after restart");
+    assert_eq!(downloaded.bytes, upload_bytes);
+    assert_eq!(
+        downloaded.filename.as_deref(),
+        Some("installed-release.bin")
+    );
+
+    relaunched.close_gracefully(Some(3001));
+    assert_no_processes_under(&install_dir, "after relaunched desktop exit");
+    assert_no_synthetic_secret_in_tree(&app_data, "isolated installed app data");
 }
