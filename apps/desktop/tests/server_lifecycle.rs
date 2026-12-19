@@ -2224,3 +2224,736 @@ fn app_managed_crash_allows_explicit_external_switch() {
     assert!(external.is_running());
     external.stop();
 }
+
+#[test]
+fn discovery_fails_closed_for_marked_installations_with_missing_or_invalid_server_layout() {
+    let _guard = serial();
+    let root = test_root("marked install discovery");
+
+    let missing_server = root.join("marked missing server");
+    fs::create_dir_all(&missing_server).expect("marked install dir");
+    fs::write(missing_server.join(INSTALL_MARKER_FILE), b"marker").expect("write marker");
+    let error = discover_managed_server(&missing_server)
+        .expect_err("marked install missing server folder must fail closed");
+    assert_eq!(
+        error.kind,
+        ManagedServerErrorKind::Discovery,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("missing server"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains(INSTALL_MARKER_FILE),
+        "{}",
+        error.message
+    );
+
+    let server_file = root.join("marked server file");
+    fs::create_dir_all(&server_file).expect("server-file install dir");
+    fs::write(server_file.join(INSTALL_MARKER_FILE), b"marker").expect("write marker");
+    fs::write(server_file.join("server"), b"not a directory").expect("write server file");
+    let error = discover_managed_server(&server_file)
+        .expect_err("non-directory server path must fail closed");
+    assert_eq!(
+        error.kind,
+        ManagedServerErrorKind::Discovery,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("not a directory"),
+        "{}",
+        error.message
+    );
+
+    let marker_dir = root.join("marker is directory");
+    fs::create_dir_all(marker_dir.join(INSTALL_MARKER_FILE)).expect("marker dir");
+    write_package_files(&marker_dir);
+    let error = discover_managed_server(&marker_dir).expect_err("invalid marker must fail closed");
+    assert_eq!(
+        error.kind,
+        ManagedServerErrorKind::Discovery,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("marker is not a file"),
+        "{}",
+        error.message
+    );
+
+    let incomplete_marked = root.join("marked incomplete runtime");
+    fs::create_dir_all(incomplete_marked.join("server")).expect("empty server dir");
+    fs::write(incomplete_marked.join(INSTALL_MARKER_FILE), b"marker").expect("write marker");
+    let error =
+        discover_managed_server(&incomplete_marked).expect_err("missing runtime must fail closed");
+    assert_eq!(
+        error.kind,
+        ManagedServerErrorKind::Discovery,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("missing server/runtime/bun.exe"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn managed_startup_discovery_failure_reset_and_retry_fail_closed_without_fallback() {
+    let _guard = serial();
+    let install_dir = test_root("managed startup broken package");
+    fs::create_dir_all(install_dir.join("server")).expect("empty server dir");
+    let lookup = discover_managed_server(&install_dir);
+    let discovery_error = lookup
+        .as_ref()
+        .err()
+        .cloned()
+        .expect("empty server directory must fail discovery");
+    assert_eq!(
+        discovery_error.kind,
+        ManagedServerErrorKind::Discovery,
+        "{}",
+        discovery_error.message
+    );
+    assert!(
+        discovery_error.message.contains("server/runtime/bun.exe"),
+        "{}",
+        discovery_error.message
+    );
+    let config = resolve_startup_plan(Vec::new(), None, None, lookup.clone())
+        .expect("broken managed package still yields a fail-closed startup plan");
+    assert_eq!(config.source, ServerSource::ManagedPackage);
+    assert_eq!(config.server_url, DEFAULT_SERVER_URL);
+    assert!(config.managed.is_none());
+    assert_eq!(
+        config.managed_error.as_deref(),
+        Some(discovery_error.message.as_str())
+    );
+
+    let mut state = AppState {
+        scene: SceneMode::Workspace,
+        ..AppState::default()
+    };
+    state
+        .configure_startup_server(&config, lookup)
+        .expect("configure broken managed startup");
+    state.preferences = Preferences {
+        theme: ThemePreference::Dark,
+        text_scale_percent: 120,
+        server_url: None,
+    };
+    state.dark = true;
+    state.server_url_input.replace_text(DEFAULT_SERVER_URL);
+    state.settings = SettingsUi::scene_ready(None);
+
+    assert_eq!(
+        state.managed_installation,
+        ManagedServerInstallation::DiscoveryFailed(discovery_error.clone())
+    );
+    assert!(state.managed_active);
+    assert!(!state.managed_ready);
+    assert!(state.managed_server.is_configured());
+    assert!(matches!(
+        state.connection_status,
+        ConnectionStatus::Error(_)
+    ));
+    assert!(
+        state
+            .last_error
+            .as_ref()
+            .is_some_and(|error| error.message.contains("server/runtime/bun.exe"))
+    );
+    assert!(matches!(state.health_status, LoadState::Failed(_)));
+    assert!(!state.runtime.has_transport());
+    assert_eq!(state.runtime.server_url(), None);
+    assert_eq!(state.runtime.generation(), 0);
+    assert_eq!(state.runtime.active_request_count(), 0);
+
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.runtime.has_transport());
+    assert_eq!(rt.state.runtime.server_url(), None);
+    assert_eq!(rt.state.runtime.generation(), 0);
+    assert_eq!(rt.state.runtime.active_request_count(), 0);
+    assert!(!rt.state.startup_started);
+
+    let managed_generation = rt.state.managed_generation;
+    let error_before = rt.state.last_error.clone();
+    let preferences_before = rt.state.preferences.clone();
+    let input_before = rt.state.server_url_input.text.clone();
+    let settings_before = rt.state.settings.clone();
+
+    rt.update(|state, _tx| {
+        assert!(!state.reset_server_preference());
+    });
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let reset_error = rt
+        .state
+        .server_switch_error
+        .clone()
+        .expect("reset failure must be surfaced in settings");
+    assert!(
+        reset_error.contains("Could not reset server:"),
+        "{reset_error}"
+    );
+    assert!(
+        reset_error.contains("server/runtime/bun.exe"),
+        "{reset_error}"
+    );
+    assert_eq!(rt.state.managed_generation, managed_generation);
+    assert_eq!(rt.state.last_error, error_before);
+    assert_eq!(rt.state.preferences, preferences_before);
+    assert_eq!(rt.state.server_url_input.text, input_before);
+    assert_eq!(rt.state.settings, settings_before);
+    assert!(!rt.state.runtime.has_transport());
+    assert_eq!(rt.state.runtime.server_url(), None);
+    assert_eq!(rt.state.runtime.generation(), 0);
+    assert_eq!(rt.state.runtime.active_request_count(), 0);
+    assert!(rt.state.managed_active);
+    assert!(!rt.state.managed_ready);
+    assert!(matches!(
+        rt.state.managed_server.status(),
+        ManagedServerStatus::Failed { .. }
+    ));
+    let alert_text = settings_error_text(&rt);
+    assert!(
+        alert_text.contains("Could not reset server:"),
+        "{alert_text}"
+    );
+    assert!(
+        alert_text.contains("server/runtime/bun.exe"),
+        "{alert_text}"
+    );
+    assert_eq!(
+        rt.state.managed_installation,
+        ManagedServerInstallation::DiscoveryFailed(discovery_error.clone())
+    );
+
+    rt.update(|state, _tx| {
+        assert!(!state.retry());
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(rt.state.managed_generation, managed_generation);
+    assert_eq!(rt.state.runtime.generation(), 0);
+    assert_eq!(rt.state.runtime.server_url(), None);
+    assert!(!rt.state.runtime.has_transport());
+    assert_eq!(rt.state.runtime.active_request_count(), 0);
+    assert!(matches!(
+        rt.state.connection_status,
+        ConnectionStatus::Error(_)
+    ));
+    assert_eq!(rt.state.last_error, error_before);
+    assert_eq!(rt.state.preferences, preferences_before);
+    assert_eq!(rt.state.server_url_input.text, input_before);
+    assert!(matches!(
+        rt.state.managed_server.status(),
+        ManagedServerStatus::Failed { .. }
+    ));
+    assert_eq!(
+        rt.state.managed_installation,
+        ManagedServerInstallation::DiscoveryFailed(discovery_error)
+    );
+}
+
+#[test]
+fn explicit_cli_env_and_saved_startups_with_broken_package_reset_fail_closed() {
+    let _guard = serial();
+    let install_dir = test_root("explicit external broken package");
+    fs::create_dir_all(&install_dir).expect("install dir");
+    fs::write(install_dir.join(INSTALL_MARKER_FILE), b"marker").expect("write marker");
+    let lookup = discover_managed_server(&install_dir)
+        .expect_err("marked install missing server must fail discovery");
+    assert_eq!(
+        lookup.kind,
+        ManagedServerErrorKind::Discovery,
+        "{}",
+        lookup.message
+    );
+    let lookup = Err::<Option<ManagedServerPackage>, _>(lookup);
+
+    struct ExplicitVariant {
+        label: &'static str,
+        origin: &'static str,
+        source: ServerSource,
+        saved: bool,
+        args: &'static [&'static str],
+        env: Option<&'static str>,
+    }
+    let variants = [
+        ExplicitVariant {
+            label: "cli",
+            origin: "http://127.0.0.1:43101",
+            source: ServerSource::Cli,
+            saved: false,
+            args: &["--server", "http://127.0.0.1:43101"],
+            env: None,
+        },
+        ExplicitVariant {
+            label: "env",
+            origin: "http://127.0.0.1:43102",
+            source: ServerSource::Environment,
+            saved: false,
+            args: &[],
+            env: Some("http://127.0.0.1:43102"),
+        },
+        ExplicitVariant {
+            label: "saved",
+            origin: "http://127.0.0.1:43103",
+            source: ServerSource::SavedPreference,
+            saved: true,
+            args: &[],
+            env: None,
+        },
+    ];
+
+    for ExplicitVariant {
+        label,
+        origin,
+        source: expected_source,
+        saved,
+        args,
+        env,
+    } in variants
+    {
+        let args: Vec<String> = args.iter().map(|value| (*value).to_owned()).collect();
+        let saved_preference = saved.then(|| origin.to_owned());
+        let config = resolve_startup_plan(args, env, saved_preference.as_deref(), lookup.clone())
+            .expect("explicit startup plan");
+        assert_eq!(config.source, expected_source, "{label}");
+        assert_eq!(config.server_url, origin, "{label}");
+        assert!(config.managed.is_none(), "{label}");
+        assert!(config.managed_error.is_none(), "{label}");
+
+        let transport = Arc::new(CountingTransport::default());
+        let mut state = AppState::with_runtime(RuntimeState::with_transport_and_clock(
+            transport.clone(),
+            Arc::new(FakeClock::new(0.0)),
+        ));
+        state.scene = SceneMode::Workspace;
+        state.preferences.server_url = saved_preference.clone();
+        state
+            .configure_startup_server(&config, lookup.clone())
+            .expect("configure explicit startup");
+        state.server_url_input.replace_text(origin);
+        assert_eq!(
+            state.managed_installation,
+            ManagedServerInstallation::DiscoveryFailed(lookup.as_ref().err().cloned().unwrap()),
+            "{label}"
+        );
+        assert!(!state.managed_active, "{label}");
+        assert!(!state.managed_server.is_configured(), "{label}");
+        assert_eq!(state.runtime.server_url(), Some(origin), "{label}");
+        assert!(state.runtime.has_transport(), "{label}");
+
+        let mut rt = app()
+            .with_state(state)
+            .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+        rt.frame(0.0);
+        pump_until(
+            &mut rt,
+            Duration::from_secs(5),
+            &format!("{label} external startup connected"),
+            |rt| {
+                rt.state.connection_status == ConnectionStatus::Connected
+                    && rt.state.health_status == LoadState::Ready
+                    && rt.state.catalog_status == LoadState::Ready
+                    && rt.state.projects_status == LoadState::Ready
+                    && rt.state.threads_status == LoadState::Ready
+                    && rt.state.pending_requests.is_empty()
+            },
+        );
+        let generation = rt.state.runtime.generation();
+        let calls = transport.calls();
+        assert!(calls >= 4, "{label}: {calls}");
+        let preferences_before = rt.state.preferences.clone();
+        let health_before = rt.state.health.clone();
+        let input_before = rt.state.server_url_input.text.clone();
+
+        rt.update(|state, _tx| {
+            assert!(!state.reset_server_preference(), "{label}");
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let reset_error = rt
+            .state
+            .server_switch_error
+            .clone()
+            .expect("reset failure error");
+        assert!(
+            reset_error.contains("missing server"),
+            "{label}: {reset_error}"
+        );
+        assert_eq!(rt.state.runtime.generation(), generation, "{label}");
+        assert_eq!(rt.state.runtime.server_url(), Some(origin), "{label}");
+        assert_eq!(transport.calls(), calls, "{label}");
+        assert_eq!(
+            rt.state.connection_status,
+            ConnectionStatus::Connected,
+            "{label}"
+        );
+        assert_eq!(rt.state.health, health_before, "{label}");
+        assert_eq!(rt.state.preferences, preferences_before, "{label}");
+        assert_eq!(rt.state.server_url_input.text, input_before, "{label}");
+        assert_eq!(
+            rt.state.managed_installation,
+            ManagedServerInstallation::DiscoveryFailed(lookup.as_ref().err().cloned().unwrap()),
+            "{label}"
+        );
+        assert!(!rt.state.managed_active, "{label}");
+        assert!(!rt.state.managed_server.is_configured(), "{label}");
+        assert!(!rt.state.runtime.is_network_suspended(), "{label}");
+        assert!(rt.state.pending_requests.is_empty(), "{label}");
+        assert_eq!(rt.request_close(), CloseResponse::Close, "{label}");
+    }
+}
+
+#[test]
+fn external_startup_with_broken_package_reset_preserves_connection_and_allows_switch() {
+    let _guard = serial();
+    let install_dir = test_root("external broken package install");
+    fs::create_dir_all(install_dir.join("server")).expect("empty server dir");
+    fs::write(install_dir.join(INSTALL_MARKER_FILE), b"marker").expect("write marker");
+    let lookup = discover_managed_server(&install_dir)
+        .expect_err("marked incomplete install must fail discovery");
+    let lookup = Err::<Option<ManagedServerPackage>, _>(lookup);
+    let discovery_message = lookup
+        .as_ref()
+        .err()
+        .map(|error| error.message.clone())
+        .expect("discovery message");
+
+    let mut external_one = ExternalFake::start("external broken package first");
+    let mut external_two = ExternalFake::start("external broken package switch target");
+    let origin_one = external_one.origin.clone();
+    let origin_two = external_two.origin.clone();
+    let config = resolve_startup_plan(
+        vec!["--server".to_owned(), origin_one.clone()],
+        None,
+        None,
+        lookup.clone(),
+    )
+    .expect("explicit external startup plan");
+    assert_eq!(config.source, ServerSource::Cli);
+
+    let mut state = AppState {
+        scene: SceneMode::Workspace,
+        ..AppState::default()
+    };
+    state
+        .configure_startup_server(&config, lookup)
+        .expect("configure external startup");
+    state.server_url_input.replace_text(&origin_one);
+    state.settings = SettingsUi::scene_ready(None);
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "broken-package external startup connected",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    assert!(matches!(
+        rt.state.managed_installation,
+        ManagedServerInstallation::DiscoveryFailed(_)
+    ));
+    assert!(!rt.state.managed_active);
+    assert!(!rt.state.managed_server.is_configured());
+    assert_eq!(rt.state.runtime.server_url(), Some(origin_one.as_str()));
+    let generation_one = rt.state.runtime.generation();
+    let external_one_requests = count_log(&external_one.log(), "request ");
+    assert!(external_one_requests >= 4, "{external_one_requests}");
+    let health_before = rt.state.health.clone();
+    let preferences_before = rt.state.preferences.clone();
+    let input_before = rt.state.server_url_input.text.clone();
+
+    rt.update(|state, _tx| {
+        assert!(!state.reset_server_preference());
+    });
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+        thread::sleep(Duration::from_millis(3));
+    }
+    let reset_error = rt
+        .state
+        .server_switch_error
+        .clone()
+        .expect("reset failure error");
+    assert!(
+        reset_error.contains("Could not reset server:"),
+        "{reset_error}"
+    );
+    assert!(reset_error.contains(&discovery_message), "{reset_error}");
+    assert_eq!(rt.state.runtime.server_url(), Some(origin_one.as_str()));
+    assert_eq!(rt.state.runtime.generation(), generation_one);
+    assert_eq!(rt.state.connection_status, ConnectionStatus::Connected);
+    assert_eq!(rt.state.health, health_before);
+    assert_eq!(rt.state.preferences, preferences_before);
+    assert_eq!(rt.state.server_url_input.text, input_before);
+    assert_eq!(
+        count_log(&external_one.log(), "request "),
+        external_one_requests,
+        "failed reset must not dispatch to the preserved external target"
+    );
+    assert!(external_one.is_running());
+    assert!(settings_error_text(&rt).contains("Could not reset server:"));
+    assert!(!rt.state.managed_active);
+    assert!(!rt.state.managed_server.is_configured());
+
+    rt.update(|state, _tx| {
+        assert!(state.switch_server(&origin_two));
+    });
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "intentional external switch after failed reset",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.runtime.server_url() == Some(origin_two.as_str())
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    assert_eq!(
+        rt.state.preferences.server_url.as_deref(),
+        Some(origin_two.as_str())
+    );
+    assert_eq!(rt.state.server_url_input.text, origin_two);
+    assert!(matches!(
+        rt.state.managed_installation,
+        ManagedServerInstallation::DiscoveryFailed(_)
+    ));
+    assert!(!rt.state.managed_active);
+    assert!(!rt.state.managed_server.is_configured());
+    assert_eq!(
+        count_log(&external_one.log(), "request "),
+        external_one_requests,
+        "switching away must leave the first external target untouched"
+    );
+    assert!(external_one.is_running());
+    assert!(count_log(&external_two.log(), "request ") >= 4);
+
+    let generation_two = rt.state.runtime.generation();
+    let external_two_requests = count_log(&external_two.log(), "request ");
+    let health_two = rt.state.health.clone();
+    let preferences_two = rt.state.preferences.clone();
+    rt.update(|state, _tx| {
+        assert!(!state.reset_server_preference());
+    });
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(rt.state.runtime.server_url(), Some(origin_two.as_str()));
+    assert_eq!(rt.state.runtime.generation(), generation_two);
+    assert_eq!(rt.state.connection_status, ConnectionStatus::Connected);
+    assert_eq!(rt.state.health, health_two);
+    assert_eq!(rt.state.preferences, preferences_two);
+    assert_eq!(
+        rt.state.preferences.server_url.as_deref(),
+        Some(origin_two.as_str())
+    );
+    assert_eq!(
+        count_log(&external_two.log(), "request "),
+        external_two_requests,
+        "second failed reset must not dispatch to the switched external target"
+    );
+    assert!(external_two.is_running());
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    assert!(external_one.is_running());
+    assert!(external_two.is_running());
+    external_one.stop();
+}
+
+#[test]
+fn unbundled_development_default_reset_reconnects_through_runtime_transport() {
+    let _guard = serial();
+    let root = test_root("unbundled development default");
+    let unbundled = root.join("unbundled");
+    fs::create_dir_all(&unbundled).expect("unbundled dir");
+    let lookup = discover_managed_server(&unbundled).expect("unbundled discovery");
+    assert_eq!(lookup, None);
+    let config = resolve_startup_plan(Vec::new(), None, None, Ok(lookup))
+        .expect("unbundled development plan");
+    assert_eq!(config.source, ServerSource::DevelopmentDefault);
+    assert_eq!(config.server_url, DEFAULT_SERVER_URL);
+    assert!(config.managed.is_none());
+    assert!(config.managed_error.is_none());
+
+    let transport = Arc::new(CountingTransport::default());
+    let mut state = AppState::with_runtime(RuntimeState::with_transport_and_clock(
+        transport.clone(),
+        Arc::new(FakeClock::new(0.0)),
+    ));
+    state.scene = SceneMode::Workspace;
+    state
+        .configure_startup_server(&config, Ok(None))
+        .expect("configure unbundled development startup");
+    assert_eq!(
+        state.managed_installation,
+        ManagedServerInstallation::Unbundled
+    );
+    assert!(!state.managed_active);
+    assert!(!state.managed_server.is_configured());
+    assert_eq!(state.runtime.server_url(), Some(DEFAULT_SERVER_URL));
+    assert!(state.runtime.has_transport());
+    let generation = state.runtime.generation();
+
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(5),
+        "unbundled development startup connected",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    let calls_after_startup = transport.calls();
+    assert!(calls_after_startup >= 4, "{calls_after_startup}");
+
+    rt.update(|state, _tx| {
+        assert!(state.reset_server_preference());
+    });
+    assert!(!rt.state.managed_active);
+    assert_eq!(
+        rt.state.managed_installation,
+        ManagedServerInstallation::Unbundled
+    );
+    assert_eq!(rt.state.preferences.server_url, None);
+    assert_eq!(rt.state.server_url_input.text, DEFAULT_SERVER_URL);
+    assert_eq!(rt.state.runtime.server_url(), Some(DEFAULT_SERVER_URL));
+    assert_eq!(rt.state.runtime.generation(), generation + 1);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(5),
+        "unbundled development reset reconnected",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    assert!(
+        transport.calls() > calls_after_startup,
+        "development reset must dispatch through the runtime transport"
+    );
+    assert!(rt.state.server_switch_error.is_none());
+}
+
+#[test]
+fn valid_installed_package_discovery_and_managed_reset_succeed_on_dynamic_origin() {
+    let _guard = serial();
+    let root = test_root("valid installed package");
+    let install_dir = root.join("install with spaces");
+    fs::create_dir_all(&install_dir).expect("valid install dir");
+    fs::write(install_dir.join(INSTALL_MARKER_FILE), b"marker").expect("write marker");
+    write_package_files(&install_dir);
+    let lookup = discover_managed_server(&install_dir).expect("valid package discovery");
+    let discovered = lookup.clone().expect("valid package present");
+    assert_eq!(discovered.root, install_dir.join("server"));
+    let installation = ManagedServerInstallation::from_lookup(Ok(lookup));
+    assert_eq!(
+        installation,
+        ManagedServerInstallation::Installed(discovered)
+    );
+
+    let fixture = TestFixture::new("valid package managed reset", None, &[]);
+    assert_ne!(fixture.origin, DEFAULT_SERVER_URL);
+    let mut state = managed_app_state(&fixture);
+    state.managed_installation = installation.clone();
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "valid installed package managed connected",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.managed_ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    assert_eq!(rt.state.runtime.server_url(), Some(fixture.origin.as_str()));
+    assert_eq!(count_log(&fixture.log(), "spawn "), 1);
+
+    rt.update(|state, _tx| {
+        assert!(state.reset_server_preference());
+    });
+    assert!(rt.state.managed_active);
+    assert!(rt.state.preferences.server_url.is_none());
+    assert!(rt.state.server_switch_error.is_none());
+    assert_eq!(rt.state.managed_installation, installation);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "valid installed package managed reset connected",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.managed_ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    assert_eq!(rt.state.runtime.server_url(), Some(fixture.origin.as_str()));
+    assert_eq!(
+        count_log(&fixture.log(), "spawn "),
+        1,
+        "reset must reuse the live managed child instead of falling back"
+    );
+    assert!(matches!(
+        rt.state.managed_server.status(),
+        ManagedServerStatus::Ready { reused: true, .. }
+    ));
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    assert!(wait_port_closed(fixture.port, Duration::from_secs(2)));
+}
