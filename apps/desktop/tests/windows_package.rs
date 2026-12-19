@@ -1498,3 +1498,382 @@ fn installer_isolated_upgrade_rollback_uninstall_shortcuts_and_path_safety() {
     assert!(sibling.exists());
     assert!(user_data.join("keep-user-data.txt").exists());
 }
+
+// ---------------------------------------------------------------------------
+// General installer ownership, recovery, and shortcut safety regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "explicit opt-in Windows packaging test; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test windows_package -- --include-ignored --test-threads=1"]
+fn uninstall_preserves_unrelated_files_and_fails_closed_on_invalid_metadata_data_overlap_and_reparse()
+ {
+    let _guard = serial();
+    require_artifacts();
+    let root = test_root("uninstall safety regression");
+    let paths = IsolatedPaths::create(&root);
+
+    // Unrelated top-level and nested files must survive uninstall, while verified package
+    // files and ownership metadata are removed.
+    let install_dir = root.join("Install With Extras");
+    let installed = install_no_shell(&paths, &root, &install_dir, &[]);
+    assert!(
+        installed.success(),
+        "baseline install failed: {}",
+        installed.diagnostics()
+    );
+    fs::write(
+        install_dir.join("additional-file.txt"),
+        "keep top-level file",
+    )
+    .expect("write unrelated top-level file");
+    let nested = install_dir.join("nested").join("deep");
+    fs::create_dir_all(&nested).expect("create unrelated nested dir");
+    let nested_bytes = b"\x00\x01nested user data keep\xff".to_vec();
+    fs::write(nested.join("extra.bin"), &nested_bytes).expect("write unrelated nested file");
+    let uninstall_log = root.join("uninstall-extras.log");
+    let uninstalled = run_program(
+        &installer_path(),
+        &uninstall_args(&install_dir, &uninstall_log),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        uninstalled.success(),
+        "uninstall with unrelated files failed: {}",
+        uninstalled.diagnostics()
+    );
+    assert_eq!(
+        fs::read_to_string(install_dir.join("additional-file.txt")).expect("read preserved file"),
+        "keep top-level file"
+    );
+    assert_eq!(
+        fs::read(nested.join("extra.bin")).expect("read preserved nested file"),
+        nested_bytes
+    );
+    for removed in [
+        "anvil-desktop.exe",
+        "Uninstall.exe",
+        "manifest.json",
+        ".anvil-install",
+        "server/app/index.js",
+    ] {
+        assert!(
+            !install_dir.join(removed).exists(),
+            "uninstall must remove verified package file {removed}"
+        );
+    }
+    let uninstall_log_text = fs::read_to_string(&uninstall_log).unwrap_or_default();
+    assert!(
+        uninstall_log_text.contains("Preserved"),
+        "uninstall log should report preserved items: {uninstall_log_text}"
+    );
+    assert_no_synthetic_secret_in_tree(&install_dir, "uninstalled leftovers");
+
+    // Tampered manifest metadata must fail closed before mutation.
+    let tampered_dir = root.join("Tampered Manifest");
+    assert!(
+        install_no_shell(&paths, &root, &tampered_dir, &[]).success(),
+        "tampered baseline install failed"
+    );
+    let manifest_path = tampered_dir.join("manifest.json");
+    let mut manifest_bytes = fs::read(&manifest_path).expect("read manifest");
+    manifest_bytes.extend_from_slice(b"\n");
+    fs::write(&manifest_path, &manifest_bytes).expect("tamper manifest");
+    let tampered_log = root.join("tampered-uninstall.log");
+    let tampered = run_program(
+        &installer_path(),
+        &uninstall_args(&tampered_dir, &tampered_log),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        !tampered.success(),
+        "uninstall must reject tampered manifest metadata"
+    );
+    assert!(
+        tampered_dir.join("anvil-desktop.exe").is_file()
+            && tampered_dir.join(".anvil-install").is_file()
+            && manifest_path.is_file(),
+        "tampered metadata failure must occur before mutation"
+    );
+    assert!(
+        tampered.stderr.to_ascii_lowercase().contains("metadata")
+            || tampered.stderr.to_ascii_lowercase().contains("manifest")
+            || tampered.stderr.to_ascii_lowercase().contains("owned"),
+        "tampered metadata failure should explain ownership/manifest verification: {}",
+        tampered.diagnostics()
+    );
+
+    // A reparse point inside the install tree must fail closed before mutation and must not
+    // follow or damage the junction target.
+    let reparse_dir = root.join("Reparse Install");
+    assert!(
+        install_no_shell(&paths, &root, &reparse_dir, &[]).success(),
+        "reparse baseline install failed"
+    );
+    let external = root.join("outside-junction-target");
+    fs::create_dir_all(&external).expect("create external junction target");
+    fs::write(external.join("victim.txt"), "victim-data").expect("write external victim");
+    make_junction(&reparse_dir.join("linked-outside"), &external, &paths);
+    let reparse_log = root.join("reparse-uninstall.log");
+    let reparse = run_program(
+        &installer_path(),
+        &uninstall_args(&reparse_dir, &reparse_log),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        !reparse.success(),
+        "uninstall must reject reparse traversal"
+    );
+    assert_eq!(
+        fs::read_to_string(external.join("victim.txt")).expect("read external victim"),
+        "victim-data"
+    );
+    assert!(
+        reparse_dir.join("anvil-desktop.exe").is_file()
+            && reparse_dir.join(".anvil-install").is_file(),
+        "reparse failure must occur before mutation"
+    );
+    assert!(
+        reparse.stderr.to_ascii_lowercase().contains("reparse"),
+        "reparse failure should explain reparse rejection: {}",
+        reparse.diagnostics()
+    );
+
+    // Explicit empty /InstallDir and data-root overlap must be rejected without touching the
+    // real or overridden user-data roots or the default per-user install location.
+    for empty_arg in ["/InstallDir=", "/InstallDir=   ", "/InstallDir=\"\""] {
+        let empty_log = root.join("empty-install-dir.log");
+        let empty = run_program(
+            &installer_path(),
+            &[
+                "/S".to_owned(),
+                empty_arg.to_owned(),
+                "/NoShellIntegration".to_owned(),
+                "/NoLaunch".to_owned(),
+                format!("/LogFile={}", empty_log.display()),
+            ],
+            &paths.temp,
+            &paths.envs(&[]),
+        );
+        assert!(
+            !empty.success(),
+            "installer must reject explicit empty {empty_arg}"
+        );
+        assert!(
+            !paths
+                .localappdata
+                .join("Programs")
+                .join("Anvil Desktop")
+                .exists(),
+            "explicit empty /InstallDir must not fall back to the default install path"
+        );
+    }
+    let data_candidates = [
+        paths
+            .appdata
+            .join("com.anvil.desktop")
+            .join("Nested Install"),
+        paths.rune_dirs.join("data").join("com.anvil.desktop"),
+        paths
+            .rune_dirs
+            .join("data")
+            .join("com.anvil.desktop")
+            .join("Nested Install"),
+    ];
+    for (index, candidate) in data_candidates.iter().enumerate() {
+        let overlap_log = root.join(format!("overlap-install-{index}.log"));
+        let overlap = run_program(
+            &installer_path(),
+            &installer_args(candidate, &overlap_log),
+            &paths.temp,
+            &paths.envs(&[]),
+        );
+        assert!(
+            !overlap.success(),
+            "installer must reject path overlapping Anvil data root {}: {}",
+            candidate.display(),
+            overlap.diagnostics()
+        );
+        assert!(
+            !candidate.join("anvil-desktop.exe").exists()
+                && !candidate.join(".anvil-install").exists(),
+            "rejected data-root overlap must not mutate {}",
+            candidate.display()
+        );
+    }
+
+    let backup_target = root.join("Overlap Backup Target");
+    let backup_overlap_root = root.join("Overlap Backup Target.anvil-backup");
+    let backup_overlap_root_text = backup_overlap_root.to_string_lossy().into_owned();
+    let backup_overlap_log = root.join("overlap-backup.log");
+    let backup_overlap = run_program(
+        &installer_path(),
+        &installer_args(&backup_target, &backup_overlap_log),
+        &paths.temp,
+        &paths.envs(&[("RUNE_DIRS_ROOT", backup_overlap_root_text.as_str())]),
+    );
+    assert!(
+        !backup_overlap.success(),
+        "installer must reject a backup path overlapping the Anvil data root: {}",
+        backup_overlap.diagnostics()
+    );
+    assert!(
+        !backup_target.join("anvil-desktop.exe").exists()
+            && !backup_target.join(".anvil-install").exists()
+            && !backup_overlap_root.exists(),
+        "backup/data-root overlap rejection must not mutate either path"
+    );
+
+    // A reparse point at the install path itself must be rejected.
+    let real_target = root.join("real-install-target");
+    fs::create_dir_all(&real_target).expect("create real install target");
+    let junction_target = root.join("junction-install-target");
+    make_junction(&junction_target, &real_target, &paths);
+    let junction_log = root.join("junction-install.log");
+    let junction_install = run_program(
+        &installer_path(),
+        &installer_args(&junction_target, &junction_log),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        !junction_install.success(),
+        "installer must reject a reparse point install path"
+    );
+    assert!(
+        !real_target.join("anvil-desktop.exe").exists()
+            && !real_target.join(".anvil-install").exists(),
+        "reparse install target must remain untouched"
+    );
+}
+
+#[test]
+#[ignore = "explicit opt-in Windows packaging test; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test windows_package -- --include-ignored --test-threads=1"]
+fn unrelated_same_name_shortcuts_are_not_overwritten_or_deleted() {
+    let _guard = serial();
+    require_artifacts();
+
+    // Install must refuse before mutation when a same-name shortcut belongs to something else.
+    let collision_root = test_root("shortcut install collision");
+    let collision_paths = IsolatedPaths::create(&collision_root);
+    let collision_envs = collision_paths.envs(&[]);
+    let unrelated_target = collision_root.join("Unrelated App.exe");
+    fs::write(&unrelated_target, "not an executable").expect("create unrelated target sentinel");
+    let desktop_lnk = collision_paths.desktop.join("Anvil Desktop.lnk");
+    write_shortcut(
+        &desktop_lnk,
+        &unrelated_target,
+        &collision_envs,
+        &collision_paths,
+    );
+    let collision_install = collision_root.join("Collision Install");
+    let collision_log = collision_root.join("collision-install.log");
+    let collision = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            format!("/InstallDir={}", collision_install.display()),
+            "/NoLaunch".to_owned(),
+            format!("/LogFile={}", collision_log.display()),
+        ],
+        &collision_paths.temp,
+        &collision_envs,
+    );
+    assert!(
+        !collision.success(),
+        "installer must reject an unrelated same-name shortcut: {}",
+        collision.diagnostics()
+    );
+    assert!(
+        !collision_install.join("anvil-desktop.exe").exists()
+            && !collision_install.join(".anvil-install").exists(),
+        "shortcut collision must fail before installing files"
+    );
+    assert_eq!(
+        PathBuf::from(wait_for_shortcut_translation(
+            &desktop_lnk,
+            &collision_envs,
+            &collision_paths
+        )),
+        unrelated_target,
+        "unrelated desktop shortcut target must remain unchanged"
+    );
+
+    // Uninstall must leave an unrelated same-name shortcut and unrelated Start Menu content.
+    let uninstall_root = test_root("shortcut uninstall preservation");
+    let uninstall_paths = IsolatedPaths::create(&uninstall_root);
+    let uninstall_envs = uninstall_paths.envs(&[]);
+    let install_dir = uninstall_root.join("Shell Install For Uninstall");
+    let install_log = uninstall_root.join("shell-install.log");
+    let installed = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            format!("/InstallDir={}", install_dir.display()),
+            "/NoLaunch".to_owned(),
+            format!("/LogFile={}", install_log.display()),
+        ],
+        &uninstall_paths.temp,
+        &uninstall_envs,
+    );
+    assert!(
+        installed.success(),
+        "shell integration baseline install failed: {}",
+        installed.diagnostics()
+    );
+    let unrelated_uninstall_target = uninstall_root.join("Unrelated Uninstall Shortcut.exe");
+    fs::write(&unrelated_uninstall_target, "sentinel").expect("write unrelated shortcut target");
+    let desktop_lnk = uninstall_paths.desktop.join("Anvil Desktop.lnk");
+    write_shortcut(
+        &desktop_lnk,
+        &unrelated_uninstall_target,
+        &uninstall_envs,
+        &uninstall_paths,
+    );
+    let start_menu_dir = uninstall_paths.programs.join("Anvil Desktop");
+    fs::write(start_menu_dir.join("keep-unrelated.txt"), "keep start menu")
+        .expect("write unrelated Start Menu file");
+    let uninstall_log = uninstall_root.join("shell-uninstall.log");
+    let uninstalled = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            "/Uninstall".to_owned(),
+            format!("/InstallDir={}", install_dir.display()),
+            "/NoLaunch".to_owned(),
+            format!("/LogFile={}", uninstall_log.display()),
+        ],
+        &uninstall_paths.temp,
+        &uninstall_envs,
+    );
+    assert!(
+        uninstalled.success(),
+        "uninstall with unrelated shortcut/file failed: {}",
+        uninstalled.diagnostics()
+    );
+    assert!(
+        !install_dir.exists(),
+        "owned install directory should be removed when it contains only package files"
+    );
+    assert_eq!(
+        PathBuf::from(wait_for_shortcut_translation(
+            &desktop_lnk,
+            &uninstall_envs,
+            &uninstall_paths
+        )),
+        unrelated_uninstall_target,
+        "uninstall must not delete an unrelated same-name desktop shortcut"
+    );
+    assert_eq!(
+        fs::read_to_string(start_menu_dir.join("keep-unrelated.txt"))
+            .expect("read unrelated Start Menu file"),
+        "keep start menu"
+    );
+    assert!(
+        !start_menu_dir.join("Anvil Desktop.lnk").exists()
+            && !start_menu_dir.join("Uninstall Anvil Desktop.lnk").exists(),
+        "uninstall must remove owned Start Menu shortcuts"
+    );
+}
