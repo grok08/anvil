@@ -1,0 +1,46 @@
+Anvil Desktop 0.1.0 - Third-Party Notices
+=========================================
+
+This package bundles the Anvil Desktop application, its server code and static web client,
+the Bun runtime, selected Python and JavaScript runtime assets, and fonts. The Anvil project
+itself is licensed under the MIT License in LICENSE. This file summarizes third-party
+components and points to their license texts; it is not legal advice.
+
+OpenMono font (OpenMono-Regular, OpenMono-Bold, OpenMono-Italic)
+  Copyright (c) 2015-2026 Renzhi Li (aka. Belleve Invis, belleve@typeof.net)
+  Copyright (c) 2025 Ahmed Hatem (https://github.com/ahatem)
+  Copyright (c) 2026 Anomaly.
+  Licensed under the SIL Open Font License, Version 1.1.
+  The complete license text is included in licenses/OpenMono-OFL.txt and in the built web
+  client under server/web/fonts/openmono-1.001/OFL.txt.
+
+Bun runtime (server/runtime/bun.exe)
+  Bun is licensed under the MIT License. Source and license:
+  https://github.com/oven-sh/bun
+
+Pyodide runtime (server/app/pyodide-worker.ts, pyodide.asm.mjs, pyodide.asm.wasm,
+python_stdlib.zip, pyodide-lock.json)
+  Pyodide is licensed under the Mozilla Public License 2.0 (MPL-2.0).
+  Source and license: https://github.com/pyodide/pyodide
+
+Rune and rune-kit (statically compiled into anvil-desktop.exe)
+  Rune and rune-kit are pinned from https://github.com/anomalyco/rune at the revision locked
+  in apps/desktop/Cargo.lock. Their upstream license and notices apply to the compiled code.
+
+Bundled server JavaScript dependencies (compiled into server/app/index.js)
+  The existing Anvil server workspace bundles its production dependencies, including Hono
+  (MIT), Zod (MIT), Drizzle ORM (Apache-2.0), the Vercel AI SDK and provider adapters
+  (Apache-2.0/MIT), the Model Context Protocol SDK (MIT), @mozilla/readability (Apache-2.0),
+  linkedom (ISC), turndown (MIT), exceljs (MIT), unpdf (MIT/Apache-2.0) and their
+  transitive dependencies. Their package metadata and license files are present in the
+  source repository's installed dependency tree.
+
+Built web client assets (server/web/)
+  The static client bundles React (MIT), assistant-ui (MIT), Streamdown and Shiki (MIT),
+  KaTeX (MIT), Mermaid (MIT), Tailwind CSS (MIT), Lucide (ISC) and their transitive
+  dependencies, plus the OpenMono font under the SIL Open Font License above.
+
+The package intentionally contains no .env file, no private provider credentials, no local
+user configuration, no test fixtures and no source checkout metadata. If third-party license
+texts are required for redistribution, collect them from the corresponding upstream projects
+at the versions recorded in package.json, bun.lock and apps/desktop/Cargo.lock.
