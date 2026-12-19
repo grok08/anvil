@@ -1192,3 +1192,239 @@ fn isolated_release_environment_excludes_global_tools_and_real_credentials() {
         .collect();
     assert_eq!(applied, map);
 }
+
+// ---------------------------------------------------------------------------
+// Opt-in real packaging / installed app tests
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "explicit opt-in release qualification; requires local packaging build; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test release_check -- --include-ignored --test-threads=1"]
+fn release_artifacts_match_qualified_identity_checksums_and_manifest_opt_in() {
+    let _guard = serial();
+    require_artifacts();
+    let identity = load_identity();
+    let installer = installer_path();
+    let payload = payload_zip_path();
+    assert_eq!(
+        fs::metadata(&installer)
+            .expect("installer metadata")
+            .len()
+            .to_string(),
+        identity["installer_bytes"]
+    );
+    assert_eq!(sha256_file(&installer), identity["installer_sha256"]);
+    assert_eq!(
+        fs::metadata(&payload)
+            .expect("payload metadata")
+            .len()
+            .to_string(),
+        identity["payload_bytes"]
+    );
+    assert_eq!(sha256_file(&payload), identity["payload_sha256"]);
+
+    let stage = stage_dir();
+    for (path_key, bytes_key, sha_key) in [
+        ("desktop_exe", "desktop_exe_bytes", "desktop_exe_sha256"),
+        ("bun_runtime", "bun_runtime_bytes", "bun_runtime_sha256"),
+        ("server_entry", "server_entry_bytes", "server_entry_sha256"),
+        ("launcher", "launcher_bytes", "launcher_sha256"),
+        (
+            "pyodide_worker",
+            "pyodide_worker_bytes",
+            "pyodide_worker_sha256",
+        ),
+        ("web_index", "web_index_bytes", "web_index_sha256"),
+        ("uninstaller", "uninstaller_bytes", "uninstaller_sha256"),
+        ("manifest", "manifest_bytes", "manifest_sha256"),
+    ] {
+        let relative = identity[path_key]
+            .strip_prefix("stage/")
+            .unwrap_or(&identity[path_key]);
+        let path = stage.join(relative);
+        assert!(path.is_file(), "stage artifact missing: {}", path.display());
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("stage artifact metadata")
+                .len()
+                .to_string(),
+            identity[bytes_key],
+            "stage size mismatch for {relative}"
+        );
+        assert_eq!(
+            sha256_file(&path),
+            identity[sha_key],
+            "stage hash mismatch for {relative}"
+        );
+    }
+
+    // Installer footer: ANVILPKG + offset + length + 32-byte payload SHA-256.
+    let mut file = File::open(&installer).expect("open installer");
+    let total = file.metadata().expect("installer metadata").len();
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::End(-56)).expect("seek footer");
+    let mut footer = [0u8; 56];
+    file.read_exact(&mut footer).expect("read footer");
+    assert_eq!(&footer[..8], b"ANVILPKG");
+    let offset = i64::from_le_bytes(footer[8..16].try_into().unwrap());
+    let length = i64::from_le_bytes(footer[16..24].try_into().unwrap());
+    let footer_hash = hex_32(footer[24..56].try_into().unwrap());
+    assert_eq!(offset as u64 + length as u64 + 56, total);
+    assert_eq!(length.to_string(), identity["payload_bytes"]);
+    assert_eq!(footer_hash, identity["payload_sha256"]);
+
+    let stage_files = all_files(&stage);
+    assert_eq!(stage_files.len().to_string(), identity["stage_files"]);
+    let stage_bytes: u64 = stage_files
+        .values()
+        .map(|path| fs::metadata(path).expect("stage file metadata").len())
+        .sum();
+    assert_eq!(stage_bytes.to_string(), identity["stage_bytes"]);
+    let manifest_payload_bytes: u64 = stage_files
+        .iter()
+        .filter(|(relative, _)| relative.as_str() != "manifest.json")
+        .map(|(_, path)| fs::metadata(path).expect("payload file metadata").len())
+        .sum();
+    assert_eq!(
+        manifest_payload_bytes.to_string(),
+        identity["payload_manifest_bytes"]
+    );
+
+    let manifest = fs::read_to_string(stage.join("manifest.json")).expect("read manifest");
+    assert_eq!(
+        manifest.matches("\"path\"").count().to_string(),
+        identity["payload_files"],
+        "manifest must list every payload file"
+    );
+    assert_eq!(
+        manifest.matches("\"sha256\"").count().to_string(),
+        identity["payload_files"],
+        "manifest must hash every payload file"
+    );
+    for relative in stage_files
+        .keys()
+        .filter(|relative| relative.as_str() != "manifest.json")
+    {
+        assert!(
+            manifest.contains(relative.as_str()),
+            "manifest missing payload path {relative}"
+        );
+    }
+    assert!(manifest.contains("\"version\":"));
+    assert!(manifest.contains("\"0.1.0\""));
+    assert!(manifest.contains(&identity["desktop_exe_sha256"]));
+    assert!(manifest.contains(&identity["uninstaller_sha256"]));
+    assert!(manifest.contains("server/app/index.js"));
+    assert!(manifest.contains("server/web/index.html"));
+    assert!(manifest.contains("server/skills"));
+
+    let build_info =
+        fs::read_to_string(package_root().join("build-info.json")).expect("read build-info");
+    for expected in [
+        identity["app"].as_str(),
+        identity["version"].as_str(),
+        identity["build_profile"].as_str(),
+        identity["rust_toolchain"].as_str(),
+        identity["bun_version"].as_str(),
+        identity["installer_sha256"].as_str(),
+        identity["payload_sha256"].as_str(),
+        identity["installer_bytes"].as_str(),
+        identity["payload_bytes"].as_str(),
+        identity["stage_files"].as_str(),
+        identity["stage_bytes"].as_str(),
+        identity["payload_files"].as_str(),
+        identity["payload_manifest_bytes"].as_str(),
+        identity["bundled_skills"].as_str(),
+    ] {
+        assert!(
+            build_info.contains(expected),
+            "build-info.json missing {expected}"
+        );
+    }
+    assert!(build_info.contains("\"bundled_skills\""));
+    assert!(build_info.contains("\"payload_manifest_files\""));
+    assert!(build_info.contains("\"stage\""));
+
+    let sums = fs::read_to_string(package_root().join("SHA256SUMS.txt")).expect("read SHA256SUMS");
+    let expected_sums = [
+        (
+            format!("Anvil-Desktop-Setup-{APP_VERSION}.exe"),
+            "installer_sha256",
+            false,
+        ),
+        (
+            format!("Anvil-Desktop-Payload-{APP_VERSION}.zip"),
+            "payload_sha256",
+            false,
+        ),
+        (
+            "stage/anvil-desktop.exe".to_owned(),
+            "desktop_exe_sha256",
+            true,
+        ),
+        (
+            "stage/server/runtime/bun.exe".to_owned(),
+            "bun_runtime_sha256",
+            true,
+        ),
+        (
+            "stage/server/app/index.js".to_owned(),
+            "server_entry_sha256",
+            true,
+        ),
+        (
+            "stage/server/app/launcher.js".to_owned(),
+            "launcher_sha256",
+            true,
+        ),
+        (
+            "stage/server/app/pyodide-worker.ts".to_owned(),
+            "pyodide_worker_sha256",
+            true,
+        ),
+        (
+            "stage/server/web/index.html".to_owned(),
+            "web_index_sha256",
+            true,
+        ),
+        ("stage/Uninstall.exe".to_owned(), "uninstaller_sha256", true),
+        ("stage/manifest.json".to_owned(), "manifest_sha256", true),
+    ];
+    let mut expected_lines = BTreeSet::new();
+    for (relative, sha_key, in_stage) in &expected_sums {
+        let path = if *in_stage {
+            stage.join(
+                relative
+                    .strip_prefix("stage/")
+                    .expect("stage-relative sum path"),
+            )
+        } else {
+            package_root().join(relative)
+        };
+        let computed = sha256_file(&path);
+        assert_eq!(
+            &computed, &identity[*sha_key],
+            "SHA256SUMS artifact hash mismatch for {relative}"
+        );
+        expected_lines.insert(format!("{computed}  {relative}"));
+    }
+    let actual_lines: BTreeSet<String> = sums
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        actual_lines, expected_lines,
+        "SHA256SUMS.txt must list the exact verified release artifacts"
+    );
+    let skills = stage_files
+        .keys()
+        .filter(|path| path.starts_with("server/skills/") && path.ends_with("/SKILL.md"))
+        .count();
+    assert_eq!(skills, BUILTIN_SKILLS.len());
+    assert_eq!(
+        fs::read(stage.join("LICENSE")).expect("stage LICENSE"),
+        fs::read(repo_root().join("LICENSE")).expect("repo LICENSE")
+    );
+    assert_no_synthetic_secret_in_tree(&stage, "qualified package stage");
+}
