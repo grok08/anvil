@@ -2658,3 +2658,304 @@ fn installed_release_desktop_managed_server_health_skills_uploads_and_restart_pe
     relaunched.close_gracefully(3001);
     assert_no_synthetic_secret_in_tree(&paths.app_data_dir(), "isolated managed app data");
 }
+
+// ---------------------------------------------------------------------------
+// Task 4: installed launcher stdin EOF, occupied port refusal, and Pyodide assets
+// ---------------------------------------------------------------------------
+
+struct LauncherRun {
+    child: Child,
+    stdout_handle: Option<JoinHandle<Vec<String>>>,
+    stderr_handle: Option<JoinHandle<String>>,
+    stdin: Option<ChildStdin>,
+    ready_rx: mpsc::Receiver<String>,
+}
+
+impl LauncherRun {
+    fn spawn(
+        install_dir: &Path,
+        root: &Path,
+        paths: &IsolatedPaths,
+        port: u16,
+        token: &str,
+    ) -> Self {
+        let server = install_dir.join("server");
+        let data = root.join("launcher-data");
+        fs::create_dir_all(data.join("server").join("uploads")).expect("create launcher data dirs");
+        let mut command = Command::new(server.join("runtime").join("bun.exe"));
+        command
+            .arg(server.join("app").join("launcher.js"))
+            .current_dir(&server)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let extra = [
+            ("ANVIL_HOST", "127.0.0.1".to_owned()),
+            ("ANVIL_PORT", port.to_string()),
+            (
+                "ANVIL_DB_PATH",
+                data.join("server").join("anvil.db").display().to_string(),
+            ),
+            (
+                "ANVIL_UPLOADS_DIR",
+                data.join("server").join("uploads").display().to_string(),
+            ),
+            (
+                "ANVIL_WEB_DIST",
+                install_dir.join("server").join("web").display().to_string(),
+            ),
+            ("ANVIL_SERVER_TOKEN", token.to_owned()),
+        ];
+        for (key, value) in paths.envs(&[]) {
+            command.env(key, value);
+        }
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("spawn packaged launcher directly");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("launcher stdout");
+        let stderr = child.stderr.take().expect("launcher stderr");
+        let (ready_tx, ready_rx) = mpsc::channel::<String>();
+        let stdout_handle = thread::spawn(move || {
+            let mut lines = Vec::new();
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if line.starts_with("ANVIL_SERVER_READY ") {
+                    let _ = ready_tx.send(line.clone());
+                }
+                lines.push(line);
+            }
+            lines
+        });
+        let stderr_handle = thread::spawn(move || {
+            let mut text = String::new();
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                text.push_str(&line);
+                text.push('\n');
+            }
+            text
+        });
+        Self {
+            child,
+            stdout_handle: Some(stdout_handle),
+            stderr_handle: Some(stderr_handle),
+            stdin,
+            ready_rx,
+        }
+    }
+
+    fn wait_ready(&self, timeout: Duration) -> String {
+        self.ready_rx
+            .recv_timeout(timeout)
+            .expect("launcher should print a readiness line")
+    }
+
+    fn finish(mut self, timeout: Duration) -> (ExitStatus, Vec<String>, String) {
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match self.child.try_wait().expect("poll launcher") {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    let status = self.child.wait().expect("reap killed launcher");
+                    panic!("launcher did not exit within {timeout:?}; killed with {status:?}");
+                }
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        drop(self.stdin.take());
+        let lines = self
+            .stdout_handle
+            .take()
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        let stderr = self
+            .stderr_handle
+            .take()
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        (status, lines, stderr)
+    }
+}
+
+#[test]
+#[ignore = "explicit opt-in Windows packaging test; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test windows_package -- --include-ignored --test-threads=1"]
+fn installed_launcher_eof_shutdown_occupied_port_and_pyodide_worker_assets() {
+    let _guard = serial();
+    require_artifacts();
+    let root = test_root("installed launcher worker");
+    let paths = IsolatedPaths::create(&root);
+    let install_dir = root.join("Installed Worker Package");
+    let installed = install_no_shell(&paths, &root, &install_dir, &[]);
+    assert!(
+        installed.success(),
+        "isolated installer failed: {}",
+        installed.diagnostics()
+    );
+
+    // Direct launcher run: verified health, readiness line, then stdin EOF (no shutdown word).
+    let port = free_port();
+    let token = "eof-probe-token-0.1";
+    let mut launcher = LauncherRun::spawn(&install_dir, &root, &paths, port, token);
+    let ready_line = launcher.wait_ready(Duration::from_secs(15));
+    assert_eq!(
+        ready_line,
+        format!("ANVIL_SERVER_READY {token} {APP_VERSION}")
+    );
+    assert_health_contract(port);
+    let killed_probe = launcher.stdin.take().is_some();
+    assert!(killed_probe);
+    // stdin is now dropped/closed: launcher must treat EOF as shutdown.
+    let (mut status, lines, stderr) = launcher.finish(Duration::from_secs(6));
+    let _ = &mut status;
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "stdin EOF shutdown status; stderr:\n{stderr}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("ANVIL_SERVER_READY "))
+            .count(),
+        1,
+        "readiness line must be printed exactly once: {lines:?}"
+    );
+    assert!(
+        !stderr.contains(token),
+        "launcher diagnostics must not leak the readiness token: {stderr}"
+    );
+    assert!(
+        wait_port_closed(port, Duration::from_secs(3)),
+        "launcher must release the loopback port after stdin EOF"
+    );
+
+    // Occupied port: launcher must fail promptly without printing readiness.
+    let occupied = TcpListener::bind("127.0.0.1:0").expect("bind occupied port");
+    let occupied_port = occupied.local_addr().expect("occupied addr").port();
+    let server = install_dir.join("server");
+    let data = root.join("occupied-data");
+    fs::create_dir_all(data.join("server").join("uploads")).expect("create occupied data dirs");
+    let mut command = Command::new(server.join("runtime").join("bun.exe"));
+    command
+        .arg(server.join("app").join("launcher.js"))
+        .current_dir(&server)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in paths.envs(&[]) {
+        command.env(key, value);
+    }
+    let occupied_port_text = occupied_port.to_string();
+    let occupied_db_path = data.join("server").join("anvil.db");
+    let occupied_uploads = data.join("server").join("uploads");
+    let occupied_web = install_dir.join("server").join("web");
+    for (key, value) in [
+        ("ANVIL_HOST", "127.0.0.1"),
+        ("ANVIL_PORT", occupied_port_text.as_str()),
+        ("ANVIL_DB_PATH", occupied_db_path.to_str().unwrap()),
+        ("ANVIL_UPLOADS_DIR", occupied_uploads.to_str().unwrap()),
+        ("ANVIL_WEB_DIST", occupied_web.to_str().unwrap()),
+        ("ANVIL_SERVER_TOKEN", "occupied-token"),
+    ] {
+        command.env(key, value);
+    }
+    let occupied_output = command
+        .output()
+        .expect("run launcher against occupied port");
+    assert!(
+        !occupied_output.status.success(),
+        "launcher must fail when its port is occupied"
+    );
+    let occupied_stdout = String::from_utf8_lossy(&occupied_output.stdout);
+    assert!(
+        !occupied_stdout.contains("ANVIL_SERVER_READY"),
+        "launcher must not print readiness on bind failure: {occupied_stdout}"
+    );
+    drop(occupied);
+
+    // Bundled Pyodide worker must resolve its local WASM/stdlib assets from server/app.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind worker IPC listener");
+    let worker_port = listener.local_addr().expect("worker listener addr").port();
+    let worker_env_root = root.join("worker-env");
+    fs::create_dir_all(worker_env_root.join("home")).expect("create worker home");
+    fs::create_dir_all(worker_env_root.join("tmp")).expect("create worker temp");
+    let mut worker_command = Command::new(server.join("runtime").join("bun.exe"));
+    worker_command
+        .arg("run")
+        .arg(server.join("app").join("pyodide-worker.ts"))
+        .arg(worker_port.to_string())
+        .current_dir(worker_env_root.join("tmp"))
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in paths.envs(&[]) {
+        worker_command.env(key, value);
+    }
+    worker_command.env("HOME", worker_env_root.join("home"));
+    worker_command.env("TEMP", worker_env_root.join("tmp"));
+    worker_command.env("TMP", worker_env_root.join("tmp"));
+    let mut worker = worker_command
+        .spawn()
+        .expect("spawn bundled pyodide worker");
+    listener
+        .set_nonblocking(false)
+        .expect("blocking worker listener");
+    let accept_deadline = Instant::now() + Duration::from_secs(15);
+    let (stream, _) = loop {
+        match listener.accept() {
+            Ok(pair) => break pair,
+            Err(error) if Instant::now() < accept_deadline => {
+                if let Ok(Some(status)) = worker.try_wait() {
+                    let output = worker.wait_with_output().ok();
+                    panic!(
+                        "worker exited before connecting: {status}; stderr:\n{}",
+                        output
+                            .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+                            .unwrap_or_default()
+                    );
+                }
+                let _ = error;
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("worker did not connect: {error}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("worker read timeout");
+    let payload = r#"{"type":"run","id":"packaged-probe","code":"print(1+1)","files":[],"maxOutputBytes":1000}"#;
+    (&stream)
+        .write_all(format!("{payload}\n").as_bytes())
+        .expect("write worker request");
+    let mut worker_reader = BufReader::new(stream);
+    let mut response_line = String::new();
+    worker_reader
+        .read_line(&mut response_line)
+        .expect("read worker response");
+    assert!(
+        response_line.contains("\"type\":\"result\"")
+            && response_line.contains("\"stdout\":\"2\\n\"")
+            && response_line.contains("\"exitCode\":0"),
+        "unexpected bundled Pyodide response: {response_line}"
+    );
+    drop(worker_reader);
+    let worker_deadline = Instant::now() + Duration::from_secs(5);
+    let worker_status = loop {
+        match worker.try_wait().expect("poll worker") {
+            Some(status) => break status,
+            None if Instant::now() >= worker_deadline => {
+                let _ = worker.kill();
+                let status = worker.wait().expect("reap worker");
+                panic!("pyodide worker did not exit after IPC close: {status:?}");
+            }
+            None => thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    assert_eq!(worker_status.code(), Some(0));
+}
