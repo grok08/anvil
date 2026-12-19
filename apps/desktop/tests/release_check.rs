@@ -2827,3 +2827,119 @@ fn installed_release_gui_offline_reconnect_survival_and_port_conflict_opt_in() {
         "port-conflict fixture should release 3001 after stop"
     );
 }
+
+#[test]
+#[ignore = "explicit opt-in release qualification; requires local packaging build; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test release_check -- --include-ignored --test-threads=1"]
+fn installed_release_gui_broken_install_reset_fails_closed_zero_unrelated_connections_opt_in() {
+    let _guard = serial();
+    require_artifacts();
+    let identity = load_identity();
+    let root = test_root("installed broken install reset");
+    let paths = IsolatedPaths::create(&root);
+    fs::create_dir_all(paths.temp.join("runtime")).expect("create isolated runtime temp");
+    let released_exe = stage_dir().join("anvil-desktop.exe");
+    assert_eq!(
+        fs::metadata(&released_exe)
+            .expect("released desktop exe metadata")
+            .len()
+            .to_string(),
+        identity["desktop_exe_bytes"],
+        "verified released desktop exe size must match the pinned identity"
+    );
+    assert_eq!(
+        sha256_file(&released_exe),
+        identity["desktop_exe_sha256"],
+        "verified released desktop exe hash must match the pinned identity"
+    );
+
+    let install_dir = root.join("Broken Install With Spaces");
+    fs::create_dir_all(install_dir.join("server"))
+        .expect("create incomplete empty server directory");
+    let copied_exe = install_dir.join("anvil-desktop.exe");
+    fs::copy(&released_exe, &copied_exe)
+        .expect("copy verified released app exe beside incomplete server directory");
+    assert_eq!(
+        sha256_file(&copied_exe),
+        identity["desktop_exe_sha256"],
+        "copied released app exe must remain byte-identical"
+    );
+    assert!(
+        fs::read_dir(install_dir.join("server"))
+            .expect("read incomplete server directory")
+            .next()
+            .is_none(),
+        "server directory must remain empty/incomplete for the broken-install regression"
+    );
+
+    let mut listener = ExclusiveLoopbackListener::bind(3001);
+    let mut desktop =
+        DesktopProcess::launch(&install_dir, &[], &paths, &root, "broken-install-reset");
+    let pid = desktop.child.as_ref().expect("desktop process").id();
+    desktop.wait_window();
+    let startup_dump = wait_uia_contains(
+        pid,
+        "broken installation discovery error",
+        &[
+            "Connection: Error",
+            "packaged local server is incomplete: missing server/runtime/bun.exe",
+            "Provider usage and settings: closed",
+        ],
+        Duration::from_secs(20),
+        &paths,
+    );
+    assert!(
+        !startup_dump.contains("Connection: Connected"),
+        "broken installation must fail closed at startup:\n{startup_dump}"
+    );
+    let startup_processes = win32::processes_under(&install_dir);
+    assert!(
+        startup_processes
+            .iter()
+            .all(|(_, path)| !path.to_ascii_lowercase().ends_with("bun.exe")),
+        "broken installation must not spawn a managed bundled Bun process: {startup_processes:?}"
+    );
+    listener.assert_no_connections_for("after broken-install startup", Duration::from_millis(500));
+
+    uia_invoke(pid, "Provider usage and settings: closed", false, &paths);
+    wait_uia_contains(
+        pid,
+        "broken installation settings server controls",
+        &["Switch server", "Reset server", "Server URL"],
+        Duration::from_secs(15),
+        &paths,
+    );
+    listener.assert_no_connections_for(
+        "after opening settings on broken installation",
+        Duration::from_millis(300),
+    );
+
+    uia_invoke(pid, "Reset server", false, &paths);
+    let reset_dump = wait_uia_contains(
+        pid,
+        "broken installation reset failure message",
+        &[
+            "Could not reset server:",
+            "packaged local server is incomplete: missing server/runtime/bun.exe",
+        ],
+        Duration::from_secs(10),
+        &paths,
+    );
+    assert!(
+        reset_dump.lines().any(|line| {
+            line.contains("Could not reset server:")
+                && line.contains("missing server/runtime/bun.exe")
+        }),
+        "Reset server must surface the discovery failure as one visible alert:\n{reset_dump}"
+    );
+    listener.assert_no_connections_for(
+        "after Reset server on broken installation (including health)",
+        Duration::from_millis(1200),
+    );
+
+    desktop.close_gracefully(None);
+    assert_no_processes_under(&install_dir, "after broken-install desktop exit");
+    listener.assert_no_connections_for(
+        "after closing broken-install desktop",
+        Duration::from_millis(300),
+    );
+}
