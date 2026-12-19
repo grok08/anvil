@@ -593,6 +593,185 @@ fn wait_for_shortcut_translation(
     outcome.stdout.trim().to_owned()
 }
 
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+    listener.local_addr().expect("ephemeral address").port()
+}
+
+fn wait_port_closed(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let address: SocketAddr = format!("127.0.0.1:{port}")
+            .parse()
+            .expect("loopback address");
+        if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct RawHttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl RawHttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn raw_http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> io::Result<RawHttpResponse> {
+    let address: SocketAddr = format!("127.0.0.1:{port}")
+        .parse()
+        .expect("loopback address");
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: */*\r\nConnection: close\r\n"
+    );
+    for (name, value) in extra_headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let mut head_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                response.extend_from_slice(&chunk[..count]);
+                if head_end.is_none()
+                    && let Some(pos) = response.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    head_end = Some(pos);
+                    let head = String::from_utf8_lossy(&response[..pos]);
+                    for line in head.lines().skip(1) {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                if let (Some(pos), Some(length)) = (head_end, content_length)
+                    && response.len() >= pos + 4 + length
+                {
+                    response.truncate(pos + 4 + length);
+                    break;
+                }
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let pos = head_end.ok_or_else(|| io::Error::other("incomplete HTTP response headers"))?;
+    let head = String::from_utf8_lossy(&response[..pos]).into_owned();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::other("missing HTTP status"))?;
+    let mut headers = Vec::new();
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    Ok(RawHttpResponse {
+        status,
+        headers,
+        body: response[pos + 4..].to_vec(),
+    })
+}
+
+fn assert_health_contract(port: u16) -> RawHttpResponse {
+    let response = raw_http_request(
+        port,
+        "GET",
+        "/api/health",
+        &[("Accept", "application/json")],
+    )
+    .expect("raw health request");
+    assert_eq!(response.status, 200, "health HTTP status");
+    let content_type = response
+        .header("content-type")
+        .expect("health Content-Type header");
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    assert_eq!(media_type, "application/json", "health media type");
+    assert!(
+        response.header("transfer-encoding").is_none(),
+        "health must use Content-Length framing"
+    );
+    let content_length = response
+        .header("content-length")
+        .expect("health Content-Length header")
+        .parse::<usize>()
+        .expect("numeric health Content-Length");
+    assert_eq!(
+        content_length,
+        response.body.len(),
+        "health Content-Length must match the body"
+    );
+    let expected = format!("{{\"ok\":true,\"version\":\"{APP_VERSION}\"}}");
+    assert_eq!(
+        String::from_utf8(response.body.clone()).expect("health UTF-8"),
+        expected
+    );
+    response
+}
+
+fn wait_health(port: u16, timeout: Duration) -> RawHttpResponse {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let error = match raw_http_request(
+            port,
+            "GET",
+            "/api/health",
+            &[("Accept", "application/json")],
+        ) {
+            Ok(response) if response.status == 200 => {
+                return assert_health_contract(port);
+            }
+            Ok(response) => format!("HTTP {}", response.status),
+            Err(error) => error.to_string(),
+        };
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for managed health on port {port}: {error}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[cfg(windows)]
 mod win32 {
     type Hwnd = isize;
@@ -687,6 +866,117 @@ mod win32 {
         unsafe {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
+    }
+}
+
+struct DesktopProcess {
+    child: Option<Child>,
+    log_path: PathBuf,
+    exited: bool,
+}
+
+impl DesktopProcess {
+    fn launch(install_dir: &Path, paths: &IsolatedPaths, root: &Path) -> Self {
+        let log_path = root.join("desktop.log");
+        let log = File::create(&log_path).expect("create desktop log");
+        let log_err = log.try_clone().expect("clone desktop log");
+        let exe = install_dir.join("anvil-desktop.exe");
+        let mut command = Command::new(&exe);
+        command
+            .current_dir(&paths.home)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err));
+        for (key, value) in paths.envs(&[]) {
+            command.env(key, value);
+        }
+        let child = command
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn installed desktop {}: {error}", exe.display()));
+        Self {
+            child: Some(child),
+            log_path,
+            exited: false,
+        }
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn close_gracefully(&mut self, expected_port: u16) {
+        let pid = self.child.as_ref().expect("running desktop process").id();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let hwnd = loop {
+            if let Some(hwnd) = win32::find_anvil_window(pid) {
+                break hwnd;
+            }
+            let child = self.child.as_mut().expect("running desktop");
+            if let Ok(Some(status)) = child.try_wait() {
+                self.exited = true;
+                panic!(
+                    "desktop exited before opening its window: {status}; log:\n{}",
+                    self.log()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "desktop did not open a visible Anvil window; log:\n{}",
+                self.log()
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        win32::post_close(hwnd);
+        let exit_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let child = self.child.as_mut().expect("running desktop");
+            match child.try_wait().expect("poll desktop process") {
+                Some(status) => {
+                    self.exited = true;
+                    assert!(
+                        status.success(),
+                        "desktop WM_CLOSE exit was not clean: {status}; log:\n{}",
+                        self.log()
+                    );
+                    break;
+                }
+                None if Instant::now() >= exit_deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.exited = true;
+                    panic!(
+                        "desktop did not exit within 10s after WM_CLOSE; log:\n{}",
+                        self.log()
+                    );
+                }
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(
+            wait_port_closed(expected_port, Duration::from_secs(5)),
+            "managed server port {expected_port} remained open after desktop exit; log:\n{}",
+            self.log()
+        );
+    }
+
+    fn close_or_kill(&mut self) {
+        if self.exited {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            if let Ok(None) = child.try_wait() {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+        self.exited = true;
+    }
+}
+
+impl Drop for DesktopProcess {
+    fn drop(&mut self) {
+        self.close_or_kill();
     }
 }
 
@@ -2217,4 +2507,154 @@ fn in_use_uninstall_fails_safely_before_mutation() {
         fs::read_to_string(&extra).expect("read unrelated file after successful uninstall"),
         "user file stays"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Task 3: installed release-quick desktop + bundled server managed lifecycle
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "explicit opt-in Windows packaging test; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test windows_package -- --include-ignored --test-threads=1"]
+fn installed_release_desktop_managed_server_health_skills_uploads_and_restart_persistence() {
+    let _guard = serial();
+    require_artifacts();
+    // The desktop managed origin is fixed at loopback:3001. Fail visibly if another listener
+    // occupies it instead of attaching to or killing an unrelated service.
+    let port_probe = TcpListener::bind(("127.0.0.1", 3001))
+        .expect("port 3001 must be free before managed desktop test");
+    drop(port_probe);
+
+    let root = test_root("installed desktop managed");
+    let paths = IsolatedPaths::create(&root);
+    // Copy the installer into a fresh directory so the smoke install has no dependency on the
+    // repository tree or its current working directory.
+    let fresh_installer_dir = root.join("Fresh Windows Directory");
+    fs::create_dir_all(&fresh_installer_dir).expect("create fresh installer directory");
+    let fresh_installer =
+        fresh_installer_dir.join(installer_path().file_name().expect("installer file name"));
+    fs::copy(installer_path(), &fresh_installer).expect("copy installer to fresh directory");
+    let install_log = fresh_installer_dir.join("install.log");
+    let install_dir = root.join("Installed App With Spaces");
+    let installed = run_program(
+        &fresh_installer,
+        &installer_args(&install_dir, &install_log),
+        &fresh_installer_dir,
+        &paths.envs(&[]),
+    );
+    assert!(
+        installed.success(),
+        "isolated installer failed: {}",
+        installed.diagnostics()
+    );
+    assert_installed_matches_stage(&install_dir);
+
+    fs::create_dir_all(paths.temp.join("runtime")).expect("create isolated runtime temp");
+    let mut desktop = DesktopProcess::launch(&install_dir, &paths, &root);
+    let health = wait_health(3001, Duration::from_secs(20));
+    assert_eq!(health.status, 200);
+    let health_again = assert_health_contract(3001);
+    assert_eq!(health_again.status, 200);
+
+    let client = Client::new("http://127.0.0.1:3001").expect("managed loopback client");
+    let catalog: ModelCatalog = client
+        .catalog()
+        .expect("GET /api/models from bundled server");
+    let skill_names: BTreeSet<String> = catalog
+        .skills
+        .iter()
+        .map(|skill| skill.name.clone())
+        .collect();
+    for expected in BUILTIN_SKILLS {
+        assert!(
+            skill_names.contains(expected),
+            "bundled server catalog missing built-in skill {expected}: {skill_names:?}"
+        );
+    }
+
+    let thread = client
+        .create_thread(&CreateThreadRequest {
+            title: Some("Packaged smoke thread".to_owned()),
+            ..CreateThreadRequest::default()
+        })
+        .expect("POST /api/threads against bundled server");
+    assert_eq!(thread.title, "Packaged smoke thread");
+
+    let upload_bytes = b"packaged upload smoke bytes\n\x00\x01binary tail".to_vec();
+    let upload = AttachmentUpload::new("smoke note.txt", "text/plain", upload_bytes.clone())
+        .expect("build attachment upload");
+    let attachment = client
+        .upload_attachment(&upload, Some(&thread.id))
+        .expect("POST /api/attachments against bundled server");
+    assert_eq!(attachment.thread_id.as_deref(), Some(thread.id.as_str()));
+    assert_eq!(attachment.size_bytes, upload_bytes.len() as u64);
+    let download = client
+        .download_attachment(&attachment.id)
+        .expect("GET /api/attachments/:id against bundled server");
+    assert_eq!(download.bytes, upload_bytes);
+    assert_eq!(download.filename.as_deref(), Some("smoke note.txt"));
+
+    let app_data = paths.app_data_dir();
+    let db_path = app_data.join("server").join("anvil.db");
+    let uploads_dir = app_data.join("server").join("uploads");
+    assert!(
+        db_path.is_file() && fs::metadata(&db_path).expect("db metadata").len() > 0,
+        "server database must live in isolated per-user app data: {}",
+        db_path.display()
+    );
+    assert!(
+        !install_dir.join("server").join("anvil.db").exists(),
+        "server database must not live in the install directory"
+    );
+    let upload_files: Vec<PathBuf> = all_files(&uploads_dir).into_values().collect();
+    assert!(
+        upload_files
+            .iter()
+            .any(|path| fs::read(path).ok().as_deref() == Some(upload_bytes.as_slice())),
+        "uploaded bytes must be stored under isolated app data uploads: {}",
+        uploads_dir.display()
+    );
+    assert!(
+        !install_dir.join("server").join("uploads").exists(),
+        "uploads must not live in the install directory"
+    );
+
+    desktop.close_gracefully(3001);
+    assert!(
+        db_path.is_file(),
+        "database must remain after graceful desktop exit"
+    );
+
+    // Relaunch the same installed release-quick binary against the same isolated app data.
+    let mut relaunched = DesktopProcess::launch(&install_dir, &paths, &root);
+    wait_health(3001, Duration::from_secs(20));
+    let client = Client::new("http://127.0.0.1:3001").expect("relaunched loopback client");
+    let threads: Vec<ThreadSummary> = client
+        .list_threads()
+        .expect("GET /api/threads after restart");
+    assert!(
+        threads
+            .iter()
+            .any(|item| item.id == thread.id && item.title == "Packaged smoke thread"),
+        "thread must persist across restart: {threads:?}"
+    );
+    let snapshot: ThreadSnapshot = client
+        .get_thread_snapshot(&thread.id)
+        .expect("GET /api/threads/:id after restart");
+    assert_eq!(snapshot.thread.id, thread.id);
+    assert_eq!(snapshot.thread.title, "Packaged smoke thread");
+    let download = client
+        .download_attachment(&attachment.id)
+        .expect("download upload after restart");
+    assert_eq!(download.bytes, upload_bytes);
+    assert_eq!(download.filename.as_deref(), Some("smoke note.txt"));
+    assert_eq!(
+        client
+            .health()
+            .expect("client health after restart")
+            .version,
+        APP_VERSION
+    );
+
+    relaunched.close_gracefully(3001);
+    assert_no_synthetic_secret_in_tree(&paths.app_data_dir(), "isolated managed app data");
 }
