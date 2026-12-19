@@ -2273,3 +2273,412 @@ fn long_chat_virtualized_accessibility_exposes_feed_positions_and_reachable_tail
         rt.rt.duplicate_keys()
     );
 }
+
+#[test]
+fn layouts_light_dark_default_enlarged_keep_focus_order_visibility_and_no_overflow() {
+    let _guard = lock_accessibility_test();
+    reset_artifact_card_state();
+    views::work::reset_saved_work_panels();
+    let render_state = |dark: bool, scale: u16| {
+        let transport = Arc::new(CountingTransport::default());
+        let clock = Arc::new(FakeClock::new(0.0));
+        let runtime = RuntimeState::with_transport_and_clock(transport.clone(), clock.clone());
+        let mut state = AppState::with_runtime(runtime);
+        scenes::accessibility(&mut state);
+        state.dark = dark;
+        state.preferences = Preferences {
+            theme: if dark {
+                ThemePreference::Dark
+            } else {
+                ThemePreference::Light
+            },
+            text_scale_percent: scale,
+            server_url: None,
+        };
+        (state, clock, transport)
+    };
+
+    for (size, label) in [
+        (DEFAULT_WINDOW_SIZE, "wide 1024x720"),
+        ((720.0, 640.0), "compact 720x640"),
+        ((480.0, 720.0), "compact 480x720"),
+    ] {
+        for scale in [100u16, 120u16] {
+            for dark in [false, true] {
+                let (state, clock, transport) = render_state(dark, scale);
+                let mut rt = TestRuntime::new(state, clock, size, dark);
+                let case = format!("{label} scale={scale}% dark={dark}");
+                assert_eq!(transport.total_calls(), 0, "{case} made network calls");
+                assert!(
+                    rt.rt.overflow_warnings().is_empty(),
+                    "{case} overflowed: {:?}",
+                    rt.rt.overflow_warnings()
+                );
+                assert!(
+                    rt.rt.duplicate_keys().is_empty(),
+                    "{case} duplicate keys: {:?}",
+                    rt.rt.duplicate_keys()
+                );
+                let zoom = f32::from(scale) / 100.0;
+                assert!(
+                    (rt.rt.zoom() - zoom).abs() < 0.001,
+                    "{case} zoom={}",
+                    rt.rt.zoom()
+                );
+                let logical_width = size.0 / zoom;
+                let logical_height = size.1 / zoom;
+
+                // Primary top-bar and composer controls remain inside the logical viewport.
+                for key in [
+                    MODEL_PICKER_TRIGGER_KEY,
+                    MEMORY_MODE_TRIGGER_KEY,
+                    SETTINGS_TRIGGER_KEY,
+                    "theme-toggle",
+                    COMPOSER_INPUT_KEY,
+                    COMPOSER_VERIFY_KEY,
+                    COMPOSER_SEND_KEY,
+                    COMPOSER_STOP_KEY,
+                ] {
+                    let element = rt.find_by_key(key);
+                    assert!(
+                        element.rect[2] > 0.0 && element.rect[3] > 0.0,
+                        "{case}: {key} must be visible: {:?}",
+                        element.rect
+                    );
+                    assert!(
+                        element.rect[0] >= -0.5
+                            && element.rect[0] + element.rect[2] <= logical_width + 0.5
+                            && element.rect[1] >= -0.5
+                            && element.rect[1] + element.rect[3] <= logical_height + 0.5,
+                        "{case}: {key} escaped viewport {logical_width}x{logical_height}: {:?}",
+                        element.rect
+                    );
+                }
+                let composer = rt.find_by_key("timeline-composer");
+                assert!(
+                    composer.rect[0] >= -0.5
+                        && composer.rect[0] + composer.rect[2] <= logical_width + 0.5,
+                    "{case}: composer escaped width {logical_width}: {:?}",
+                    composer.rect
+                );
+
+                // Focus order is deterministic, keyboard-visible and never lands on hidden controls.
+                let mut order = Vec::new();
+                for _ in 0..60 {
+                    rt.tab();
+                    let focused = rt.focused().expect("Tab must focus a control");
+                    assert!(
+                        !focused.disabled && focused.focusable && !focused.inert,
+                        "{case}: {focused:?}"
+                    );
+                    assert!(
+                        focused.focus_visible,
+                        "{case}: focus ring not visible on {focused:?}"
+                    );
+                    assert!(
+                        focused
+                            .accessible_name
+                            .as_deref()
+                            .is_some_and(|name| !name.trim().is_empty()),
+                        "{case}: focused control has no accessible name: {focused:?}"
+                    );
+                    assert!(
+                        focused.visible[2] > 0.0 && focused.visible[3] > 0.0,
+                        "{case}: focused control is clipped/hidden: {focused:?}"
+                    );
+                    order.push((
+                        focused.key.or(focused.label).unwrap_or_default(),
+                        focused.role.to_owned(),
+                    ));
+                }
+                assert!(
+                    order.iter().any(|(key, _)| key == MODEL_PICKER_TRIGGER_KEY),
+                    "{case}"
+                );
+                assert!(
+                    order
+                        .iter()
+                        .any(|(key, _)| key == COMPOSER_INPUT_KEY || key == "input"),
+                    "{case}"
+                );
+                if size.0 <= 480.0 {
+                    assert!(
+                        !order.iter().any(|(key, _)| {
+                            key == "thread-row-thread-accessibility"
+                                || key == "new-chat"
+                                || key.starts_with("thread-actions-")
+                        }),
+                        "{case}: controls in the suppressed sidebar must not receive Tab focus: {order:?}"
+                    );
+                    let model_title = rt.find_by_key("model-trigger-title");
+                    let visible_title = model_title.text.as_deref().unwrap_or_default();
+                    assert!(
+                        visible_title == "Deepseek" || visible_title == "Deepseek v4.1 Flash",
+                        "{case}: compact model trigger must keep a readable visible identity, got {visible_title:?}"
+                    );
+                    assert!(
+                        !model_title.text_cut,
+                        "{case}: compact model title must not be cut"
+                    );
+                    assert!(
+                        rt.find_by_key(MODEL_PICKER_TRIGGER_KEY)
+                            .accessible_name
+                            .as_deref()
+                            .unwrap_or_default()
+                            .contains("Deepseek v4.1 Flash"),
+                        "{case}: full model name must stay in the accessible name"
+                    );
+                }
+
+                // Light/dark must keep the same focus order for the same layout and scale.
+                let (other_dark_state, other_clock, _) = render_state(!dark, scale);
+                let mut other = TestRuntime::new(other_dark_state, other_clock, size, !dark);
+                let mut other_order = Vec::new();
+                for _ in 0..60 {
+                    other.tab();
+                    let focused = other.focused().expect("Tab must focus a control");
+                    other_order.push((
+                        focused.key.or(focused.label).unwrap_or_default(),
+                        focused.role.to_owned(),
+                    ));
+                }
+                assert_eq!(
+                    order, other_order,
+                    "{case}: focus order differs between themes"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reduced_motion_settles_without_decorative_animation_frames_and_focus_remains_visible() {
+    let _guard = lock_accessibility_test();
+    reset_artifact_card_state();
+    views::work::reset_saved_work_panels();
+    let transport = Arc::new(CountingTransport::default());
+    let clock = Arc::new(FakeClock::new(0.0));
+    let runtime = RuntimeState::with_transport_and_clock(transport.clone(), clock.clone());
+    let mut state = AppState::with_runtime(runtime);
+    scenes::accessibility(&mut state);
+    let mut rt = TestRuntime::new(state, clock, DEFAULT_WINDOW_SIZE, false);
+    rt.rt.set_system_reduced_motion(true);
+    rt.frame();
+    rt.settle();
+    assert!(
+        !rt.rt.animating(),
+        "reduced motion must not leave animations running"
+    );
+    assert!(rt.rt.elements().iter().all(|element| !element.revealing));
+
+    // Theme toggle, modal open/close and focus traversal remain immediate and visible.
+    let theme = rt.tab_to_key("theme-toggle", 20);
+    assert!(theme.focus_visible);
+    rt.rt.key(KeyEvent::from(Key::Enter));
+    rt.rt.key_up(KeyEvent::from(Key::Enter));
+    for frame in 0..12 {
+        rt.frame();
+        assert!(
+            !rt.rt.animating(),
+            "theme change under reduced motion animated on frame {frame}"
+        );
+        assert!(rt.rt.elements().iter().all(|element| !element.revealing));
+    }
+    rt.settle();
+    assert!(rt.rt.state.dark);
+    assert!(
+        !rt.rt.animating(),
+        "theme change under reduced motion must snap"
+    );
+    assert!(rt.rt.elements().iter().all(|element| !element.revealing));
+
+    let composer = rt.tab_to("Message composer", 100, |focused| {
+        focused.role == "textbox" && focused.accessible_name.as_deref() == Some("Message composer")
+    });
+    assert!(composer.focus_visible);
+    let chord = KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        },
+    };
+    rt.rt.key(chord.clone());
+    rt.rt.key_up(chord);
+    for frame in 0..12 {
+        rt.frame();
+        assert!(
+            !rt.rt.animating(),
+            "modal open under reduced motion animated on frame {frame}"
+        );
+    }
+    assert!(rt.rt.state.switcher.open);
+    rt.settle();
+    assert!(
+        !rt.rt.animating(),
+        "modal open under reduced motion must not animate"
+    );
+    rt.rt.key(KeyEvent::from(Key::Escape));
+    rt.rt.key_up(KeyEvent::from(Key::Escape));
+    for frame in 0..12 {
+        rt.frame();
+        assert!(
+            !rt.rt.animating(),
+            "modal close under reduced motion animated on frame {frame}"
+        );
+    }
+    assert!(!rt.rt.state.switcher.open);
+    rt.settle();
+    assert!(
+        !rt.rt.animating(),
+        "modal close under reduced motion must not animate"
+    );
+    let restored = rt.focused().expect("focus restored");
+    assert_eq!(
+        restored.accessible_name.as_deref(),
+        Some("Message composer")
+    );
+    assert!(restored.focus_visible);
+    assert_eq!(transport.total_calls(), 0);
+}
+
+#[test]
+fn theme_tokens_meet_wcag_contrast_in_light_and_dark() {
+    for dark in [false, true] {
+        let tokens = AnvilKit::tokens(dark);
+        let text_pairs = [
+            (
+                "foreground/background",
+                tokens.foreground,
+                tokens.background,
+            ),
+            ("foreground/card", tokens.foreground, tokens.card),
+            (
+                "secondary/background",
+                tokens.text_secondary,
+                tokens.background,
+            ),
+            ("secondary/card", tokens.text_secondary, tokens.card),
+            (
+                "secondary/sunken",
+                tokens.text_secondary,
+                tokens.surface_sunken,
+            ),
+            (
+                "faint/background",
+                tokens.muted_foreground,
+                tokens.background,
+            ),
+            ("faint/card", tokens.muted_foreground, tokens.card),
+            ("faint/muted", tokens.muted_foreground, tokens.muted),
+            (
+                "faint/sunken",
+                tokens.muted_foreground,
+                tokens.surface_sunken,
+            ),
+            ("brand/background", tokens.brand, tokens.background),
+            ("brand/card", tokens.brand, tokens.card),
+            ("brand/accent", tokens.brand, tokens.accent),
+            (
+                "brand_fg/brand_fill",
+                tokens.brand_foreground,
+                tokens.brand_fill,
+            ),
+            ("warning/background", tokens.warning, tokens.background),
+            ("warning/card", tokens.warning, tokens.card),
+            (
+                "destructive/background",
+                tokens.destructive,
+                tokens.background,
+            ),
+            ("destructive/card", tokens.destructive, tokens.card),
+            (
+                "destructive_fg/destructive",
+                tokens.destructive_foreground,
+                tokens.destructive,
+            ),
+            ("emerald/background", tokens.emerald, tokens.background),
+            ("emerald/card", tokens.emerald, tokens.card),
+        ];
+        for (label, foreground, background) in text_pairs {
+            let ratio = contrast_ratio(foreground, background);
+            assert!(
+                ratio >= 4.5,
+                "dark={dark} {label} contrast {ratio:.2} is below 4.5"
+            );
+        }
+        for (label, foreground, background) in [
+            ("focus ring/background", tokens.ring, tokens.background),
+            ("focus ring/card", tokens.ring, tokens.card),
+            ("focus ring/sunken", tokens.ring, tokens.surface_sunken),
+            ("border/background", tokens.border, tokens.background),
+        ] {
+            let ratio = contrast_ratio(foreground, background);
+            let minimum = if label.starts_with("focus") { 3.0 } else { 1.2 };
+            assert!(
+                ratio >= minimum,
+                "dark={dark} {label} contrast {ratio:.2} is below {minimum}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rendered_key_text_and_focus_colors_keep_contrast_and_visible_names() {
+    let _guard = lock_accessibility_test();
+    reset_artifact_card_state();
+    views::work::reset_saved_work_panels();
+    for dark in [false, true] {
+        let transport = Arc::new(CountingTransport::default());
+        let clock = Arc::new(FakeClock::new(0.0));
+        let runtime = RuntimeState::with_transport_and_clock(transport.clone(), clock.clone());
+        let mut state = AppState::with_runtime(runtime);
+        scenes::accessibility(&mut state);
+        state.dark = dark;
+        state.preferences.theme = if dark {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        };
+        let mut rt = TestRuntime::new(state, clock, DEFAULT_WINDOW_SIZE, dark);
+        let tokens = AnvilKit::tokens(dark);
+        let note = rt.find_by_key(COMPOSER_NOTE_KEY);
+        let note_color = note.text_color.expect("composer note text color");
+        let note_bg = tokens.card;
+        assert!(
+            contrast_ratio(note_color, note_bg) >= 4.5,
+            "dark={dark} composer note contrast {:.2}",
+            contrast_ratio(note_color, note_bg)
+        );
+        assert!(
+            note.accessible_name
+                .as_deref()
+                .or(note.text.as_deref())
+                .is_some()
+        );
+        let approval_card = rt.find_by_key("timeline-approval-approval-accessibility-write");
+        assert!(
+            approval_card
+                .label
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Tool approval required")
+        );
+        let heading = rt.find_by_key("timeline-approval-heading-approval-accessibility-write");
+        let heading_color = heading.text_color.expect("approval heading color");
+        assert!(
+            contrast_ratio(heading_color, tokens.card) >= 4.5,
+            "dark={dark} approval heading contrast {:.2}",
+            contrast_ratio(heading_color, tokens.card)
+        );
+        let model = rt.tab_to_key(MODEL_PICKER_TRIGGER_KEY, 12);
+        assert!(model.focus_visible);
+        assert!(focus_ring_painted(
+            &mut rt.rt,
+            MODEL_PICKER_TRIGGER_KEY,
+            tokens.ring
+        ));
+        assert!(rt.rt.a11y_json().contains("Accessibility review"));
+    }
+}
