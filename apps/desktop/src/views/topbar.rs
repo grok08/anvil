@@ -63,16 +63,20 @@ const MEMORY_MODE_ORDER: [ThreadMemoryMode; 3] = [
 struct TopbarLayout {
     compact: bool,
     stacked: bool,
+    condensed: bool,
 }
 
 impl TopbarLayout {
     const COMPACT_BREAKPOINT: f32 = 640.0;
     const STACKED_BREAKPOINT: f32 = 440.0;
+    const CONDENSED_BREAKPOINT: f32 = 520.0;
 
     fn for_width(window_width: f32) -> Self {
+        let stacked = window_width < Self::STACKED_BREAKPOINT;
         Self {
             compact: window_width < Self::COMPACT_BREAKPOINT,
-            stacked: window_width < Self::STACKED_BREAKPOINT,
+            stacked,
+            condensed: !stacked && window_width < Self::CONDENSED_BREAKPOINT,
         }
     }
 
@@ -270,7 +274,20 @@ fn option_badge(label: &str, color: rune::Color, fill: rune::Color, kit: &Kit) -
 fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: TopbarLayout) -> El {
     let request_id = state.selected_model_request_id();
     let formatted = format_model_label(&request_id);
-    let title = formatted.title;
+    let full_title = formatted.title;
+    let title = if layout.condensed {
+        // At 440-519 px the single-row top bar leaves the model trigger a narrow slot. Keep a
+        // readable model identity instead of truncating the title, hint and default badge into
+        // fragments; the full title, provider and default state remain in the accessible name.
+        full_title
+            .split_whitespace()
+            .next()
+            .filter(|word| !word.is_empty())
+            .unwrap_or(full_title.as_str())
+            .to_owned()
+    } else {
+        full_title.clone()
+    };
     let profile = state
         .catalog
         .as_ref()
@@ -293,7 +310,7 @@ fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: Topb
     } else {
         "collapsed"
     };
-    let mut parts = vec![title.clone(), hint.clone()];
+    let mut parts = vec![full_title.clone(), hint.clone()];
     if is_server_default {
         parts.push("Server default".to_owned());
     }
@@ -328,29 +345,40 @@ fn model_trigger(state: &AppState, kit: &Kit, tokens: &AnvilTokens, layout: Topb
             } else {
                 tx.focus(MODEL_PICKER_TRIGGER_KEY, ring);
             }
-        })
-        .child(
+        });
+    if layout.condensed {
+        trigger = trigger.child(
             text(title)
                 .key("model-trigger-title")
-                .font(kit.ty.ui_medium)
+                .font(kit.ty.caption())
                 .color(kit.c.text_base)
                 .truncate(),
-        )
-        .child(
-            text(hint)
-                .key("model-trigger-hint")
-                .font(kit.ty.caption())
-                .color(kit.c.text_muted)
-                .truncate(),
         );
-    if is_server_default {
-        trigger = trigger.child(
-            text("Server default")
-                .key("model-trigger-default")
-                .font(kit.ty.caption())
-                .color(kit.c.text_accent)
-                .truncate(),
-        );
+    } else {
+        trigger = trigger
+            .child(
+                text(title)
+                    .key("model-trigger-title")
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_base)
+                    .truncate(),
+            )
+            .child(
+                text(hint)
+                    .key("model-trigger-hint")
+                    .font(kit.ty.caption())
+                    .color(kit.c.text_muted)
+                    .truncate(),
+            );
+        if is_server_default {
+            trigger = trigger.child(
+                text("Server default")
+                    .key("model-trigger-default")
+                    .font(kit.ty.caption())
+                    .color(kit.c.text_accent)
+                    .truncate(),
+            );
+        }
     }
     trigger
 }
@@ -423,7 +451,16 @@ fn memory_mode_trigger(
         .fill(fill)
         .border(1.0, kit.c.border_strong)
         .expanded(state.memory_mode_menu_open)
-        .on_press(|state: &mut AppState| state.toggle_memory_picker())
+        .on_press(|state: &mut AppState, tx: &mut Tx| {
+            let ring = tx.by_keys();
+            let opening = !state.memory_mode_menu_open;
+            state.toggle_memory_picker();
+            if opening {
+                tx.focus(memory_mode_option_key(state.active_memory_mode()), ring);
+            } else {
+                tx.focus(MEMORY_MODE_TRIGGER_KEY, ring);
+            }
+        })
         .child(
             text(label)
                 .key("memory-mode-trigger-label")
