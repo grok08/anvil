@@ -1199,6 +1199,8 @@ pub struct AppState {
     /// Per-scoped-card chart view selections, hidden series and table sorting.
     pub chart_views: HashMap<String, ChartViewState>,
     pub math: MathClient,
+    /// Incremented whenever the off-thread math worker finishes work and wakes the UI.
+    pub math_generation: u64,
     pub health: Option<Health>,
     pub last_error: Option<BackendError>,
     pub last_stream: Option<StreamPacket>,
@@ -1434,6 +1436,7 @@ impl Default for AppState {
             artifact_copy_states: HashMap::new(),
             chart_views: HashMap::new(),
             math: MathClient::default(),
+            math_generation: 0,
             health: None,
             last_error: None,
             last_stream: None,
@@ -12915,6 +12918,9 @@ pub fn setup_math_waker(state: &mut AppState, wake: Waker) {
 /// earliest remaining deadline. Returns true only when visible state changed.
 pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = state.math.0.changed();
+    if changed {
+        state.math_generation = state.math_generation.wrapping_add(1);
+    }
     for copy_state in state.markdown_copy_states.values_mut() {
         if copy_state.poll(t) {
             changed = true;
