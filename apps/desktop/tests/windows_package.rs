@@ -1114,3 +1114,387 @@ fn component_is_env_file(lower_path: &str) -> bool {
         .split('/')
         .any(|component| component == ".env" || component.starts_with(".env."))
 }
+
+// ---------------------------------------------------------------------------
+// Task 2: installer isolation, upgrade/rollback/uninstall safety and shortcuts
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "explicit opt-in Windows packaging test; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test windows_package -- --include-ignored --test-threads=1"]
+fn installer_isolated_upgrade_rollback_uninstall_shortcuts_and_path_safety() {
+    let _guard = serial();
+    require_artifacts();
+    let root = test_root("installer lifecycle");
+    let paths = IsolatedPaths::create(&root);
+
+    // Dangerous / unsupported paths fail without touching existing content.
+    let unowned = root.join("Not Ours");
+    fs::create_dir_all(&unowned).expect("create unowned dir");
+    fs::write(unowned.join("keep.txt"), "keep-unowned").expect("write unowned file");
+    let rejected = install_no_shell(&paths, &root, &unowned, &[]);
+    assert!(
+        !rejected.success(),
+        "installer must reject unowned existing directory"
+    );
+    assert_eq!(
+        fs::read_to_string(unowned.join("keep.txt")).expect("keep unowned file"),
+        "keep-unowned"
+    );
+    assert!(!unowned.join(".anvil-install").exists());
+    assert!(!unowned.join("anvil-desktop.exe").exists());
+
+    let drive_root = format!(
+        "{}\\",
+        system_env_value("SystemDrive").unwrap_or_else(|| "C:".to_owned())
+    );
+    let root_rejected = run_program(
+        &installer_path(),
+        &installer_args(Path::new(&drive_root), &root.join("root-rejected.log")),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        !root_rejected.success(),
+        "installer must reject a drive root"
+    );
+    let relative_rejected = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            r"/InstallDir=relative-install".to_owned(),
+            "/NoShellIntegration".to_owned(),
+            "/NoLaunch".to_owned(),
+        ],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        !relative_rejected.success(),
+        "installer must reject relative install paths"
+    );
+
+    // Isolated install into a path containing spaces.
+    let install_dir = root.join("Install Dir With Spaces");
+    let installed = install_no_shell(&paths, &root, &install_dir, &[]);
+    assert!(
+        installed.success(),
+        "isolated installer failed: {}",
+        installed.diagnostics()
+    );
+    assert_installed_matches_stage(&install_dir);
+    assert!(
+        !root
+            .join("shell")
+            .join("Programs")
+            .join("Anvil Desktop")
+            .exists(),
+        "NoShellIntegration must not create Start Menu shortcuts"
+    );
+    assert!(
+        !root
+            .join("shell")
+            .join("Desktop")
+            .join("Anvil Desktop.lnk")
+            .exists(),
+        "NoShellIntegration must not create a desktop shortcut"
+    );
+    assert!(
+        !paths.app_data_dir().exists(),
+        "installation must not create or touch per-user app data"
+    );
+
+    // Upgrade retains the previous build, restores packed files, and rollback restores it.
+    let readme_path = install_dir.join("README.txt");
+    let mut first_readme = fs::read_to_string(&readme_path).expect("read installed README");
+    first_readme.push_str("\nFIRST_BUILD_MARKER\n");
+    fs::write(&readme_path, &first_readme).expect("mark first installed README");
+    let upgraded = install_no_shell(&paths, &root, &install_dir, &[]);
+    assert!(
+        upgraded.success(),
+        "upgrade failed: {}",
+        upgraded.diagnostics()
+    );
+    assert_eq!(
+        fs::read_to_string(&readme_path).expect("read upgraded README"),
+        fs::read_to_string(stage_dir().join("README.txt")).expect("read stage README"),
+        "upgrade must restore packaged files"
+    );
+    let backup_dir = PathBuf::from(format!("{}.anvil-backup", install_dir.display()));
+    assert!(
+        backup_dir.is_dir(),
+        "upgrade must retain prior build backup"
+    );
+    assert!(
+        fs::read_to_string(backup_dir.join("README.txt"))
+            .expect("read backup README")
+            .contains("FIRST_BUILD_MARKER")
+    );
+
+    let rollback_log = root.join("rollback.log");
+    let rolled_back = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            "/Rollback".to_owned(),
+            format!("/InstallDir={}", install_dir.display()),
+            format!("/LogFile={}", rollback_log.display()),
+        ],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        rolled_back.success(),
+        "rollback failed: {}",
+        rolled_back.diagnostics()
+    );
+    assert!(
+        fs::read_to_string(&readme_path)
+            .expect("read rolled-back README")
+            .contains("FIRST_BUILD_MARKER"),
+        "rollback must restore the previous build"
+    );
+    assert!(
+        fs::read_to_string(backup_dir.join("README.txt"))
+            .expect("read rotated backup README")
+            .contains("The bundled local server runs on loopback only"),
+        "rollback must keep the replaced version as the new backup"
+    );
+
+    // Collision with an unowned backup path fails before modifying the working install.
+    let collision_dir = root.join("Collision Install");
+    let collision = install_no_shell(&paths, &root, &collision_dir, &[]);
+    assert!(collision.success(), "collision baseline install failed");
+    let collision_readme = collision_dir.join("README.txt");
+    fs::write(&collision_readme, "KEEP_WORKING_BUILD\n").expect("mark collision README");
+    let foreign_backup = PathBuf::from(format!("{}.anvil-backup", collision_dir.display()));
+    fs::create_dir_all(&foreign_backup).expect("create foreign backup dir");
+    fs::write(foreign_backup.join("foreign.txt"), "do-not-delete").expect("write foreign file");
+    let collision_upgrade = install_no_shell(&paths, &root, &collision_dir, &[]);
+    assert!(
+        !collision_upgrade.success(),
+        "installer must refuse an unowned backup path"
+    );
+    assert_eq!(
+        fs::read_to_string(&collision_readme).expect("read preserved README"),
+        "KEEP_WORKING_BUILD\n",
+        "failed upgrade must preserve the prior working install"
+    );
+    assert_eq!(
+        fs::read_to_string(foreign_backup.join("foreign.txt")).expect("read foreign file"),
+        "do-not-delete",
+        "failed upgrade must not delete unrelated backup content"
+    );
+
+    // Rollback without any previous version fails and leaves the install intact.
+    let no_backup_dir = root.join("No Backup");
+    let no_backup = install_no_shell(&paths, &root, &no_backup_dir, &[]);
+    assert!(no_backup.success(), "no-backup baseline install failed");
+    let no_backup_rollback = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            "/Rollback".to_owned(),
+            format!("/InstallDir={}", no_backup_dir.display()),
+        ],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        !no_backup_rollback.success(),
+        "rollback without backup must fail"
+    );
+    assert_installed_matches_stage(&no_backup_dir);
+
+    // Uninstall refuses unowned directories and standalone uninstaller outside installs.
+    let unowned_uninstall = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            "/Uninstall".to_owned(),
+            format!("/InstallDir={}", unowned.display()),
+        ],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        !unowned_uninstall.success(),
+        "uninstaller must refuse unowned directories"
+    );
+    assert_eq!(
+        fs::read_to_string(unowned.join("keep.txt")).expect("keep unowned file after uninstall"),
+        "keep-unowned"
+    );
+    let standalone_uninstaller = root.join("Standalone Uninstall.exe");
+    fs::copy(install_dir.join("Uninstall.exe"), &standalone_uninstaller)
+        .expect("copy standalone uninstaller");
+    let standalone = run_program(
+        &standalone_uninstaller,
+        &["/S".to_owned()],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        !standalone.success(),
+        "standalone uninstaller must refuse to run outside an owned installation"
+    );
+    assert!(standalone_uninstaller.exists());
+
+    // Normal uninstall via AppData override creates real .lnk shortcuts in isolated dirs.
+    let shell_install_dir = root.join("Shell Integration Install");
+    let shell_overrides = [
+        (
+            "ANVIL_INSTALLER_PROGRAMS_DIR",
+            paths.programs.to_string_lossy().to_string(),
+        ),
+        (
+            "ANVIL_INSTALLER_DESKTOP_DIR",
+            paths.desktop.to_string_lossy().to_string(),
+        ),
+    ];
+    let shell_override_refs: Vec<(&str, &str)> = shell_overrides
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let shell_log = root.join("shell-install.log");
+    let shell_install = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            format!("/InstallDir={}", shell_install_dir.display()),
+            "/NoLaunch".to_owned(),
+            format!("/LogFile={}", shell_log.display()),
+        ],
+        &paths.temp,
+        &paths.envs(&shell_override_refs),
+    );
+    assert!(
+        shell_install.success(),
+        "shell integration install failed: {}",
+        shell_install.diagnostics()
+    );
+    let start_menu_shortcut = paths
+        .programs
+        .join("Anvil Desktop")
+        .join("Anvil Desktop.lnk");
+    let uninstall_shortcut = paths
+        .programs
+        .join("Anvil Desktop")
+        .join("Uninstall Anvil Desktop.lnk");
+    let desktop_shortcut = paths.desktop.join("Anvil Desktop.lnk");
+    for shortcut in [&start_menu_shortcut, &uninstall_shortcut, &desktop_shortcut] {
+        let info = fs::metadata(shortcut)
+            .unwrap_or_else(|_| panic!("shortcut missing at {}", shortcut.display()));
+        assert!(info.len() > 0, "shortcut must be non-empty");
+    }
+    let shell_envs = paths.envs(&shell_override_refs);
+    assert_eq!(
+        PathBuf::from(wait_for_shortcut_translation(
+            &start_menu_shortcut,
+            &shell_envs,
+            &paths
+        )),
+        shell_install_dir.join("anvil-desktop.exe"),
+        "Start Menu shortcut must target the installed desktop exe"
+    );
+    assert_eq!(
+        PathBuf::from(wait_for_shortcut_translation(
+            &uninstall_shortcut,
+            &shell_envs,
+            &paths
+        )),
+        shell_install_dir.join("Uninstall.exe"),
+        "Start Menu uninstall shortcut must target the installed uninstaller"
+    );
+    assert_eq!(
+        PathBuf::from(wait_for_shortcut_translation(
+            &desktop_shortcut,
+            &shell_envs,
+            &paths
+        )),
+        shell_install_dir.join("anvil-desktop.exe"),
+        "desktop shortcut must target the installed desktop exe"
+    );
+
+    let user_data = root.join("isolated user data");
+    fs::create_dir_all(&user_data).expect("create user data sentinel dir");
+    fs::write(user_data.join("keep-user-data.txt"), "conversations stay")
+        .expect("write user data sentinel");
+    let sibling = root.join("keep-sibling.txt");
+    fs::write(&sibling, "unrelated sibling").expect("write sibling sentinel");
+
+    let uninstall_log = root.join("shell-uninstall.log");
+    let uninstall = run_program(
+        &shell_install_dir.join("Uninstall.exe"),
+        &[
+            "/S".to_owned(),
+            format!("/LogFile={}", uninstall_log.display()),
+        ],
+        &paths.temp,
+        &shell_envs,
+    );
+    assert_eq!(
+        uninstall.code(),
+        Some(0),
+        "uninstaller launcher failed: {}",
+        uninstall.diagnostics()
+    );
+    assert!(
+        wait_for_dir_gone(&shell_install_dir, Duration::from_secs(25)),
+        "uninstaller did not remove the owned install dir; log:\n{}",
+        fs::read_to_string(&uninstall_log).unwrap_or_default()
+    );
+    for shortcut in [&start_menu_shortcut, &uninstall_shortcut, &desktop_shortcut] {
+        assert!(
+            !shortcut.exists(),
+            "uninstall must remove owned shortcut {}",
+            shortcut.display()
+        );
+    }
+    assert!(
+        !paths.programs.join("Anvil Desktop").exists(),
+        "empty owned Start Menu folder should be removed"
+    );
+    assert!(
+        sibling.exists(),
+        "uninstall must not remove unrelated sibling files"
+    );
+    assert_eq!(
+        fs::read_to_string(user_data.join("keep-user-data.txt")).expect("keep user data"),
+        "conversations stay"
+    );
+
+    // Uninstall the first install (with an owned rollback backup) and confirm scope.
+    let uninstall_first = run_program(
+        &install_dir.join("Uninstall.exe"),
+        &["/S".to_owned(), "/NoShellIntegration".to_owned()],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert_eq!(
+        uninstall_first.code(),
+        Some(0),
+        "uninstaller failed: {}",
+        uninstall_first.diagnostics()
+    );
+    assert!(
+        wait_for_dir_gone(&install_dir.join("manifest.json"), Duration::from_secs(25)),
+        "uninstaller did not remove owned package files"
+    );
+    assert!(
+        wait_for_dir_gone(&backup_dir, Duration::from_secs(10)),
+        "uninstaller did not remove the owned backup dir"
+    );
+    assert!(
+        !install_dir.join(".anvil-install").exists()
+            && !install_dir.join("anvil-desktop.exe").exists()
+            && !install_dir.join("Uninstall.exe").exists(),
+        "uninstall must remove validated package files and metadata"
+    );
+    assert_eq!(
+        fs::read_to_string(install_dir.join("README.txt")).expect("preserved modified README"),
+        first_readme,
+        "uninstall must preserve a user-modified package file instead of deleting it"
+    );
+    assert!(sibling.exists());
+    assert!(user_data.join("keep-user-data.txt").exists());
+}
