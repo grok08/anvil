@@ -1775,3 +1775,501 @@ fn open_switcher_from_composer(rt: &mut TestRuntime) {
     );
     assert!(rt.rt.state.switcher.open);
 }
+
+#[test]
+fn quick_switcher_modal_traps_tab_shift_tab_and_escape_restores_focus() {
+    let _guard = lock_accessibility_test();
+    reset_artifact_card_state();
+    let (state, clock, transport) = build_switcher_state();
+    let mut rt = TestRuntime::new(state, clock, DEFAULT_WINDOW_SIZE, false);
+    assert!(
+        rt.rt.a11y_json().contains("Message composer"),
+        "pre-open composer mirror: {}",
+        rt.rt.a11y_json()
+    );
+
+    open_switcher_from_composer(&mut rt);
+    let dialog = rt.find_by_key(SWITCHER_DIALOG_KEY);
+    assert_eq!(dialog.role, "dialog");
+    assert_eq!(dialog.label.as_deref(), Some("Quick switcher"));
+    let dialog_path = dialog.path.clone();
+    let dialog_prefix = format!("{dialog_path}/");
+    let focused = rt.focused().expect("switcher search focus");
+    assert_eq!(focused.role, "textbox");
+    assert_eq!(
+        focused.accessible_name.as_deref(),
+        Some("Search conversations")
+    );
+    assert!(
+        focused.key.as_deref() == Some(SWITCHER_SEARCH_KEY) || focused.path.ends_with("/input")
+    );
+    assert!(
+        focused.path.starts_with(&dialog_prefix),
+        "initial focus must be inside modal dialog: {}",
+        focused.path
+    );
+    let tree = rt.rt.accessibility_json().to_string();
+    assert!(tree.contains("Quick switcher"));
+    assert!(
+        !tree.contains("Message composer"),
+        "background workspace must be inert/hidden from assistive tech while modal is open"
+    );
+    let elements = rt.rt.elements();
+    let background_keys = [
+        COMPOSER_INPUT_KEY,
+        COMPOSER_SEND_KEY,
+        COMPOSER_VERIFY_KEY,
+        MODEL_PICKER_TRIGGER_KEY,
+        MEMORY_MODE_TRIGGER_KEY,
+    ];
+    for key in background_keys {
+        if let Some(element) = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+        {
+            // Background elements may still exist for painting but must not be reachable/inert.
+            assert!(
+                element.inert || !element.focusable,
+                "background control {key} must be inert or unfocusable under modal: {element:?}"
+            );
+        }
+    }
+
+    // Tab and Shift+Tab remain inside the modal dialog and never focus background controls.
+    let mut tabbed = Vec::new();
+    for _ in 0..12 {
+        rt.tab();
+        let focused = rt.focused().expect("modal focus after Tab");
+        assert!(
+            focused.path == dialog_path || focused.path.starts_with(&dialog_prefix),
+            "Tab escaped modal to {}",
+            focused.path
+        );
+        assert!(!focused.disabled && focused.focusable && !focused.inert);
+        assert!(
+            focused
+                .accessible_name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+        );
+        assert!(focused.focus_visible);
+        tabbed.push(focused.key.unwrap_or_default());
+    }
+    assert!(
+        tabbed.iter().any(|key| key == SWITCHER_CLOSE_KEY),
+        "Tab cycle must reach the Close button: {tabbed:?}"
+    );
+    assert!(
+        tabbed
+            .iter()
+            .any(|key| key == SWITCHER_SEARCH_KEY || key == "input"),
+        "Tab cycle must include Search: {tabbed:?}"
+    );
+    for key in &tabbed {
+        assert!(
+            !background_keys.contains(&key.as_str()),
+            "background control {key} received focus under modal"
+        );
+    }
+    let mut back = Vec::new();
+    for _ in 0..12 {
+        rt.shift_tab();
+        let focused = rt.focused().expect("modal focus after Shift+Tab");
+        assert!(
+            focused.path == dialog_path || focused.path.starts_with(&dialog_prefix),
+            "Shift+Tab escaped modal to {}",
+            focused.path
+        );
+        assert!(!focused.disabled && focused.focusable && !focused.inert);
+        assert!(focused.focus_visible);
+        back.push(focused.key.unwrap_or_default());
+    }
+    assert!(
+        back.iter().any(|key| key == SWITCHER_CLOSE_KEY),
+        "Shift+Tab cycle must reach Close: {back:?}"
+    );
+
+    // Arrow navigation selects options; Escape dismisses and restores the composer focus.
+    rt.press(Key::Down);
+    assert_eq!(
+        rt.rt.state.switcher.selected_thread_id.as_deref(),
+        Some("thread-switcher-b")
+    );
+    let option = rt.find_by_key(&switcher_option_key("thread-switcher-b"));
+    assert_eq!(option.role, "option");
+    assert!(
+        option
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Selected conversation"),
+        "arrow selection must announce the selected option: {option:?}"
+    );
+    assert!(rt.rt.a11y_json().contains("Selected conversation"));
+    rt.press(Key::Escape);
+    assert!(!rt.rt.state.switcher.open);
+    assert!(!rt.has_key(SWITCHER_DIALOG_KEY));
+    let restored = rt.focused().expect("focus returns after Escape");
+    assert_eq!(restored.role, "textbox");
+    assert_eq!(
+        restored.accessible_name.as_deref(),
+        Some("Message composer")
+    );
+    assert!(restored.focus_visible);
+    let accesskit_tree = rt.rt.accessibility_json().to_string();
+    assert!(
+        accesskit_tree.contains("Message composer"),
+        "restored native accessibility tree missing composer"
+    );
+    // Rune's web DOM mirror intentionally omits the actively focused text field so the bridge's
+    // active field is the sole textbox; the restored background mirror must still include the
+    // workspace and drop the dismissed modal.
+    let mirror = rt.rt.a11y_json();
+    assert!(
+        mirror.contains("Conversation transcript"),
+        "mirror={mirror}"
+    );
+    assert!(
+        !mirror.contains("Quick switcher"),
+        "dismissed modal remained in mirror: {mirror}"
+    );
+    assert!(
+        rt.rt
+            .elements()
+            .iter()
+            .all(|element| element.role != "dialog" && element.role != "alertdialog")
+    );
+    assert_eq!(transport.total_calls(), 0);
+
+    // Selecting a thread via keyboard also closes the modal and restores focus to composer.
+    open_switcher_from_composer(&mut rt);
+    rt.press(Key::Down);
+    rt.press(Key::Enter);
+    assert!(!rt.rt.state.switcher.open);
+    assert_eq!(
+        rt.rt.state.selected_thread_id.as_deref(),
+        Some("thread-switcher-b")
+    );
+    let restored = rt.focused().expect("focus returns after Enter selection");
+    assert_eq!(restored.role, "textbox");
+    assert_eq!(
+        restored.accessible_name.as_deref(),
+        Some("Message composer")
+    );
+    assert!(restored.focus_visible);
+    assert_eq!(
+        transport.call_names(),
+        vec!["get_thread_snapshot".to_owned()],
+        "selecting a thread may load its snapshot but must not call external services"
+    );
+}
+
+#[test]
+fn disabled_hidden_controls_are_skipped_and_key_controls_have_visible_names() {
+    let _guard = lock_accessibility_test();
+    reset_artifact_card_state();
+    views::work::reset_saved_work_panels();
+    let transport = Arc::new(CountingTransport::default());
+    let clock = Arc::new(FakeClock::new(0.0));
+    let runtime = RuntimeState::with_transport_and_clock(transport.clone(), clock.clone());
+    let mut state = AppState::with_runtime(runtime);
+    scenes::accessibility(&mut state);
+    let mut rt = TestRuntime::new(state, clock, DEFAULT_WINDOW_SIZE, false);
+    assert_eq!(transport.total_calls(), 0);
+
+    // Closed overlays and disabled controls are not present/focusable until available.
+    let chrome_keys = [
+        MODEL_PICKER_TRIGGER_KEY,
+        MEMORY_MODE_TRIGGER_KEY,
+        MCP_SETTINGS_TRIGGER_KEY,
+        SETTINGS_TRIGGER_KEY,
+        "theme-toggle",
+        "memory-inspector-trigger",
+        "copilot-trigger",
+    ];
+    for key in chrome_keys {
+        let element = rt.find_by_key(key);
+        assert_button_semantics(&element, key);
+        assert!(
+            element
+                .accessible_name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty()),
+            "{key} must have a name"
+        );
+        assert!(element.label.is_some() || element.accessible_name.is_some());
+        let _ = element.description;
+    }
+    assert!(
+        rt.find_by_key("theme-toggle")
+            .accessible_name
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Theme: Light")
+    );
+    assert!(
+        rt.find_by_key(MODEL_PICKER_TRIGGER_KEY)
+            .accessible_name
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Choose model")
+    );
+    assert!(
+        rt.find_by_key(MEMORY_MODE_TRIGGER_KEY)
+            .accessible_name
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Memory mode")
+    );
+
+    // Collect the first Tab stops and assert every stop is a visible, enabled, named control.
+    let mut keys = Vec::new();
+    for _ in 0..40 {
+        rt.tab();
+        let focused = rt.focused().expect("Tab must land on a control");
+        assert!(
+            focused.focusable,
+            "focused control must be focusable: {focused:?}"
+        );
+        assert!(
+            !focused.disabled,
+            "disabled control must never receive focus: {focused:?}"
+        );
+        assert!(
+            !focused.inert,
+            "inert control must never receive focus: {focused:?}"
+        );
+        assert!(
+            focused.opacity > 0.0,
+            "hidden control must not receive focus: {focused:?}"
+        );
+        assert!(
+            focused.rect[2] > 0.0 && focused.rect[3] > 0.0,
+            "focused control must have a visible rect: {focused:?}"
+        );
+        assert!(
+            focused
+                .accessible_name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty()),
+            "focused control must expose a visible/accessible name: {focused:?}"
+        );
+        assert!(
+            focused.focus_visible,
+            "keyboard focus must be visible: {focused:?}"
+        );
+        keys.push(focused.key.or(focused.label).unwrap_or_default());
+    }
+    assert!(keys.iter().any(|key| key == MODEL_PICKER_TRIGGER_KEY));
+    assert!(
+        keys.iter()
+            .any(|key| key == "thread-row-thread-accessibility")
+    );
+    assert!(
+        keys.iter()
+            .any(|key| key == COMPOSER_INPUT_KEY || key == "input")
+    );
+    assert!(
+        !keys.iter().any(|key| key == RECONCILE_RETRY_KEY),
+        "absent reconciliation retry must not be a tab stop"
+    );
+    assert!(
+        rt.rt
+            .elements()
+            .iter()
+            .all(|element| !element.focused || (!element.disabled && !element.inert)),
+        "no disabled or inert element may retain focus"
+    );
+    assert!(
+        rt.rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.rt.overflow_warnings()
+    );
+    assert!(
+        rt.rt.duplicate_keys().is_empty(),
+        "{:?}",
+        rt.rt.duplicate_keys()
+    );
+
+    // Non-color status is present in visible text/labels/descriptions.
+    let text = all_text(&rt.rt);
+    for expected in [
+        "Selected",
+        "Running",
+        "Awaiting approval",
+        "Approval required",
+        "Approve",
+        "Always allow in thread",
+        "Deny",
+        "Complete",
+        "Export .html",
+        "Cited",
+        "Sources used in this answer",
+        "Open in Browser is unavailable",
+    ] {
+        assert!(
+            text.contains(expected),
+            "visible non-color status missing {expected:?}"
+        );
+    }
+    let note = rt.find_by_key(COMPOSER_NOTE_KEY);
+    assert_eq!(note.role, "status");
+    assert!(
+        note.text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Anvil is responding")
+    );
+    let verify = rt.find_by_key(COMPOSER_VERIFY_KEY);
+    assert_eq!(verify.label.as_deref(), Some("Turn verification on"));
+    assert!(
+        verify
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Fact-check pass off")
+    );
+    assert!(all_text(&rt.rt).contains("Verify: Off"));
+    assert!(
+        all_text(&rt.rt).contains("Waiting for approval")
+            || all_text(&rt.rt).contains("Approval required")
+    );
+}
+
+#[test]
+fn memory_mode_menu_keyboard_open_focuses_selected_option_and_escape_restores_trigger() {
+    let _guard = lock_accessibility_test();
+    reset_artifact_card_state();
+    views::work::reset_saved_work_panels();
+    let transport = Arc::new(CountingTransport::default());
+    let clock = Arc::new(FakeClock::new(0.0));
+    let runtime = RuntimeState::with_transport_and_clock(transport.clone(), clock.clone());
+    let mut state = AppState::with_runtime(runtime);
+    scenes::accessibility(&mut state);
+    let mut rt = TestRuntime::new(state, clock, DEFAULT_WINDOW_SIZE, false);
+
+    let trigger = rt.tab_to_key(MEMORY_MODE_TRIGGER_KEY, 12);
+    assert!(trigger.focus_visible);
+    rt.press(Key::Enter);
+    assert!(rt.rt.state.memory_mode_menu_open);
+    let selected_key = memory_mode_option_key(rt.rt.state.active_memory_mode());
+    let focused = rt.focused().expect("memory menu focus");
+    assert_eq!(
+        focused.key.as_deref(),
+        Some(selected_key.as_str()),
+        "opening the memory mode menu must move focus to the selected option"
+    );
+    assert!(focused.focus_visible && focused.focusable && !focused.disabled);
+    assert!(
+        focused
+            .accessible_name
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty())
+    );
+
+    // Tab and Shift+Tab move through the option buttons, and Escape restores the trigger.
+    rt.tab();
+    let next = rt.focused().expect("next memory mode option");
+    assert_ne!(next.key.as_deref(), Some(selected_key.as_str()));
+    assert!(next.focus_visible);
+    assert!(
+        next.key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("memory-mode-option-"))
+    );
+    rt.shift_tab();
+    let back = rt.focused().expect("back to selected option");
+    assert_eq!(back.key.as_deref(), Some(selected_key.as_str()));
+    rt.press(Key::Escape);
+    assert!(!rt.rt.state.memory_mode_menu_open);
+    let restored = rt.focused().expect("memory trigger restored");
+    assert_eq!(restored.key.as_deref(), Some(MEMORY_MODE_TRIGGER_KEY));
+    assert!(restored.focus_visible);
+    assert_eq!(transport.total_calls(), 0);
+}
+
+#[test]
+fn long_chat_virtualized_accessibility_exposes_feed_positions_and_reachable_tail() {
+    let _guard = lock_accessibility_test();
+    views::work::reset_saved_work_panels();
+    reset_artifact_card_state();
+    let transport = Arc::new(CountingTransport::default());
+    let clock = Arc::new(FakeClock::new(0.0));
+    let runtime = RuntimeState::with_transport_and_clock(transport.clone(), clock.clone());
+    let mut state = AppState::with_runtime(runtime);
+    scenes::long_chat(&mut state);
+    let mut rt = TestRuntime::new(state, clock, DEFAULT_WINDOW_SIZE, false);
+    assert_eq!(transport.total_calls(), 0);
+    assert!(
+        rt.rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.rt.overflow_warnings()
+    );
+    assert!(
+        rt.rt.duplicate_keys().is_empty(),
+        "{:?}",
+        rt.rt.duplicate_keys()
+    );
+
+    let mounted = rt
+        .rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .filter(|key| key.starts_with("timeline-turn-turn-thread-perf-long-"))
+        .collect::<Vec<_>>();
+    assert!(
+        !mounted.is_empty() && mounted.len() < 80,
+        "mounted rows: {mounted:?}"
+    );
+    assert!(!rt.has_key("timeline-turn-turn-thread-perf-long-1"));
+    assert!(rt.has_key("timeline-turn-turn-thread-perf-long-1000"));
+    assert!(rt.has_key("timeline-turn-turn-perf-live"));
+
+    let tree = rt.rt.accessibility_json().to_string();
+    assert!(tree.contains("Conversation turns"));
+    assert!(tree.contains("\"role\":\"feed\""));
+    assert!(tree.contains("\"setSize\":1000"));
+    assert!(tree.contains("\"position\":1000"));
+    assert!(tree.contains("\"role\":\"article\""));
+    let tail_article = rt.find_by_key("timeline-turn-turn-thread-perf-long-1000");
+    assert_eq!(tail_article.role, "article");
+    let tail_copy = answer_copy_key("thread-perf-long", "turn-thread-perf-long-1000");
+    assert_button_semantics(&rt.find_by_key(&tail_copy), "Copy answer");
+    assert!(all_text(&rt.rt).contains("Turn 1000 links to"));
+
+    // Tab reaches the mounted tail action and keeps visible keyboard focus/naming.
+    let copy = rt.tab_to_key(&tail_copy, 220);
+    assert!(copy.focus_visible);
+    assert!(!copy.disabled && !copy.inert);
+    assert!(
+        copy.accessible_name
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty())
+    );
+    assert_eq!(copy.label.as_deref(), Some("Copy answer"));
+
+    // Jumping deep into history mounts the target row while keeping feed position metadata.
+    let deep_key = "timeline-turn-turn-thread-perf-long-100";
+    rt.rt
+        .update(|_state, tx| tx.scroll_into_view(deep_key.to_owned()));
+    for _ in 0..30 {
+        rt.frame();
+    }
+    rt.settle();
+    assert!(rt.has_key(deep_key));
+    assert!(all_text(&rt.rt).contains("fn turn_100"));
+    let tree = rt.rt.accessibility_json().to_string();
+    assert!(tree.contains("\"setSize\":1000"));
+    assert!(tree.contains("\"position\":100"));
+    assert!(
+        rt.rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.rt.overflow_warnings()
+    );
+    assert!(
+        rt.rt.duplicate_keys().is_empty(),
+        "{:?}",
+        rt.rt.duplicate_keys()
+    );
+}
