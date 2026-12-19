@@ -1215,6 +1215,275 @@ impl Drop for DesktopProcess {
     }
 }
 
+struct ReleaseFixtureServer {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout_handle: Option<JoinHandle<String>>,
+    stderr_handle: Option<JoinHandle<String>>,
+    base_url: String,
+    log_path: PathBuf,
+    stopped: bool,
+}
+
+impl ReleaseFixtureServer {
+    fn start(paths: &IsolatedPaths, root: &Path, port: Option<u16>, label: &str) -> Self {
+        let bun = stage_dir().join("server").join("runtime").join("bun.exe");
+        let script = release_fixture_dir().join("release_fixture.ts");
+        let log_path = root.join(format!("{label}-fixture.log"));
+        let cwd = root.join(format!("{label}-fixture-cwd"));
+        fs::create_dir_all(&cwd).expect("create fixture working directory");
+        let log_path_text = log_path.display().to_string();
+        let extra = [("ANVIL_RELEASE_FIXTURE_LOG", log_path_text.as_str())];
+        let args = vec![script.display().to_string(), port.unwrap_or(0).to_string()];
+        let mut command = Command::new(&bun);
+        command
+            .args(&args)
+            .current_dir(&cwd)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in paths.envs(&extra) {
+            command.env(key, value);
+        }
+        let mut child = command
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn release fixture {}: {error}", script.display()));
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("fixture stdout");
+        let stderr = child.stderr.take().expect("fixture stderr");
+        let (ready_tx, ready_rx) = mpsc::channel::<String>();
+        let stdout_handle = thread::spawn(move || {
+            let mut captured = String::new();
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Some(url) = line.strip_prefix("ANVIL_RELEASE_FIXTURE ") {
+                    let _ = ready_tx.send(url.trim().to_owned());
+                }
+                captured.push_str(&line);
+                captured.push('\n');
+            }
+            captured
+        });
+        let stderr_handle = thread::spawn(move || {
+            let mut captured = String::new();
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                captured.push_str(&line);
+                captured.push('\n');
+            }
+            captured
+        });
+        match ready_rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(base_url) => Self {
+                child,
+                stdin,
+                stdout_handle: Some(stdout_handle),
+                stderr_handle: Some(stderr_handle),
+                base_url,
+                log_path,
+                stopped: false,
+            },
+            Err(error) => {
+                let _ = child.kill();
+                let status = child.wait();
+                let stdout = stdout_handle.join().unwrap_or_default();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                panic!(
+                    "release fixture did not become ready ({error}); status={status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn wait_log_contains(&self, needle: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let text = self.log_text();
+            if text.contains(needle) {
+                return text;
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out waiting for fixture log to contain {needle:?}; log:\n{text}");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn stop(mut self, label: &str) {
+        self.stopped = true;
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "shutdown");
+            let _ = stdin.flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match self.child.try_wait().expect("poll release fixture") {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    break self.child.wait().expect("reap killed release fixture");
+                }
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let stdout = self
+            .stdout_handle
+            .take()
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        let stderr = self
+            .stderr_handle
+            .take()
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        assert!(
+            status.success(),
+            "{label} release fixture did not exit cleanly: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.to_ascii_lowercase().contains("panic"),
+            "{label} release fixture stderr reported a panic:\n{stderr}"
+        );
+    }
+}
+
+impl Drop for ReleaseFixtureServer {
+    fn drop(&mut self) {
+        if !self.stopped {
+            if let Some(mut stdin) = self.stdin.take() {
+                let _ = writeln!(stdin, "shutdown");
+                let _ = stdin.flush();
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Some(handle) = self.stdout_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_uia(
+    pid: u32,
+    action: &str,
+    name: Option<&str>,
+    out: Option<&Path>,
+    name_contains: bool,
+    paths: &IsolatedPaths,
+) -> CommandOutcome {
+    let mut args = vec![
+        "-NoProfile".to_owned(),
+        "-ExecutionPolicy".to_owned(),
+        "Bypass".to_owned(),
+        "-File".to_owned(),
+        release_fixture_dir()
+            .join("uia_probe.ps1")
+            .display()
+            .to_string(),
+        "-ProcessId".to_owned(),
+        pid.to_string(),
+        "-Action".to_owned(),
+        action.to_owned(),
+    ];
+    if let Some(name) = name {
+        args.push("-Name".to_owned());
+        args.push(name.to_owned());
+    }
+    if name_contains {
+        args.push("-NameContains".to_owned());
+    }
+    if let Some(out) = out {
+        args.push("-Out".to_owned());
+        args.push(out.display().to_string());
+    }
+    run_program(&powershell_exe(), &args, &paths.temp, &paths.envs(&[]))
+}
+
+fn uia_dump(pid: u32, paths: &IsolatedPaths) -> String {
+    let outcome = run_uia(pid, "dump", None, None, false, paths);
+    assert!(
+        outcome.success(),
+        "UIA dump failed for pid {pid}: {}",
+        outcome.diagnostics()
+    );
+    outcome.stdout
+}
+
+fn wait_uia_contains(
+    pid: u32,
+    label: &str,
+    needles: &[&str],
+    timeout: Duration,
+    paths: &IsolatedPaths,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let dump = match run_uia(pid, "dump", None, None, false, paths) {
+            outcome if outcome.success() => outcome.stdout,
+            outcome => format!("UIA dump error: {}", outcome.diagnostics()),
+        };
+        if needles.iter().all(|needle| dump.contains(needle)) {
+            return dump;
+        }
+        if Instant::now() >= deadline {
+            let tail: String = dump
+                .lines()
+                .rev()
+                .take(160)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!(
+                "timed out waiting for UIA {label}; expected {needles:?}; last dump tail:\n{tail}"
+            );
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn uia_invoke(pid: u32, name: &str, name_contains: bool, paths: &IsolatedPaths) {
+    let outcome = run_uia(pid, "invoke", Some(name), None, name_contains, paths);
+    assert!(
+        outcome.success(),
+        "UIA invoke {name:?} failed: {}",
+        outcome.diagnostics()
+    );
+    assert!(
+        outcome.stdout.contains("invoked="),
+        "UIA invoke {name:?} did not report invoked: {}",
+        outcome.diagnostics()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Default tests: clean checkout, no artifacts, no GUI, no network
 // ---------------------------------------------------------------------------
@@ -2421,4 +2690,140 @@ fn installed_release_gui_managed_server_memory_files_restart_no_orphan_opt_in() 
     relaunched.close_gracefully(Some(3001));
     assert_no_processes_under(&install_dir, "after relaunched desktop exit");
     assert_no_synthetic_secret_in_tree(&app_data, "isolated installed app data");
+}
+
+#[test]
+#[ignore = "explicit opt-in release qualification; requires local packaging build; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test release_check -- --include-ignored --test-threads=1"]
+fn installed_release_gui_offline_reconnect_survival_and_port_conflict_opt_in() {
+    let _guard = serial();
+    require_artifacts();
+    let root = test_root("installed offline reconnect");
+    let paths = IsolatedPaths::create(&root);
+    fs::create_dir_all(paths.temp.join("runtime")).expect("create isolated runtime temp");
+    let copied_installer = copy_installer_to_fresh_dir(&paths, &root);
+    let install_dir = root.join("Offline Install With Spaces");
+    let log = root.join("offline-install.log");
+    let installed = run_program(
+        &copied_installer,
+        &installer_args(&install_dir, &log, false),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        installed.success(),
+        "isolated offline install failed: {}",
+        installed.diagnostics()
+    );
+
+    let port = free_port();
+    let server_arg = format!("--server=http://127.0.0.1:{port}");
+    let mut desktop = DesktopProcess::launch(&install_dir, &[server_arg], &paths, &root, "offline");
+    let pid = desktop.child.as_ref().expect("desktop process").id();
+    desktop.wait_window();
+    wait_uia_contains(
+        pid,
+        "offline installed desktop error status",
+        &["Connection: Error", "Provider usage and settings: closed"],
+        Duration::from_secs(20),
+        &paths,
+    );
+    let offline_dump = uia_dump(pid, &paths);
+    assert!(
+        offline_dump.contains("connection refused") || offline_dump.contains("Connection: Error"),
+        "offline start should surface the connection failure:\n{offline_dump}"
+    );
+    let offline_processes = win32::processes_under(&install_dir);
+    assert!(
+        offline_processes
+            .iter()
+            .all(|(_, path)| !path.to_ascii_lowercase().ends_with("bun.exe")),
+        "explicit external target must not spawn managed bundled Bun: {offline_processes:?}"
+    );
+
+    let fixture = ReleaseFixtureServer::start(&paths, &root, Some(port), "reconnect");
+    assert_eq!(fixture.base_url(), format!("http://127.0.0.1:{port}"));
+    uia_invoke(pid, "Provider usage and settings: closed", false, &paths);
+    wait_uia_contains(
+        pid,
+        "settings dialog server controls",
+        &["Switch server", "Server URL"],
+        Duration::from_secs(15),
+        &paths,
+    );
+    uia_invoke(pid, "Switch server", false, &paths);
+    wait_uia_contains(
+        pid,
+        "reconnected installed desktop",
+        &["Connection: Connected", "Parity answer review"],
+        Duration::from_secs(20),
+        &paths,
+    );
+    let fixture_log = fixture.wait_log_contains("GET /api/threads", Duration::from_secs(5));
+    for request in [
+        "GET /api/health",
+        "GET /api/models",
+        "GET /api/projects",
+        "GET /api/threads",
+    ] {
+        assert!(
+            fixture_log.contains(request),
+            "external fixture did not receive startup request {request}:\n{fixture_log}"
+        );
+    }
+
+    let mut fixture = fixture;
+    assert!(fixture.is_alive());
+    desktop.close_gracefully(None);
+    assert_no_processes_under(&install_dir, "after external-target desktop exit");
+    assert!(
+        fixture.is_alive(),
+        "closing the installed desktop must not terminate an explicit external server"
+    );
+    assert_health_contract(port);
+    fixture.stop("reconnect");
+    assert!(
+        wait_port_closed(port, Duration::from_secs(5)),
+        "stopped fixture should release its port"
+    );
+
+    // A pre-existing healthy listener on the managed origin 3001 must never be adopted or killed.
+    ensure_port_free(3001);
+    let listener = ReleaseFixtureServer::start(&paths, &root, Some(3001), "port-conflict");
+    let conflict_desktop =
+        DesktopProcess::launch(&install_dir, &[], &paths, &root, "port-conflict");
+    let conflict_pid = conflict_desktop
+        .child
+        .as_ref()
+        .expect("desktop process")
+        .id();
+    let conflict_dump = wait_uia_contains(
+        conflict_pid,
+        "managed port conflict visible",
+        &["Connection: Error", "Provider usage and settings: closed"],
+        Duration::from_secs(20),
+        &paths,
+    );
+    assert!(
+        !conflict_dump.contains("Connection: Connected"),
+        "occupied managed port must fail closed rather than attach:\n{conflict_dump}"
+    );
+    let conflict_log = listener.log_text();
+    assert!(
+        !conflict_log.contains("GET /api/models") && !conflict_log.contains("GET /api/threads"),
+        "installed desktop must not dispatch startup requests to an occupied managed port:\n{conflict_log}"
+    );
+    let mut conflict_desktop = conflict_desktop;
+    conflict_desktop.close_gracefully(None);
+    assert_no_processes_under(&install_dir, "after port-conflict desktop exit");
+    let mut listener = listener;
+    assert!(
+        listener.is_alive(),
+        "occupied managed port listener must survive the installed desktop"
+    );
+    assert_health_contract(3001);
+    listener.stop("port-conflict");
+    assert!(
+        wait_port_closed(3001, Duration::from_secs(5)),
+        "port-conflict fixture should release 3001 after stop"
+    );
 }
