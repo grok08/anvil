@@ -20,12 +20,22 @@ use anvil_client::protocol::memory::{
     UserProfile,
 };
 use anvil_client::protocol::models::{AUTO_MODEL_ID, ModelSelection};
+use rune::App;
+use rune::AppSpec;
+use rune::Cx;
+use rune::El;
+use rune::Tx;
+use rune::Waker;
+use rune::col;
+use rune::dirs::AppDirs;
+use rune::el;
+use rune::row;
+use rune::text;
 use rune::tok::{TextStyle, type_};
-use rune::{App, AppSpec, Cx, El, Tx, Waker, col, el, row, text};
 use rune_kit::math;
 use rune_kit::shell::PaneState;
 
-use crate::drafts::{DraftAck, DraftMap, DraftRepository, DraftStore};
+use crate::drafts::{APP_DIR_ID, DraftAck, DraftMap, DraftRepository, DraftStore};
 use crate::export::{ExportFormat, ExportStatus, export_file_name, validate_export_path};
 use crate::preferences::{
     MAX_TEXT_SCALE_PERCENT, MIN_TEXT_SCALE_PERCENT, Preferences, PreferencesAck,
@@ -35,6 +45,11 @@ use crate::views::charts::ChartViewState;
 use crate::views::sidebar::{LocalDate, SIDEBAR_WIDTH, draft_key_for, thread_timestamp_ms};
 
 use crate::scenes;
+use crate::server_process::{
+    ManagedServerClient, ManagedServerConfig, ManagedServerError, ManagedServerErrorKind,
+    ManagedServerEvent, ManagedServerInstallation, ManagedServerPackage, ServerSource,
+    discover_managed_server,
+};
 use crate::theme::{self, AnvilKit};
 use crate::turn::{LiveTurn, TurnState};
 use crate::uploads::{
@@ -45,8 +60,8 @@ use crate::uploads::{
 use crate::worker::{
     BackendError, BackendFailureKind, BackendMsg, BackendPayload, BackendReply, Clock,
     ConnectionGen, CopilotDeviceCode, DEFAULT_SERVER_URL, InboxPoll, MAX_MESSAGES_PER_POLL,
-    RequestId, RuntimeError, RuntimeState, ScheduledWork, StreamPacket, StreamSeq, Transport,
-    resolve_startup,
+    RequestId, RuntimeError, RuntimeState, ScheduledWork, StartupConfig, StreamPacket, StreamSeq,
+    Transport, resolve_startup_plan,
 };
 
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1024.0, 720.0);
@@ -1335,6 +1350,23 @@ pub struct AppState {
     pub server_url_input: rune::TextEdit,
     /// Scoped validation or live-work error from the last server switch attempt.
     pub server_switch_error: Option<String>,
+    /// Optional packaged local server lifecycle controller.
+    pub managed_server: ManagedServerClient,
+    /// True while the managed server is the active target (false for explicit external targets).
+    pub managed_active: bool,
+    /// Latest generation accepted from the managed server controller.
+    pub managed_generation: u64,
+    /// True only after the owned child passed readiness and health verification.
+    pub managed_ready: bool,
+    /// True after the first managed connection was attached to the worker runtime.
+    pub managed_connected_once: bool,
+    /// Origin of the active managed server.
+    pub managed_origin: Option<String>,
+    /// Packaged-server installation state discovered at startup (preserved even while an
+    /// explicit external target is active) for reset/retry fail-closed behaviour.
+    pub managed_installation: ManagedServerInstallation,
+    /// True after Rune's on_ready hook ran, even while managed startup is still pending.
+    pub on_ready_received: bool,
     /// On-demand provider usage and resets dialog state, isolated from the model catalog.
     pub settings: SettingsUi,
     /// Docked model comparison split view and its single candidate run.
@@ -1533,6 +1565,14 @@ impl Default for AppState {
             preferences_notice: None,
             server_url_input: rune::TextEdit::default(),
             server_switch_error: None,
+            managed_server: ManagedServerClient::disabled(),
+            managed_active: false,
+            managed_generation: 0,
+            managed_ready: false,
+            managed_connected_once: false,
+            managed_origin: None,
+            managed_installation: ManagedServerInstallation::Unbundled,
+            on_ready_received: false,
             settings: SettingsUi::default(),
             comparison: ComparisonUi::default(),
             pending_quota_requests: HashMap::new(),
@@ -4192,6 +4232,10 @@ impl AppState {
         self.sync_draft_persistence();
         match self.reconnect(&origin) {
             Ok(_) => {
+                // Explicit external targets stay external; an idle owned child is retained for
+                // the session and still terminated on exit, but no longer receives user data.
+                self.managed_active = false;
+                self.managed_ready = false;
                 self.preferences.server_url = Some(origin.clone());
                 self.server_url_input.replace_text(origin);
                 self.server_switch_error = None;
@@ -4205,7 +4249,9 @@ impl AppState {
         }
     }
 
-    /// Validates and resets the saved server preference to the loopback default on idle.
+    /// Validates and resets the saved server preference to the managed package when available,
+    /// otherwise to the loopback default on idle. A failed packaged-installation discovery fails
+    /// closed without touching the active connection, saved settings or worker generation.
     pub fn reset_server_preference(&mut self) -> bool {
         if let Some(reason) = self.server_switch_blocked_reason() {
             self.server_switch_error = Some(reason.to_owned());
@@ -4218,20 +4264,55 @@ impl AppState {
                 return false;
             }
         };
+        if let ManagedServerInstallation::DiscoveryFailed(error) = &self.managed_installation {
+            self.server_switch_error = Some(format!("Could not reset server: {error}"));
+            return false;
+        }
         self.record_active_draft();
         self.sync_draft_persistence();
-        match self.reconnect(&origin) {
-            Ok(_) => {
+        match self.managed_installation.clone() {
+            ManagedServerInstallation::Installed(package) => {
+                if !self.managed_server.is_configured()
+                    && let Err(error) = self.attach_managed_server(package, &origin)
+                {
+                    self.server_switch_error =
+                        Some(format!("Could not start local server: {error}"));
+                    return false;
+                }
+                self.managed_active = true;
+                self.managed_ready = false;
+                // Keep the old origin as the scope identity for drafts/reconnect, but suspend
+                // network dispatch at the worker boundary until the managed server reports verified
+                // Ready.
+                self.runtime.suspend_network();
                 self.preferences.server_url = None;
                 self.server_url_input.replace_text(origin);
                 self.server_switch_error = None;
+                self.connection_status = ConnectionStatus::Connecting;
+                self.health_status = LoadState::Loading;
+                self.last_error = None;
                 self.persist_preferences_forced();
+                self.managed_server.request_start();
                 true
             }
-            Err(error) => {
-                self.server_switch_error = Some(format!("Could not reset server: {error}"));
-                false
-            }
+            ManagedServerInstallation::DiscoveryFailed(_) => unreachable!(
+                "discovery failure returns before mutating connection, settings or worker state"
+            ),
+            ManagedServerInstallation::Unbundled => match self.reconnect(&origin) {
+                Ok(_) => {
+                    self.managed_active = false;
+                    self.managed_ready = false;
+                    self.preferences.server_url = None;
+                    self.server_url_input.replace_text(origin);
+                    self.server_switch_error = None;
+                    self.persist_preferences_forced();
+                    true
+                }
+                Err(error) => {
+                    self.server_switch_error = Some(format!("Could not reset server: {error}"));
+                    false
+                }
+            },
         }
     }
 
@@ -12137,10 +12218,214 @@ impl AppState {
         self.model_filter = rune::TextEdit::default();
     }
 
+    /// Attaches an explicit managed configuration (used by packaged startup and integration
+    /// tests). No runtime transport is created until the owned child reports verified readiness.
+    pub fn attach_managed_server_config(&mut self, config: ManagedServerConfig) -> bool {
+        self.managed_server = ManagedServerClient::new(config);
+        self.managed_server
+            .set_waker_from(&self.runtime.waker_handle());
+        self.managed_active = true;
+        self.managed_generation = 0;
+        self.managed_ready = false;
+        self.managed_connected_once = false;
+        self.managed_origin = None;
+        self.connection_status = ConnectionStatus::Connecting;
+        self.health_status = LoadState::Loading;
+        self.last_error = None;
+        true
+    }
+
+    /// Discovers writable app data directories and configures the managed server for `origin`.
+    pub fn attach_managed_server(
+        &mut self,
+        package: ManagedServerPackage,
+        origin: &str,
+    ) -> Result<(), ManagedServerError> {
+        let dirs = AppDirs::new(APP_DIR_ID).ok_or_else(|| {
+            ManagedServerError::new(
+                crate::server_process::ManagedServerErrorKind::DataDirectory,
+                "app data directory is unavailable for the local server",
+            )
+        })?;
+        let config = ManagedServerConfig::for_app_data(package, origin, dirs.data())?;
+        self.attach_managed_server_config(config);
+        Ok(())
+    }
+
+    /// Surfaces a managed configuration/discovery failure before any server or user request
+    /// exists, keeping the shell open for a later retry where possible.
+    pub fn attach_managed_server_failure(&mut self, error: ManagedServerError) {
+        self.managed_server = ManagedServerClient::failed(error.clone());
+        self.managed_server
+            .set_waker_from(&self.runtime.waker_handle());
+        self.managed_active = true;
+        self.managed_generation = 0;
+        self.managed_ready = false;
+        self.managed_connected_once = false;
+        self.managed_origin = None;
+        self.apply_managed_failure(error);
+    }
+
+    /// Applies a non-deterministic startup plan while preserving the three packaged-installation
+    /// states from the original discovery lookup, even when CLI `--server`, `ANVIL_SERVER_URL` or
+    /// the saved preference selects an explicit external target.
+    pub fn configure_startup_server(
+        &mut self,
+        config: &StartupConfig,
+        managed_lookup: Result<Option<ManagedServerPackage>, ManagedServerError>,
+    ) -> Result<(), String> {
+        if config.deterministic {
+            return Ok(());
+        }
+        self.managed_installation = ManagedServerInstallation::from_lookup(managed_lookup);
+        if config.source == ServerSource::ManagedPackage {
+            match &self.managed_installation {
+                ManagedServerInstallation::Installed(package) => {
+                    if let Err(error) =
+                        self.attach_managed_server(package.clone(), &config.server_url)
+                    {
+                        self.attach_managed_server_failure(error);
+                    }
+                }
+                ManagedServerInstallation::DiscoveryFailed(error) => {
+                    self.attach_managed_server_failure(error.clone());
+                }
+                ManagedServerInstallation::Unbundled => {
+                    self.attach_managed_server_failure(ManagedServerError::new(
+                        ManagedServerErrorKind::Discovery,
+                        "packaged local server discovery did not produce an installation",
+                    ));
+                }
+            }
+        } else if let Err(error) = self.runtime.connect(&config.server_url) {
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
+    fn apply_managed_failure(&mut self, error: ManagedServerError) -> bool {
+        let error = BackendError::new(error.message);
+        let changed = self.connection_status != ConnectionStatus::Error(error.clone())
+            || self.last_error.as_ref() != Some(&error);
+        self.connection_status = ConnectionStatus::Error(error.clone());
+        self.health_status = LoadState::Failed(error.clone());
+        self.last_error = Some(error);
+        changed
+    }
+
+    fn apply_managed_server_events(&mut self) -> bool {
+        let events = self.managed_server.drain_events();
+        let mut changed = false;
+        for event in events {
+            changed |= self.apply_managed_server_event(event);
+        }
+        changed
+    }
+
+    /// Applies one controller event with stale-generation rejection. Public so state-transition
+    /// tests can prove an old generation cannot overwrite a newer ready or crashed state.
+    pub fn apply_managed_server_event(&mut self, event: ManagedServerEvent) -> bool {
+        if !self.managed_active {
+            return false;
+        }
+        let generation = event.generation();
+        if generation < self.managed_generation {
+            return false;
+        }
+        match event {
+            ManagedServerEvent::Ready {
+                generation, origin, ..
+            } => {
+                self.managed_generation = generation;
+                self.managed_ready = true;
+                self.managed_origin = Some(origin.clone());
+                let initial = self.runtime.server_url().is_none() && !self.managed_connected_once;
+                if initial {
+                    if let Err(error) = self.runtime.connect(&origin) {
+                        self.managed_ready = false;
+                        self.runtime.suspend_network();
+                        return self.apply_managed_failure(ManagedServerError::new(
+                            crate::server_process::ManagedServerErrorKind::Configuration,
+                            error.to_string(),
+                        ));
+                    }
+                    self.managed_connected_once = true;
+                    self.last_error = None;
+                    if self.on_ready_received && !self.startup_suppressed && !self.startup_started {
+                        self.connection_status = ConnectionStatus::Connecting;
+                        self.begin_startup();
+                    } else if !self.startup_started
+                        && self.connection_status != ConnectionStatus::Connecting
+                    {
+                        self.connection_status = ConnectionStatus::Connecting;
+                    }
+                    true
+                } else {
+                    match self.reconnect(&origin) {
+                        Ok(_) => {
+                            self.managed_connected_once = true;
+                            self.last_error = None;
+                            true
+                        }
+                        Err(error) => {
+                            self.managed_ready = false;
+                            self.runtime.suspend_network();
+                            self.apply_managed_failure(ManagedServerError::new(
+                                crate::server_process::ManagedServerErrorKind::Configuration,
+                                error.to_string(),
+                            ))
+                        }
+                    }
+                }
+            }
+            ManagedServerEvent::Failed { generation, error } => {
+                self.managed_generation = generation;
+                self.managed_ready = false;
+                // Retire the old worker generation and streams immediately so no request can
+                // reach a crashed replacement listener and stale replies cannot overwrite error.
+                self.runtime.suspend_network();
+                self.apply_managed_failure(error)
+            }
+            ManagedServerEvent::Exited {
+                generation,
+                message,
+            } => {
+                if generation != self.managed_generation {
+                    return false;
+                }
+                self.managed_ready = false;
+                self.runtime.suspend_network();
+                let error = BackendError::new(message);
+                let changed = self.connection_status != ConnectionStatus::Error(error.clone())
+                    || self.last_error.as_ref() != Some(&error);
+                self.connection_status = ConnectionStatus::Error(error.clone());
+                self.health_status = LoadState::Failed(error.clone());
+                self.last_error = Some(error);
+                changed
+            }
+        }
+    }
+
+    /// Synchronously stops only an owned managed child on exit hooks. Attached external servers
+    /// and unrelated listeners are never touched by this path.
+    pub fn shutdown_managed_server_blocking(&mut self) {
+        self.managed_ready = false;
+        self.managed_server.shutdown_blocking();
+    }
+
     /// Starts the independent startup loads once after the first frame when a live transport
     /// exists. Deterministic scenes suppress this by leaving no transport or setting the flag.
+    /// Managed starts wait until the owned child reports verified readiness, without dispatching
+    /// any user-facing resource request before that point.
     pub fn begin_startup(&mut self) -> bool {
-        if self.startup_started || self.startup_suppressed || !self.runtime.has_transport() {
+        if self.startup_suppressed {
+            return false;
+        }
+        self.on_ready_received = true;
+        if self.managed_active && !self.managed_ready {
+            return false;
+        }
+        if self.startup_started || !self.runtime.has_transport() {
             return false;
         }
         self.startup_started = true;
@@ -12548,7 +12833,28 @@ impl AppState {
     }
 
     /// Retries the current server origin (or the loopback default), invalidating stale replies.
+    /// In managed mode this asks the controller to reuse a live healthy child or restart a
+    /// crashed one; the runtime reconnects only after the next verified ready event. Failed
+    /// packaged-installation discovery fails closed instead of reconnecting to an unverified
+    /// fallback listener; an explicit external target remains retryable as itself.
     pub fn retry(&mut self) -> bool {
+        if let ManagedServerInstallation::DiscoveryFailed(error) = &self.managed_installation {
+            let explicit_external_active =
+                !self.managed_active && self.runtime.server_url().is_some();
+            if !explicit_external_active {
+                let error = error.clone();
+                return self.apply_managed_failure(error);
+            }
+        }
+        if self.managed_active && self.managed_server.is_configured() {
+            self.managed_ready = false;
+            self.runtime.suspend_network();
+            self.connection_status = ConnectionStatus::Connecting;
+            self.health_status = LoadState::Loading;
+            self.last_error = None;
+            self.managed_server.request_start();
+            return true;
+        }
         let origin = self
             .runtime
             .server_url()
@@ -12638,6 +12944,11 @@ impl AppState {
                     }
                 }
                 ScheduledWork::Submit(command) => {
+                    if self.runtime.is_network_suspended()
+                        || command.generation() != self.runtime.generation()
+                    {
+                        continue;
+                    }
                     if let Err(error) = self.runtime.try_send(command) {
                         let error = BackendError::from(error);
                         if self.apply_resource_error(ResourceKind::Health, error) {
@@ -12906,7 +13217,9 @@ pub fn setup(state: &mut AppState, wake: Waker) {
     state.math.0.set_waker(wake.clone());
     state.draft_store.set_waker(wake.clone());
     state.preferences_store.set_waker(wake.clone());
+    state.managed_server.set_waker(wake.clone());
     state.runtime.setup(wake);
+    state.managed_server.start();
 }
 
 /// Backwards-compatible setup hook name from 00.04; wires the full app runtime.
@@ -12940,6 +13253,9 @@ pub fn poll(state: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if state.apply_preferences_acks() {
+        changed = true;
+    }
+    if state.apply_managed_server_events() {
         changed = true;
     }
     if state.dispatch_pending_sends() {
@@ -13026,6 +13342,12 @@ pub fn app() -> App<AppState> {
         .tab_visits_controls(true)
         .on_visibility(|state, visible, _tx| {
             state.set_window_visible(visible);
+        })
+        .on_close(|state, _tx| {
+            state.shutdown_managed_server_blocking();
+        })
+        .on_quit(|state, _tx| {
+            state.shutdown_managed_server_blocking();
         });
     let handle = app.handle();
     app.on_ready(move |_| {
@@ -13045,9 +13367,11 @@ pub fn app_with_scene(scene: fn(&mut AppState)) -> App<AppState> {
 /// Starts the desktop application with server selection and Rune CLI/tooling flags.
 ///
 /// Server precedence: CLI `--server`, then `ANVIL_SERVER_URL`, then the saved preferences
-/// server URL, then `http://127.0.0.1:3001`. Deterministic `--scene` runs never read or write
-/// user settings. A CLI or environment override applies to this run without overwriting the
-/// saved preference.
+/// server URL, then a discovered packaged backend when available, then `http://127.0.0.1:3001`.
+/// Deterministic `--scene` runs never read or write user settings or discover a managed server.
+/// Explicit CLI/env/saved targets stay external and apply to this run without overwriting the
+/// saved preference. A packaged backend starts off-thread and is never killed on exit when it was
+/// an explicit external target.
 pub fn run() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let deterministic_hint = raw_args
@@ -13064,8 +13388,23 @@ pub fn run() {
         .map(crate::preferences::load_preferences_file)
         .unwrap_or_default();
     let saved_preference = loaded.preferences.server_url.clone();
-    let config = match resolve_startup(raw_args, env_server.as_deref(), saved_preference.as_deref())
-    {
+    let managed_lookup = if deterministic_hint {
+        Ok(None)
+    } else {
+        match std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()))
+        {
+            Some(install_dir) => discover_managed_server(&install_dir),
+            None => Ok(None),
+        }
+    };
+    let config = match resolve_startup_plan(
+        raw_args,
+        env_server.as_deref(),
+        saved_preference.as_deref(),
+        managed_lookup.clone(),
+    ) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("anvil-desktop: {error}");
@@ -13077,7 +13416,7 @@ pub fn run() {
         state.scene = SceneMode::Workspace;
         state.local_date =
             LocalDate::from_unix_millis(crate::views::sidebar::system_unix_millis(), 0);
-        if let Err(error) = state.runtime.connect(&config.server_url) {
+        if let Err(error) = state.configure_startup_server(&config, managed_lookup) {
             eprintln!("anvil-desktop: {error}");
             std::process::exit(2);
         }
@@ -13094,7 +13433,7 @@ pub fn run() {
         let active_origin = state
             .runtime
             .server_url()
-            .unwrap_or(DEFAULT_SERVER_URL)
+            .unwrap_or(&config.server_url)
             .to_owned();
         state.server_url_input.replace_text(active_origin);
         if let Some(path) = crate::drafts::default_drafts_path() {
