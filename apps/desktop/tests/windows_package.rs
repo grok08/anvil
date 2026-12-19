@@ -2959,3 +2959,394 @@ fn installed_launcher_eof_shutdown_occupied_port_and_pyodide_worker_assets() {
     };
     assert_eq!(worker_status.code(), Some(0));
 }
+
+// ---------------------------------------------------------------------------
+// Task 5: streamed turn through desktop UI against isolated scripted fixture
+// ---------------------------------------------------------------------------
+
+struct FixtureServer {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout_handle: Option<JoinHandle<String>>,
+    stderr_handle: Option<JoinHandle<String>>,
+    base_url: String,
+    stopped: bool,
+}
+
+impl FixtureServer {
+    fn start(paths: &IsolatedPaths, root: &Path) -> Self {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("chat")
+            .join("fixture.ts");
+        assert!(
+            fixture.is_file(),
+            "chat fixture missing: {}",
+            fixture.display()
+        );
+        // Use the package's own bundled Bun runtime, not a global Bun on PATH, and run from an
+        // isolated working directory so the repository root .env is never auto-loaded.
+        let bun = stage_dir().join("server").join("runtime").join("bun.exe");
+        let fixture_cwd = root.join("fixture-cwd");
+        fs::create_dir_all(&fixture_cwd).expect("create fixture working directory");
+        let mut command = Command::new(&bun);
+        command
+            .arg(&fixture)
+            .current_dir(&fixture_cwd)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in paths.envs(&[]) {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("spawn isolated chat fixture");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("fixture stdout");
+        let stderr = child.stderr.take().expect("fixture stderr");
+        let (ready_tx, ready_rx) = mpsc::channel::<String>();
+        let stdout_handle = thread::spawn(move || {
+            let mut captured = String::new();
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Some(url) = line.strip_prefix("ANVIL_CHAT_FIXTURE ") {
+                    let _ = ready_tx.send(url.trim().to_owned());
+                }
+                captured.push_str(&line);
+                captured.push('\n');
+            }
+            captured
+        });
+        let stderr_handle = thread::spawn(move || {
+            let mut captured = String::new();
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                captured.push_str(&line);
+                captured.push('\n');
+            }
+            captured
+        });
+        match ready_rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(base_url) => Self {
+                child,
+                stdin,
+                stdout_handle: Some(stdout_handle),
+                stderr_handle: Some(stderr_handle),
+                base_url,
+                stopped: false,
+            },
+            Err(error) => {
+                let _ = child.kill();
+                let status = child.wait();
+                let stdout = stdout_handle.join().unwrap_or_default();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                panic!(
+                    "chat fixture did not become ready ({error}); status={status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn continue_stream(&mut self) {
+        let stdin = self.stdin.as_mut().expect("fixture stdin open");
+        writeln!(stdin, "continue").expect("send continue to fixture");
+        stdin.flush().expect("flush fixture continue");
+    }
+
+    fn stop(mut self, label: &str) {
+        self.stopped = true;
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "shutdown");
+            let _ = stdin.flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match self.child.try_wait().expect("poll fixture") {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    break self.child.wait().expect("reap killed fixture");
+                }
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let stdout = self
+            .stdout_handle
+            .take()
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        let stderr = self
+            .stderr_handle
+            .take()
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        assert!(
+            status.success(),
+            "{label} fixture did not exit cleanly: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.to_ascii_lowercase().contains("panic"),
+            "{label} fixture stderr must not report a panic:\n{stderr}"
+        );
+    }
+}
+
+impl Drop for FixtureServer {
+    fn drop(&mut self) {
+        if !self.stopped {
+            if let Some(mut stdin) = self.stdin.take() {
+                let _ = writeln!(stdin, "shutdown");
+                let _ = stdin.flush();
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Some(handle) = self.stdout_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct UiHarness {
+    rt: Runtime<AppState>,
+    clock: Arc<FakeClock>,
+    time: f64,
+}
+
+impl UiHarness {
+    fn new(state: AppState, clock: Arc<FakeClock>) -> Self {
+        let mut rt = app()
+            .wheel_glide(false)
+            .with_state(state)
+            .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        Self {
+            rt,
+            clock,
+            time: 0.0,
+        }
+    }
+
+    fn frame(&mut self) {
+        self.time += 1.0 / 60.0;
+        self.clock.set(self.time);
+        self.rt.frame(self.time);
+    }
+
+    fn settle(&mut self) {
+        self.rt.settle_all();
+        self.frame();
+    }
+
+    fn wait_until(
+        &mut self,
+        label: &str,
+        timeout: Duration,
+        mut predicate: impl FnMut(&Runtime<AppState>) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.frame();
+            if predicate(&self.rt) {
+                return;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "timed out waiting for {label}; connection={:?} health={:?} catalog={:?} projects={:?} threads={:?} snapshot={:?} sends={} streams={} send_error={:?}",
+                    self.rt.state.connection_status,
+                    self.rt.state.health_status,
+                    self.rt.state.catalog_status,
+                    self.rt.state.projects_status,
+                    self.rt.state.threads_status,
+                    self.rt.state.snapshot_status,
+                    self.rt.state.active_sends.len(),
+                    self.rt.state.active_streams.len(),
+                    self.rt.state.send_error,
+                );
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn click_key(&mut self, key: &str) {
+        let element = self
+            .rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected element with key '{key}'"));
+        assert!(
+            element.rect[2] > 0.0 && element.rect[3] > 0.0,
+            "{key} must have a clickable rect, got {:?}",
+            element.rect
+        );
+        let x = element.rect[0] + element.rect[2] * 0.5;
+        let y = element.rect[1] + element.rect[3] * 0.5;
+        self.rt.pointer_move(x, y);
+        self.frame();
+        self.rt.pointer_down(x, y);
+        self.rt.pointer_up(x, y);
+        self.frame();
+        self.rt.settle_all();
+        self.frame();
+    }
+
+    fn focus_composer(&mut self) {
+        self.click_key(COMPOSER_INPUT_KEY);
+        let composer = self
+            .rt
+            .find_by_role("textbox", "Message composer")
+            .expect("composer textbox");
+        assert!(composer.focused, "clicking composer must focus textbox");
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.rt.key(KeyEvent {
+            key: Key::Text(text.to_owned()),
+            mods: Mods::default(),
+        });
+        self.frame();
+    }
+
+    fn plain_enter(&mut self) {
+        self.rt.key(KeyEvent::from(Key::Enter));
+        self.frame();
+    }
+}
+
+fn live_fixture_state(base_url: &str) -> (AppState, Arc<FakeClock>) {
+    let client = Client::new(base_url).expect("fixture client");
+    let transport = Arc::new(HttpTransport::new(client));
+    let clock = Arc::new(FakeClock::new(0.0));
+    let mut runtime = RuntimeState::with_transport_and_clock(transport, clock.clone());
+    runtime.connect(base_url).expect("connect fixture server");
+    let mut state = AppState::with_runtime(runtime);
+    state.scene = SceneMode::Workspace;
+    state.local_date = LocalDate::new(2026, 12, 19, 0);
+    state.verify = false;
+    state.startup_suppressed = false;
+    (state, clock)
+}
+
+fn live_agent_text(rt: &Runtime<AppState>, thread_id: &str) -> String {
+    rt.state
+        .turn_state
+        .turn(thread_id)
+        .map(|live| {
+            live.items
+                .iter()
+                .filter(|item| item.kind == Some(TurnItemKind::AgentMessage))
+                .map(|item| item.text.as_str())
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+#[ignore = "explicit opt-in Windows packaging test; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test windows_package -- --include-ignored --test-threads=1"]
+fn desktop_streams_a_turn_against_an_isolated_scripted_fixture_server() {
+    let _guard = serial();
+    require_artifacts();
+    let root = test_root("desktop fixture stream");
+    let paths = IsolatedPaths::create(&root);
+    let fixture = FixtureServer::start(&paths, &root);
+    let (state, clock) = live_fixture_state(fixture.base_url());
+    let mut rt = UiHarness::new(state, clock);
+    rt.wait_until(
+        "workspace startup against isolated scripted fixture",
+        Duration::from_secs(10),
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.selected_model.is_some()
+        },
+    );
+    rt.settle();
+
+    let prompt = "SUCCESS_TURN Describe the saved chat result.";
+    let first_delta = "Visible delta before completion ";
+    let full_answer = "Visible delta before completion and saved final answer.";
+    rt.focus_composer();
+    rt.type_text(prompt);
+    rt.plain_enter();
+    rt.wait_until(
+        "first streamed delta visible in desktop timeline",
+        Duration::from_secs(10),
+        |rt| {
+            let Some(thread_id) = rt.state.selected_thread_id.as_deref() else {
+                return false;
+            };
+            rt.state.turn_state.turn(thread_id).is_some_and(|live| {
+                live.status == TurnStatus::Running
+                    && !live.completion_received()
+                    && live.user_text == prompt
+                    && live_agent_text(rt, thread_id) == first_delta
+            })
+        },
+    );
+    let thread_id = rt
+        .rt
+        .state
+        .selected_thread_id
+        .clone()
+        .expect("fixture created selected thread");
+    let turn_id = rt
+        .rt
+        .state
+        .turn_state
+        .turn(&thread_id)
+        .expect("live fixture turn")
+        .turn_id
+        .clone();
+    let mut fixture = fixture;
+    fixture.continue_stream();
+    rt.wait_until(
+        "fixture completion reconciled with saved snapshot",
+        Duration::from_secs(10),
+        |rt| {
+            rt.state.selected_snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.thread.id == thread_id
+                    && snapshot.turns.iter().any(|turn| {
+                        turn.id == turn_id
+                            && turn.status == TurnStatus::Completed
+                            && turn.items.iter().any(|item| {
+                                item.kind == TurnItemKind::AgentMessage
+                                    && item.content.text == full_answer
+                            })
+                    })
+            }) && rt.state.turn_state.turn(&thread_id).is_none()
+        },
+    );
+    rt.settle();
+    assert_eq!(rt.rt.state.send_error, None);
+    assert_eq!(rt.rt.state.draft.text, "");
+    assert!(
+        rt.rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.rt.overflow_warnings()
+    );
+    fixture.stop("chat");
+}
