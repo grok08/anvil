@@ -4023,6 +4023,276 @@ pub fn switcher(state: &mut AppState) {
     };
 }
 
+/// Text fixture shared by the `long-chat` scene and the performance integration target.
+/// It deliberately uses a tiny line-oriented format so the desktop crate needs no new
+/// serialization dependency for benchmark data.
+const LONG_CHAT_FIXTURE_TEXT: &str = include_str!("../tests/fixtures/perf/long_chat.txt");
+
+/// One answer variant cycled through the deterministic long-conversation fixture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LongChatVariant {
+    pub prompt: String,
+    pub answer: String,
+    pub sources: u32,
+}
+
+/// Repeatable 1,000-turn conversation fixture with a streaming tail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LongChatFixture {
+    pub thread_id: String,
+    pub title: String,
+    pub turn_count: usize,
+    pub model_id: String,
+    pub variants: Vec<LongChatVariant>,
+    pub tail_turn_id: String,
+    pub tail_item_id: String,
+    pub tail_prompt: String,
+    pub tail_initial: String,
+    pub burst_count: usize,
+    pub burst_chunk: String,
+}
+
+fn decode_fixture_text(value: &str) -> String {
+    value.replace("\\n", "\n")
+}
+
+fn expand_fixture_text(template: &str, ordinal: usize) -> String {
+    template.replace("{n}", &ordinal.to_string())
+}
+
+/// Parses the checked-in performance fixture (`tests/fixtures/perf/long_chat.txt`).
+pub fn long_chat_fixture() -> LongChatFixture {
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    for line in LONG_CHAT_FIXTURE_TEXT.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            fields.insert(key.trim().to_owned(), value.to_owned());
+        }
+    }
+    let take = |key: &str| {
+        fields
+            .get(key)
+            .map(|value| decode_fixture_text(value))
+            .unwrap_or_else(|| panic!("long-chat fixture is missing {key}"))
+    };
+    let number = |key: &str| -> usize {
+        take(key)
+            .parse::<usize>()
+            .unwrap_or_else(|_| panic!("long-chat fixture {key} must be a positive integer"))
+    };
+    let variant_count = number("variant_count");
+    let mut variants = Vec::with_capacity(variant_count);
+    for index in 0..variant_count {
+        variants.push(LongChatVariant {
+            prompt: take(&format!("variant.{index}.prompt")),
+            answer: take(&format!("variant.{index}.answer")),
+            sources: take(&format!("variant.{index}.sources"))
+                .parse::<u32>()
+                .unwrap_or_else(|_| panic!("variant.{index}.sources must be a count")),
+        });
+    }
+    let fixture = LongChatFixture {
+        thread_id: take("thread_id"),
+        title: take("title"),
+        turn_count: number("turn_count"),
+        model_id: take("model_id"),
+        variants,
+        tail_turn_id: take("tail_turn_id"),
+        tail_item_id: take("tail_item_id"),
+        tail_prompt: take("tail_prompt"),
+        tail_initial: take("tail_initial"),
+        burst_count: number("burst_count"),
+        burst_chunk: take("burst_chunk"),
+    };
+    assert!(
+        fixture.turn_count > 0 && !fixture.variants.is_empty() && fixture.burst_count > 0,
+        "long-chat fixture must define turns, answer variants and burst chunks"
+    );
+    fixture
+}
+
+impl LongChatFixture {
+    /// Deterministic thread summary matching the fixture thread ID.
+    pub fn thread(&self) -> ThreadSummary {
+        sidebar_thread(
+            &self.thread_id,
+            &self.title,
+            Some("project-1"),
+            Some(&format!("turn-{}-{}", self.thread_id, self.turn_count)),
+            "2026-12-18T12:00:00.000Z",
+        )
+    }
+
+    /// Deterministic saved snapshot with the configured varied turns on one active path.
+    pub fn snapshot(&self) -> ThreadSnapshot {
+        let mut turns = Vec::with_capacity(self.turn_count);
+        let mut active_path_turn_ids = Vec::with_capacity(self.turn_count);
+        for ordinal in 1..=self.turn_count {
+            let turn_id = format!("turn-{}-{ordinal}", self.thread_id);
+            let variant_index = (ordinal - 1) % self.variants.len();
+            let variant = &self.variants[variant_index];
+            let prompt = expand_fixture_text(&variant.prompt, ordinal);
+            let answer = expand_fixture_text(&variant.answer, ordinal);
+            let items = vec![
+                sidebar_item(
+                    &format!("item-{turn_id}-user"),
+                    &turn_id,
+                    1,
+                    ItemDisplayRole::Bubble,
+                    TurnItemKind::UserMessage,
+                    &prompt,
+                ),
+                sidebar_item(
+                    &format!("item-{turn_id}-answer"),
+                    &turn_id,
+                    2,
+                    ItemDisplayRole::Bubble,
+                    TurnItemKind::AgentMessage,
+                    &answer,
+                ),
+            ];
+            let sources = if variant.sources > 0 {
+                vec![SourceRecord {
+                    id: 1,
+                    url: format!("https://example.com/turn/{ordinal}"),
+                    title: format!("Fixture source {ordinal}"),
+                    domain: "example.com".to_owned(),
+                    published_at: None,
+                    snippet: format!("Deterministic evidence for turn {ordinal}."),
+                    extracted_chars: 120,
+                    kind: SourceKind::Web,
+                }]
+            } else {
+                Vec::new()
+            };
+            let parent = (ordinal > 1).then(|| format!("turn-{}-{}", self.thread_id, ordinal - 1));
+            turns.push(TurnRecord {
+                id: turn_id.clone(),
+                thread_id: self.thread_id.clone(),
+                parent_turn_id: parent,
+                client_message_id: format!("client-{turn_id}"),
+                user_text: prompt,
+                status: TurnStatus::Completed,
+                route: None,
+                model_id: self.model_id.clone(),
+                usage: None,
+                error: None,
+                created_at: format!("2026-12-18T10:{:02}:00.000Z", ordinal % 60),
+                completed_at: Some(format!("2026-12-18T10:{:02}:05.000Z", ordinal % 60)),
+                items,
+                sources,
+                memory_citations: Vec::new(),
+                attachments: Vec::new(),
+            });
+            active_path_turn_ids.push(turn_id);
+        }
+        ThreadSnapshot {
+            thread: self.thread(),
+            turns,
+            active_path_turn_ids,
+        }
+    }
+
+    /// Exact streaming deltas applied by the burst acceptance case.
+    pub fn burst_deltas(&self) -> Vec<String> {
+        (1..=self.burst_count)
+            .map(|ordinal| format!(" {}", expand_fixture_text(&self.burst_chunk, ordinal)))
+            .collect()
+    }
+
+    /// Exact answer text after applying every burst delta to the initial streaming tail.
+    pub fn expected_tail_after_burst(&self) -> String {
+        format!("{}{}", self.tail_initial, self.burst_deltas().concat())
+    }
+
+    /// SSE fixture text used to seed the live streaming tail through the shared reader.
+    pub fn tail_events_sse(&self, delta: &str) -> String {
+        format!(
+            "data: {{\"type\":\"turn/started\",\"threadId\":\"{}\",\"turnId\":\"{}\",\"clientMessageId\":\"msg-perf-live\",\"route\":{{\"taskType\":\"quick_fact\",\"effort\":\"instant\",\"answerShape\":\"concise_direct\",\"needsWebSearch\":false,\"searchQueries\":[],\"needsCodeSandbox\":false,\"memoryDepth\":\"none\",\"candidateSkillNames\":[],\"shouldClarify\":false}}}}\n\ndata: {{\"type\":\"item/started\",\"threadId\":\"{}\",\"turnId\":\"{}\",\"itemId\":\"{}\",\"role\":\"bubble\",\"itemKind\":\"agentMessage\"}}\n\ndata: {{\"type\":\"item/agentMessage/delta\",\"threadId\":\"{}\",\"turnId\":\"{}\",\"itemId\":\"{}\",\"delta\":\"{}\"}}\n\ndata: {{\"type\":\"turn/completed\",\"threadId\":\"{}\",\"turnId\":\"{}\",\"status\":\"completed\"}}\n\n",
+            self.thread_id,
+            self.tail_turn_id,
+            self.thread_id,
+            self.tail_turn_id,
+            self.tail_item_id,
+            self.thread_id,
+            self.tail_turn_id,
+            self.tail_item_id,
+            delta,
+            self.thread_id,
+            self.tail_turn_id,
+        )
+    }
+}
+
+/// Seeds a live turn at the fixture tail and drains its initial prose into visible state.
+fn long_chat_live_turn_state(fixture: &LongChatFixture) -> (TurnState, Arc<FakeClock>) {
+    let live_clock = Arc::new(FakeClock::new(0.0));
+    let mut turns = TurnState::with_clock(live_clock.clone());
+    turns.accept_turn(&fixture.thread_id, &fixture.tail_prompt, &fixture.model_id);
+    let events = fixture.tail_events_sse(&fixture.tail_initial);
+    let mut decoded = Vec::new();
+    anvil_client::read_events(events.as_bytes(), |event| decoded.push(event))
+        .expect("long-chat tail fixture must parse");
+    for (index, event) in decoded.into_iter().take(3).enumerate() {
+        turns.apply_event(&fixture.thread_id, (index + 1) as u64, &event);
+    }
+    for _ in 0..512 {
+        if turns.next_deadline().is_none() {
+            break;
+        }
+        live_clock.advance(crate::scheduler::DEFAULT_FRAME_DURATION_SECS);
+        turns.step();
+    }
+    (turns, live_clock)
+}
+
+/// Deterministic long-conversation scene: 1,000 varied saved turns plus a live streaming tail.
+/// It makes zero network requests and preserves the registered runtime/math handles.
+pub fn long_chat(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let fixture = long_chat_fixture();
+    let thread = fixture.thread();
+    let snapshot = fixture.snapshot();
+    let (turns, _clock) = long_chat_live_turn_state(&fixture);
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![
+            thread,
+            sidebar_thread(
+                "thread-perf-draft",
+                "Performance notes draft",
+                Some("project-1"),
+                None,
+                "2026-12-18T08:00:00.000Z",
+            ),
+        ]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(fixture.model_id.clone())),
+        selection_seq: 1,
+        selected_project_id: Some("project-1".to_owned()),
+        selected_thread_id: Some(fixture.thread_id.clone()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        turn_state: turns,
+        running_thread_ids: std::collections::HashSet::from([fixture.thread_id.clone()]),
+        local_date: LocalDate::new(2026, 12, 18, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -4064,4 +4334,5 @@ pub const SCENES: &[SceneEntry] = &[
     ("compare", compare),
     ("adopt", adopt),
     ("switcher", switcher),
+    ("long-chat", long_chat),
 ];
