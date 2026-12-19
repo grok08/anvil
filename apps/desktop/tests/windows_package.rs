@@ -1877,3 +1877,344 @@ fn unrelated_same_name_shortcuts_are_not_overwritten_or_deleted() {
         "uninstall must remove owned Start Menu shortcuts"
     );
 }
+
+#[test]
+#[ignore = "explicit opt-in Windows packaging test; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test windows_package -- --include-ignored --test-threads=1"]
+fn failed_upgrade_rotation_and_rollback_preserve_working_install_and_backup() {
+    let _guard = serial();
+    require_artifacts();
+    let root = test_root("recovery safety");
+    let paths = IsolatedPaths::create(&root);
+    let install_dir = root.join("Recovery Install");
+    let backup_dir = PathBuf::from(format!("{}.anvil-backup", install_dir.display()));
+    assert!(
+        install_no_shell(&paths, &root, &install_dir, &[]).success(),
+        "baseline install failed"
+    );
+    assert!(
+        install_no_shell(&paths, &root, &install_dir, &[]).success(),
+        "first upgrade to create backup failed"
+    );
+    assert!(backup_dir.is_dir(), "upgrade must create a backup");
+    let readme_path = install_dir.join("README.txt");
+    let current_readme = fs::read_to_string(&readme_path).expect("read current README");
+    let marked_current = format!("{current_readme}\nCURRENT_WORKING_BUILD\n");
+    fs::write(&readme_path, &marked_current).expect("mark current install README");
+    let backup_readme_original =
+        fs::read_to_string(backup_dir.join("README.txt")).expect("read backup README");
+    assert!(!backup_readme_original.contains("CURRENT_WORKING_BUILD"));
+
+    // Locking the backup directory makes the upgrade's backup rotation fail after the new
+    // target has already been staged; the installer must restore the prior install and backup.
+    let backup_lock = lock_directory_exclusive(&backup_dir);
+    let failed_upgrade = install_no_shell(&paths, &root, &install_dir, &[]);
+    drop(backup_lock);
+    assert!(
+        !failed_upgrade.success(),
+        "upgrade must fail while the backup directory is locked"
+    );
+    assert!(
+        failed_upgrade.stderr.contains("Upgrade failed")
+            && (failed_upgrade.stderr.contains("restored")
+                || failed_upgrade.stderr.contains("preserved")),
+        "upgrade rotation failure should report recovery: {}",
+        failed_upgrade.diagnostics()
+    );
+    assert_eq!(
+        fs::read_to_string(&readme_path).expect("read restored README"),
+        marked_current,
+        "failed upgrade must restore the prior working install"
+    );
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("README.txt")).expect("read preserved backup README"),
+        backup_readme_original,
+        "failed upgrade must preserve the existing backup"
+    );
+    assert!(
+        install_dir.join(".anvil-install").is_file() && backup_dir.join(".anvil-install").is_file(),
+        "failed upgrade must leave valid installation and backup metadata"
+    );
+    let leftover_after_locked_upgrade: Vec<String> = fs::read_dir(&root)
+        .expect("read test root")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".anvil-"))
+        .collect();
+    assert!(
+        leftover_after_locked_upgrade.is_empty(),
+        "restored failed upgrade should not leave temporary directories: {leftover_after_locked_upgrade:?}"
+    );
+
+    // An owned backup containing an unrelated file must fail before any mutation so the
+    // unrelated backup file and working install survive untouched.
+    let backup_extra = backup_dir.join("additional-backup-file.txt");
+    fs::write(&backup_extra, "keep unrelated backup file").expect("write unrelated backup file");
+    let blocked_upgrade = install_no_shell(&paths, &root, &install_dir, &[]);
+    assert!(
+        !blocked_upgrade.success(),
+        "upgrade must refuse to replace a backup containing unrelated files"
+    );
+    assert!(
+        blocked_upgrade
+            .stderr
+            .to_ascii_lowercase()
+            .contains("unrelated")
+            || blocked_upgrade
+                .stderr
+                .to_ascii_lowercase()
+                .contains("refusing"),
+        "backup refusal should explain unrelated-file preservation: {}",
+        blocked_upgrade.diagnostics()
+    );
+    assert_eq!(
+        fs::read_to_string(&readme_path).expect("read working README after refusal"),
+        marked_current
+    );
+    assert_eq!(
+        fs::read_to_string(&backup_extra).expect("read unrelated backup file"),
+        "keep unrelated backup file"
+    );
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("README.txt"))
+            .expect("read backup README after refusal"),
+        backup_readme_original
+    );
+    fs::remove_file(&backup_extra).expect("remove unrelated backup file after assertion");
+
+    // Locking the backup directory during rollback makes the version swap fail; the current
+    // installation must be restored and the backup left intact.
+    let rollback_lock = lock_directory_exclusive(&backup_dir);
+    let failed_rollback_log = root.join("rollback-failed.log");
+    let failed_rollback = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            "/Rollback".to_owned(),
+            format!("/InstallDir={}", install_dir.display()),
+            format!("/LogFile={}", failed_rollback_log.display()),
+        ],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    drop(rollback_lock);
+    assert!(
+        !failed_rollback.success(),
+        "rollback must fail while the backup directory is locked"
+    );
+    assert!(
+        failed_rollback.stderr.contains("Rollback failed")
+            && (failed_rollback.stderr.contains("restored")
+                || failed_rollback.stderr.contains("preserved")),
+        "rollback swap failure should report recovery: {}",
+        failed_rollback.diagnostics()
+    );
+    assert_eq!(
+        fs::read_to_string(&readme_path).expect("read current README after failed rollback"),
+        marked_current,
+        "failed rollback must restore the current installation"
+    );
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("README.txt"))
+            .expect("read backup README after failure"),
+        backup_readme_original,
+        "failed rollback must preserve the previous backup"
+    );
+    let leftover_after_failed_rollback: Vec<String> = fs::read_dir(&root)
+        .expect("read test root")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".anvil-"))
+        .collect();
+    assert!(
+        leftover_after_failed_rollback.is_empty(),
+        "failed rollback with successful restoration must not leave recovery directories: {leftover_after_failed_rollback:?}"
+    );
+
+    // Unlocked rollback succeeds and rotates the replaced version into the backup.
+    let good_rollback_log = root.join("rollback-success.log");
+    let rollback = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            "/Rollback".to_owned(),
+            format!("/InstallDir={}", install_dir.display()),
+            format!("/LogFile={}", good_rollback_log.display()),
+        ],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        rollback.success(),
+        "unlocked rollback failed: {}",
+        rollback.diagnostics()
+    );
+    assert_eq!(
+        fs::read_to_string(&readme_path).expect("read rolled-back README"),
+        backup_readme_original
+    );
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("README.txt")).expect("read rotated backup README"),
+        marked_current
+    );
+
+    // Simulate the final rollback backup-rotation rename failing after the backup has already
+    // moved to the target. The current installation must remain in a recovery directory and
+    // never be deleted. A watcher occupies the vacated backup path during the rollback window.
+    let current_before_watch = fs::read_to_string(&readme_path).expect("read current before watch");
+    let backup_for_watcher = backup_dir.clone();
+    let stop_watcher = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_watcher_thread = stop_watcher.clone();
+    let watcher = thread::spawn(move || {
+        while !stop_watcher_thread.load(Ordering::SeqCst) {
+            if !backup_for_watcher.exists() && fs::create_dir(&backup_for_watcher).is_ok() {
+                return true;
+            }
+            thread::yield_now();
+        }
+        false
+    });
+    let watcher_log = root.join("rollback-rotate-failure.log");
+    let rotate_failed = run_program(
+        &installer_path(),
+        &[
+            "/S".to_owned(),
+            "/Rollback".to_owned(),
+            format!("/InstallDir={}", install_dir.display()),
+            format!("/LogFile={}", watcher_log.display()),
+        ],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    stop_watcher.store(true, Ordering::SeqCst);
+    let watcher_created_backup = watcher.join().unwrap_or(false);
+    assert!(
+        watcher_created_backup,
+        "test watcher did not observe the vacated backup path; rollback may have completed too quickly"
+    );
+    assert!(
+        !rotate_failed.success(),
+        "rollback must fail when the final backup rotation cannot rename: {}",
+        rotate_failed.diagnostics()
+    );
+    assert!(
+        rotate_failed
+            .stderr
+            .contains("Recovery copies were preserved")
+            || rotate_failed
+                .stderr
+                .contains("recovery copies were preserved")
+            || rotate_failed.stderr.contains("retained"),
+        "rollback rotation failure should report retained recovery copies: {}",
+        rotate_failed.diagnostics()
+    );
+    let recovery_dirs: Vec<PathBuf> = fs::read_dir(&root)
+        .expect("read test root")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".anvil-rollback-"))
+        })
+        .collect();
+    assert_eq!(
+        recovery_dirs.len(),
+        1,
+        "rollback rotation failure must preserve exactly one recovery directory: {recovery_dirs:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(recovery_dirs[0].join("README.txt"))
+            .expect("read retained current README"),
+        current_before_watch,
+        "retained recovery directory must hold the replaced current installation"
+    );
+    assert!(
+        install_dir.join(".anvil-install").is_file(),
+        "target should contain the restored/previous version after partial rollback"
+    );
+}
+
+#[test]
+#[ignore = "explicit opt-in Windows packaging test; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test windows_package -- --include-ignored --test-threads=1"]
+fn in_use_uninstall_fails_safely_before_mutation() {
+    let _guard = serial();
+    require_artifacts();
+    let root = test_root("in-use uninstall");
+    let paths = IsolatedPaths::create(&root);
+    let install_dir = root.join("In Use Install");
+    let installed = install_no_shell(&paths, &root, &install_dir, &[]);
+    assert!(
+        installed.success(),
+        "in-use baseline install failed: {}",
+        installed.diagnostics()
+    );
+    let extra = install_dir.join("additional-user-file.txt");
+    fs::write(&extra, "user file stays").expect("write unrelated file before in-use uninstall");
+    let readme = install_dir.join("README.txt");
+    let readme_before = fs::read_to_string(&readme).expect("read README before locked uninstall");
+    let exe_lock = lock_file_exclusive(&install_dir.join("anvil-desktop.exe"));
+    let log = root.join("in-use-uninstall.log");
+    let failed = run_program(
+        &installer_path(),
+        &uninstall_args(&install_dir, &log),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        !failed.success(),
+        "uninstall must fail while a package executable is in use"
+    );
+    assert!(
+        failed.stderr.to_ascii_lowercase().contains("in use")
+            || failed.stderr.to_ascii_lowercase().contains("inaccessible")
+            || failed
+                .stderr
+                .to_ascii_lowercase()
+                .contains("could not read"),
+        "in-use uninstall should fail with a useful lock reason: {}",
+        failed.diagnostics()
+    );
+    for preserved in [
+        "anvil-desktop.exe",
+        "manifest.json",
+        ".anvil-install",
+        "Uninstall.exe",
+        "server/app/index.js",
+    ] {
+        assert!(
+            install_dir.join(preserved).is_file(),
+            "in-use uninstall must not delete package file {preserved}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&readme).expect("read preserved README"),
+        readme_before,
+        "in-use uninstall must not modify package files"
+    );
+    assert_eq!(
+        fs::read_to_string(&extra).expect("read unrelated file after failed uninstall"),
+        "user file stays"
+    );
+    drop(exe_lock);
+    let retry_log = root.join("in-use-uninstall-retry.log");
+    let retried = run_program(
+        &installer_path(),
+        &uninstall_args(&install_dir, &retry_log),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        retried.success(),
+        "uninstall should succeed after the lock is released: {}",
+        retried.diagnostics()
+    );
+    assert!(
+        !install_dir.join("anvil-desktop.exe").exists()
+            && !install_dir.join(".anvil-install").exists(),
+        "retry after unlock must remove verified package files"
+    );
+    assert_eq!(
+        fs::read_to_string(&extra).expect("read unrelated file after successful uninstall"),
+        "user file stays"
+    );
+}
