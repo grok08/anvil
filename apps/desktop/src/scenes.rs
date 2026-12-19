@@ -4293,6 +4293,154 @@ pub fn long_chat(state: &mut AppState) {
     };
 }
 
+const ACCESSIBILITY_SCENE_ANSWER: &str = include_str!("../tests/fixtures/accessibility/answer.md");
+const ACCESSIBILITY_SCENE_ARTIFACT: &str =
+    include_str!("../tests/fixtures/accessibility/artifact.html");
+
+/// Deterministic accessibility audit scene: a saved answer with a numbered citation and source
+/// drawer, an exportable completed HTML artifact, a live turn waiting on one approval card, an
+/// enabled steering draft, and both wide/compact layout data. Makes zero network requests, writes
+/// nothing and preserves the registered runtime/math handles.
+pub fn accessibility(state: &mut AppState) {
+    let math = state.math.clone();
+    let runtime = std::mem::take(&mut state.runtime);
+    let server_origin = runtime
+        .server_url()
+        .unwrap_or(DEFAULT_SERVER_URL)
+        .to_owned();
+    let thread = sidebar_thread(
+        "thread-accessibility",
+        "Accessibility review",
+        Some("project-1"),
+        Some("turn-accessibility-saved"),
+        "2026-12-19T10:00:00.000Z",
+    );
+    let mut saved = timeline_turn(
+        "turn-accessibility-saved",
+        "thread-accessibility",
+        None,
+        "Which accessibility checks are covered?",
+        ACCESSIBILITY_SCENE_ANSWER,
+    );
+    saved.model_id = "opencode-go/deepseek-v4.1-flash".to_owned();
+    saved.sources = vec![SourceRecord {
+        id: 1,
+        url: "https://docs.example.org/accessibility".to_owned(),
+        title: "Desktop Accessibility Checklist".to_owned(),
+        domain: "docs.example.org".to_owned(),
+        published_at: Some("2026-12-19".to_owned()),
+        snippet: "Deterministic source fixture for keyboard and assistive access.".to_owned(),
+        extracted_chars: 1024,
+        kind: SourceKind::Doc,
+    }];
+    saved.items.push(TurnItemRecord {
+        id: "item-turn-accessibility-saved-artifact".to_owned(),
+        turn_id: "turn-accessibility-saved".to_owned(),
+        seq: 3,
+        role: ItemDisplayRole::Keep,
+        kind: TurnItemKind::Artifact,
+        content: TurnItemContent {
+            text: ACCESSIBILITY_SCENE_ARTIFACT.to_owned(),
+            summary_index: None,
+            artifact_id: Some("art-accessibility-checklist".to_owned()),
+            mime_type: Some("text/html".to_owned()),
+            title: Some("Accessibility checklist".to_owned()),
+        },
+        created_at: "2026-12-19T10:00:02.000Z".to_owned(),
+    });
+    let snapshot = ThreadSnapshot {
+        thread: thread.clone(),
+        turns: vec![saved],
+        active_path_turn_ids: vec!["turn-accessibility-saved".to_owned()],
+    };
+
+    let live_clock = Arc::new(FakeClock::new(0.0));
+    let mut turns = TurnState::with_clock(live_clock.clone());
+    turns.accept_turn(
+        "thread-accessibility",
+        "Show the approval and steering states.",
+        "opencode-go/deepseek-v4.1-flash",
+    );
+    let events = br#"data: {"type":"turn/started","threadId":"thread-accessibility","turnId":"turn-accessibility-live","clientMessageId":"msg-accessibility-live","route":{"taskType":"quick_fact","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}
+
+data: {"type":"item/started","threadId":"thread-accessibility","turnId":"turn-accessibility-live","itemId":"item-accessibility-live-answer","role":"bubble","itemKind":"agentMessage"}
+
+data: {"type":"item/agentMessage/delta","threadId":"thread-accessibility","turnId":"turn-accessibility-live","itemId":"item-accessibility-live-answer","delta":"The review is waiting for your approval before it can finish."}
+
+data: {"type":"tool/approvalRequired","threadId":"thread-accessibility","turnId":"turn-accessibility-live","itemId":"item-accessibility-live-tool","approvalId":"approval-accessibility-write","server":"filesystem","toolName":"write_file","argsPreview":"{\"path\":\"accessibility-report.md\",\"note\":\"deterministic fixture\"}","reason":"Writes outside the workspace"}
+
+data: {"type":"turn/completed","threadId":"thread-accessibility","turnId":"turn-accessibility-live","status":"completed"}
+"#;
+    let mut decoded = Vec::new();
+    anvil_client::read_events(&events[..], |event| decoded.push(event))
+        .expect("accessibility scene live events must parse");
+    let keep = decoded.len().saturating_sub(1);
+    for (index, event) in decoded.into_iter().take(keep).enumerate() {
+        turns.apply_event("thread-accessibility", (index + 1) as u64, &event);
+    }
+    for _ in 0..64 {
+        if turns.next_deadline().is_none() {
+            break;
+        }
+        live_clock.advance(crate::scheduler::DEFAULT_FRAME_DURATION_SECS);
+        turns.step();
+    }
+
+    let draft_text = "Keep the review concise.";
+    let draft_key = draft_key_for(&server_origin, Some("thread-accessibility"), None);
+    let item_key = crate::views::markdown::scoped_item_key(
+        &server_origin,
+        "thread-accessibility",
+        "turn-accessibility-saved",
+        "item-turn-accessibility-saved-answer",
+    );
+    *state = AppState {
+        scene: SceneMode::Workspace,
+        math,
+        runtime,
+        connection_status: ConnectionStatus::Connected,
+        catalog: Some(models_catalog()),
+        catalog_status: LoadState::Ready,
+        projects: Some(vec![sidebar_project("project-1", "Anvil")]),
+        projects_status: LoadState::Ready,
+        threads: Some(vec![
+            thread,
+            sidebar_thread(
+                "thread-accessibility-draft",
+                "Accessibility notes draft",
+                Some("project-1"),
+                None,
+                "2026-12-19T08:00:00.000Z",
+            ),
+        ]),
+        threads_status: LoadState::Ready,
+        selected_model: Some(ModelSelection::Provider(
+            "opencode-go/deepseek-v4.1-flash".to_owned(),
+        )),
+        selection_seq: 1,
+        selected_thread_id: Some("thread-accessibility".to_owned()),
+        thread_selection_seq: 1,
+        selected_snapshot: Some(snapshot),
+        snapshot_status: LoadState::Ready,
+        sources_ui: SourcesUiState {
+            open: true,
+            thread_id: Some("thread-accessibility".to_owned()),
+            turn_id: Some("turn-accessibility-saved".to_owned()),
+            highlighted_source_id: Some(1),
+            trigger_scope: Some(item_key),
+            trigger_key: Some("anvil-cite:1".to_owned()),
+        },
+        turn_state: turns,
+        running_thread_ids: HashSet::from(["thread-accessibility".to_owned()]),
+        awaiting_approval_thread_ids: HashSet::from(["thread-accessibility".to_owned()]),
+        scoped_drafts: HashMap::from([(draft_key, draft_text.to_owned())]),
+        draft: rune::TextEdit::new(draft_text),
+        local_date: LocalDate::new(2026, 12, 19, 0),
+        startup_suppressed: true,
+        ..AppState::default()
+    };
+}
+
 /// Registered deterministic scenes for headless snapshots and inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("empty", empty),
@@ -4335,4 +4483,5 @@ pub const SCENES: &[SceneEntry] = &[
     ("adopt", adopt),
     ("switcher", switcher),
     ("long-chat", long_chat),
+    ("accessibility", accessibility),
 ];
