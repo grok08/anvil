@@ -1858,3 +1858,369 @@ fn supervisor_child_errors_do_not_forward_stdout_or_stderr_secrets() {
     }
     client.shutdown_blocking();
 }
+
+#[test]
+fn app_external_first_reset_wires_waker_blocks_external_dispatch_and_connects_managed() {
+    let _guard = serial();
+    let root = test_root("external first reset");
+    let _dirs = EnvGuard::set(&[("RUNE_DIRS_ROOT", root.to_string_lossy().as_ref())]);
+    let mut external = ExternalFake::start("external first target");
+    let external_origin = external.origin.clone();
+    let _slow = EnvGuard::set(&[
+        ("FAKE_SERVER_MODE", "slow_ready"),
+        ("FAKE_SERVER_DELAY_MS", "700"),
+    ]);
+    let mut state = AppState {
+        scene: SceneMode::Workspace,
+        managed_installation: ManagedServerInstallation::Installed(fake_package()),
+        ..AppState::default()
+    };
+    state
+        .runtime
+        .connect(&external_origin)
+        .expect("connect external target");
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "external first target connected",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    assert!(!rt.state.managed_server.is_configured());
+    assert!(!rt.state.managed_active);
+    rt.state
+        .set_draft_text("draft survives switch to managed".to_owned());
+    let old_scope = rt.state.draft_key();
+    let external_requests_before = count_log(&external.log(), "request ");
+    let old_generation = rt.state.runtime.generation();
+    let old_health = rt.state.health.clone().expect("external health");
+
+    assert!(rt.state.reset_server_preference());
+    assert!(rt.state.managed_active);
+    assert!(!rt.state.managed_ready);
+    assert!(rt.state.managed_server.is_configured());
+    assert!(
+        rt.state.managed_server.waker_is_set(),
+        "Settings reset must wire a Rune waker onto the newly created managed client"
+    );
+    assert_eq!(rt.state.preferences.server_url, None);
+    assert!(rt.state.runtime.is_network_suspended());
+    assert_eq!(
+        rt.state.runtime.server_url(),
+        Some(external_origin.as_str()),
+        "old scope identity must remain until the managed reconnect"
+    );
+    assert!(
+        rt.state.runtime.request_threads().is_err(),
+        "premature network call must fail while managed startup is pending"
+    );
+    assert!(rt.state.runtime.request_health().is_err());
+    let stale = BackendMsg {
+        generation: old_generation,
+        request_id: 999_999,
+        payload: BackendPayload::Reply(Ok(BackendReply::Health(old_health))),
+    };
+    assert!(!rt.state.apply(stale));
+    assert_eq!(rt.state.connection_status, ConnectionStatus::Connecting);
+    assert!(!rt.state.managed_ready);
+
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+        thread::sleep(Duration::from_millis(5));
+        assert!(
+            !rt.state.managed_ready,
+            "slow ready child must not report ready prematurely"
+        );
+    }
+    assert_eq!(
+        count_log(&external.log(), "request "),
+        external_requests_before,
+        "suspended runtime must not dispatch user requests to the old external server"
+    );
+    assert_eq!(rt.state.connection_status, ConnectionStatus::Connecting);
+    assert!(!rt.state.managed_ready);
+    assert!(rt.state.runtime.is_network_suspended());
+
+    pump_until(
+        &mut rt,
+        Duration::from_secs(12),
+        "managed target connected after external-first reset",
+        |rt| {
+            rt.state.managed_ready
+                && rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    assert_eq!(rt.state.managed_generation, 1);
+    assert_eq!(rt.state.runtime.server_url(), Some(DEFAULT_SERVER_URL));
+    assert!(!rt.state.runtime.is_network_suspended());
+    assert!(
+        rt.state
+            .scoped_drafts
+            .get(&old_scope)
+            .is_some_and(|draft| draft == "draft survives switch to managed"),
+        "old server-scoped draft must be preserved across the origin switch"
+    );
+    assert_eq!(
+        count_log(&external.log(), "request "),
+        external_requests_before,
+        "old external server must receive no further requests after reset"
+    );
+    assert!(external.is_running());
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    assert!(wait_port_closed(3001, Duration::from_secs(2)));
+    assert!(external.is_running());
+    external.stop();
+}
+
+#[test]
+fn app_reset_created_managed_client_inherits_rune_waker() {
+    let _guard = serial();
+    let root = test_root("waker inheritance");
+    let _dirs = EnvGuard::set(&[("RUNE_DIRS_ROOT", root.to_string_lossy().as_ref())]);
+    let mut external = ExternalFake::start("waker inheritance external");
+    let mut state = AppState {
+        scene: SceneMode::Workspace,
+        managed_installation: ManagedServerInstallation::Installed(fake_package()),
+        ..AppState::default()
+    };
+    state
+        .runtime
+        .connect(&external.origin)
+        .expect("connect external target");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    let wake: rune::Waker = Arc::new(move || {
+        wakes_clone.fetch_add(1, Ordering::SeqCst);
+    });
+    app::setup(&mut state, wake);
+    assert!(state.reset_server_preference());
+    assert!(state.managed_server.is_configured());
+    assert!(state.managed_server.waker_is_set());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if wakes.load(Ordering::SeqCst) > 0
+            && matches!(
+                state.managed_server.status(),
+                ManagedServerStatus::Ready { .. }
+            )
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "managed Ready event must wake the inherited Rune waker; status={:?}, wakes={}",
+            state.managed_server.status(),
+            wakes.load(Ordering::SeqCst)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    state.shutdown_managed_server_blocking();
+    assert!(wait_port_closed(3001, Duration::from_secs(2)));
+    external.stop();
+}
+
+#[test]
+fn app_managed_crash_suspends_dispatch_rejects_stale_replies_and_fails_closed_on_replacement() {
+    let _guard = serial();
+    let fixture = TestFixture::new("crash replacement listener", None, &[]);
+    let data_root = fixture.dir.join("app data with spaces");
+    let drafts_path = data_root.join("drafts.v1");
+    let mut state = managed_app_state(&fixture);
+    state.attach_draft_repository(Arc::new(FileDraftRepository::new(drafts_path.clone())));
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "managed connected before crash",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    rt.state
+        .set_draft_text("draft preserved across crash scope".to_owned());
+    rt.state.record_active_draft();
+    rt.state.sync_draft_persistence();
+    let old_scope = rt.state.draft_key();
+    let old_generation = rt.state.runtime.generation();
+    let old_health = rt.state.health.clone().expect("managed health");
+
+    let (status, _) = http(fixture.port, "GET", "/api/test/crash", None).expect("crash server");
+    assert_eq!(status, 200);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(5),
+        "managed crash surfaced",
+        |rt| {
+            matches!(rt.state.connection_status, ConnectionStatus::Error(_))
+                && !rt.state.managed_ready
+        },
+    );
+    assert!(rt.state.runtime.is_network_suspended());
+    assert_eq!(
+        rt.state.runtime.server_url(),
+        Some(fixture.origin.as_str()),
+        "crash must retain the managed origin as scope identity for retry"
+    );
+    assert_eq!(rt.state.draft_key(), old_scope);
+    assert_eq!(rt.state.draft.text, "draft preserved across crash scope");
+    assert_eq!(
+        rt.state.scoped_drafts.get(&old_scope).map(String::as_str),
+        Some("draft preserved across crash scope")
+    );
+    assert!(rt.state.runtime.request_threads().is_err());
+    assert!(rt.state.runtime.request_health().is_err());
+    let stale = BackendMsg {
+        generation: old_generation,
+        request_id: 424_242,
+        payload: BackendPayload::Reply(Ok(BackendReply::Health(old_health))),
+    };
+    assert!(!rt.state.apply(stale));
+    assert!(matches!(
+        rt.state.connection_status,
+        ConnectionStatus::Error(_)
+    ));
+    assert!(matches!(rt.state.health_status, LoadState::Failed(_)));
+    assert!(wait_port_closed(fixture.port, Duration::from_secs(2)));
+
+    let replacement = FakeListener::start_on(fixture.port, ListenerMode::AnvilLikeHealthy);
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        replacement.hits(),
+        0,
+        "suspended runtime must not contact a replacement listener on the crashed port"
+    );
+    assert!(rt.state.runtime.request_health().is_err());
+    assert_eq!(replacement.hits(), 0);
+    assert!(matches!(
+        rt.state.connection_status,
+        ConnectionStatus::Error(_)
+    ));
+
+    assert!(rt.state.retry());
+    pump_until(
+        &mut rt,
+        Duration::from_secs(5),
+        "replacement listener failed closed on retry",
+        |rt| {
+            matches!(rt.state.connection_status, ConnectionStatus::Error(_))
+                && !rt.state.managed_ready
+        },
+    );
+    assert_eq!(
+        replacement.hits(),
+        1,
+        "retry may only perform its bounded port preflight health probe"
+    );
+    let request_lines = replacement.request_lines();
+    assert!(
+        request_lines.len() == 1 && request_lines[0].starts_with("GET /api/health "),
+        "replacement listener must receive no user requests: {request_lines:?}"
+    );
+    assert!(rt.state.runtime.is_network_suspended());
+    drop(replacement);
+    assert!(wait_port_closed(fixture.port, Duration::from_secs(2)));
+
+    assert!(rt.state.retry());
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "managed retried after replacement listener removed",
+        |rt| {
+            rt.state.managed_ready
+                && rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    assert_eq!(rt.state.managed_generation, 2);
+    assert_eq!(rt.state.runtime.server_url(), Some(fixture.origin.as_str()));
+    assert_eq!(rt.state.draft_key(), old_scope);
+    assert!(rt.state.runtime.generation() > old_generation);
+    assert!(!rt.state.runtime.is_network_suspended());
+    assert!(
+        load_drafts_file(&drafts_path)
+            .values()
+            .any(|value| value == "draft preserved across crash scope")
+    );
+
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    assert!(wait_port_closed(fixture.port, Duration::from_secs(2)));
+}
+
+#[test]
+fn app_managed_crash_allows_explicit_external_switch() {
+    let _guard = serial();
+    let fixture = TestFixture::new("crash switch external", None, &[]);
+    let mut external = ExternalFake::start("crash external target");
+    let external_origin = external.origin.clone();
+    let mut rt = app()
+        .with_state(managed_app_state(&fixture))
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "managed connected before explicit switch",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    let (status, _) = http(fixture.port, "GET", "/api/test/crash", None).expect("crash server");
+    assert_eq!(status, 200);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(5),
+        "managed crash before explicit switch",
+        |rt| {
+            matches!(rt.state.connection_status, ConnectionStatus::Error(_))
+                && !rt.state.managed_ready
+        },
+    );
+    assert!(rt.state.runtime.is_network_suspended());
+    assert!(rt.state.switch_server(&external_origin));
+    assert!(!rt.state.managed_active);
+    assert!(!rt.state.runtime.is_network_suspended());
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "explicit external switch connected after managed crash",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.runtime.server_url() == Some(external_origin.as_str())
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    assert!(external.is_running());
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    assert!(external.is_running());
+    external.stop();
+}
