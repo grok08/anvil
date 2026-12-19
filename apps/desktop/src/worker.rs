@@ -28,6 +28,7 @@ use anvil_client::{
 use rune::Waker;
 
 use crate::export::{ExportFileWriter, ExportWriteError, SystemExportFileWriter};
+use crate::server_process::ManagedServerPackage;
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:3001";
 pub const SERVER_ENV_VAR: &str = "ANVIL_SERVER_URL";
@@ -1794,6 +1795,20 @@ impl WakerHandle {
             .is_some()
     }
 
+    /// Copies the stored wake callback from another handle, used when a managed server client is
+    /// created after `AppSpec::setup` already installed Rune's waker.
+    pub(crate) fn copy_from(&self, other: &Self) {
+        if Arc::ptr_eq(&self.inner, &other.inner) {
+            return;
+        }
+        let wake = other
+            .inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        *self.inner.lock().unwrap_or_else(|err| err.into_inner()) = wake;
+    }
+
     pub fn wake(&self) {
         let wake = self
             .inner
@@ -2303,6 +2318,7 @@ pub struct RuntimeState {
     scheduled: Vec<ScheduledEntry>,
     next_schedule_id: u64,
     applied_messages: u64,
+    network_suspended: bool,
     opener: Arc<dyn ExternalOpener>,
     export_writer: Arc<dyn ExportFileWriter>,
 }
@@ -2341,6 +2357,7 @@ impl Default for RuntimeState {
             scheduled: Vec::new(),
             next_schedule_id: 0,
             applied_messages: 0,
+            network_suspended: false,
             opener: Arc::new(SystemOpener),
             export_writer: Arc::new(SystemExportFileWriter),
         }
@@ -2368,6 +2385,7 @@ impl Clone for RuntimeState {
             scheduled: self.scheduled.clone(),
             next_schedule_id: self.next_schedule_id,
             applied_messages: self.applied_messages,
+            network_suspended: self.network_suspended,
             opener: Arc::clone(&self.opener),
             export_writer: Arc::clone(&self.export_writer),
         }
@@ -2384,6 +2402,7 @@ impl PartialEq for RuntimeState {
             && self.scheduled == other.scheduled
             && self.next_schedule_id == other.next_schedule_id
             && self.applied_messages == other.applied_messages
+            && self.network_suspended == other.network_suspended
     }
 }
 
@@ -2496,6 +2515,15 @@ impl RuntimeState {
         self.transport.is_some()
     }
 
+    /// True while network dispatch is suspended between managed-server generations.
+    pub fn is_network_suspended(&self) -> bool {
+        self.network_suspended
+    }
+
+    pub(crate) fn waker_handle(&self) -> WakerHandle {
+        self.waker.clone()
+    }
+
     pub fn is_request_active(&self, request_id: RequestId) -> bool {
         self.active_requests.contains(&request_id)
     }
@@ -2517,6 +2545,7 @@ impl RuntimeState {
         self.worker_generation
             .store(self.generation, Ordering::SeqCst);
         self.server_url = Some(origin);
+        self.network_suspended = false;
         if replace_transport {
             self.transport = Some(Arc::new(HttpTransport::new(client)));
         }
@@ -2524,14 +2553,42 @@ impl RuntimeState {
         self.streams.cancel_all();
         if replace_transport && self.worker.is_some() {
             self.restart_worker();
+        } else if self.worker.is_none()
+            && self.waker.is_set()
+            && self.transport.is_some()
+            && self.inbox_tx.is_some()
+        {
+            // Managed startup (or reconnect after a suspended generation) connects after setup
+            // installed the waker; spawn the worker on that connection too so ready events can
+            // dispatch startup requests.
+            self.spawn_worker();
         }
         Ok(self.generation)
     }
 
-    fn restart_worker(&mut self) {
-        if let Some(mut previous) = self.worker.take() {
-            previous.disconnect();
+    /// Suspends all network dispatch at the worker boundary while retaining `server_url` as the
+    /// scope identity for the next reconnect. This retires the current generation and streams,
+    /// drops the old worker handle without joining it, and prevents queued commands or stale
+    /// replies from reaching a server or mutating state until `connect` installs a new generation.
+    pub fn suspend_network(&mut self) {
+        if self.network_suspended {
+            return;
         }
+        self.network_suspended = true;
+        if self.server_url.is_some() || self.worker.is_some() || !self.active_requests.is_empty() {
+            self.generation = self.generation.checked_add(1).unwrap_or(ConnectionGen::MAX);
+            self.worker_generation
+                .store(self.generation, Ordering::SeqCst);
+        }
+        self.active_requests.clear();
+        self.streams.cancel_all();
+        self.scheduled.clear();
+        if let Some(mut worker) = self.worker.take() {
+            worker.disconnect();
+        }
+    }
+
+    fn spawn_worker(&mut self) {
         let Some(transport) = self.transport.clone() else {
             return;
         };
@@ -2546,6 +2603,13 @@ impl RuntimeState {
             Some(Arc::clone(&self.worker_generation)),
             Arc::clone(&self.export_writer),
         ));
+    }
+
+    fn restart_worker(&mut self) {
+        if let Some(mut previous) = self.worker.take() {
+            previous.disconnect();
+        }
+        self.spawn_worker();
     }
 
     /// Stores the Rune waker and starts the worker only when a transport is configured.
@@ -2554,20 +2618,7 @@ impl RuntimeState {
         if self.worker.is_some() {
             return;
         }
-        let Some(transport) = self.transport.clone() else {
-            return;
-        };
-        let Some(inbox) = self.inbox_tx.clone() else {
-            return;
-        };
-        self.worker = Some(WorkerHandle::spawn_with_registry(
-            transport,
-            inbox,
-            self.waker.clone(),
-            self.streams.clone(),
-            Some(Arc::clone(&self.worker_generation)),
-            Arc::clone(&self.export_writer),
-        ));
+        self.spawn_worker();
     }
 
     /// Injects a backend message into the UI inbox, used by reply-queue tests.
@@ -3020,6 +3071,9 @@ impl RuntimeState {
         &mut self,
         build: impl FnOnce(ConnectionGen, RequestId) -> Command,
     ) -> Result<RequestId, RuntimeError> {
+        if self.network_suspended {
+            return Err(RuntimeError::WorkerUnavailable);
+        }
         let request_id = self.reserve_request()?;
         let command = build(self.generation, request_id);
         let is_stream = matches!(
@@ -3040,6 +3094,9 @@ impl RuntimeState {
     }
 
     pub fn try_send(&self, command: Command) -> Result<(), RuntimeError> {
+        if self.network_suspended {
+            return Err(RuntimeError::WorkerUnavailable);
+        }
         self.worker
             .as_ref()
             .ok_or(RuntimeError::WorkerUnavailable)?
@@ -3198,6 +3255,89 @@ pub struct StartupConfig {
     pub server_url: String,
     pub rune_args: Vec<String>,
     pub deterministic: bool,
+    /// Which precedence source selected the server target.
+    pub source: crate::server_process::ServerSource,
+    /// Discovered packaged backend when no explicit target was supplied.
+    pub managed: Option<ManagedServerPackage>,
+    /// Discovery failure for a present but incomplete packaged backend.
+    pub managed_error: Option<String>,
+}
+
+/// Resolves startup precedence: CLI `--server`, then `ANVIL_SERVER_URL`, then the saved
+/// preference, then the managed package when supplied, then the loopback development default.
+/// Explicit targets stay external and never select the managed package.
+pub fn resolve_startup_plan<I>(
+    args: I,
+    env_server: Option<&str>,
+    saved_preference: Option<&str>,
+    managed: Result<Option<ManagedServerPackage>, crate::server_process::ManagedServerError>,
+) -> Result<StartupConfig, StartupError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let parsed = parse_server_args(args)?;
+    let deterministic = parsed
+        .rune_args
+        .iter()
+        .any(|arg| arg == "--scene" || arg.starts_with("--scene="));
+    let (server_url, source, managed, managed_error) = if let Some(cli) = parsed.server.as_deref() {
+        (
+            validate_server_origin(cli)?,
+            crate::server_process::ServerSource::Cli,
+            None,
+            None,
+        )
+    } else if let Some(env) = env_server {
+        (
+            validate_server_origin(env)?,
+            crate::server_process::ServerSource::Environment,
+            None,
+            None,
+        )
+    } else if let Some(saved) = saved_preference {
+        (
+            validate_server_origin(saved)?,
+            crate::server_process::ServerSource::SavedPreference,
+            None,
+            None,
+        )
+    } else if deterministic {
+        (
+            validate_server_origin(DEFAULT_SERVER_URL)?,
+            crate::server_process::ServerSource::DevelopmentDefault,
+            None,
+            None,
+        )
+    } else {
+        match managed {
+            Ok(Some(package)) => (
+                validate_server_origin(DEFAULT_SERVER_URL)?,
+                crate::server_process::ServerSource::ManagedPackage,
+                Some(package),
+                None,
+            ),
+            Ok(None) => (
+                validate_server_origin(DEFAULT_SERVER_URL)?,
+                crate::server_process::ServerSource::DevelopmentDefault,
+                None,
+                None,
+            ),
+            Err(error) => (
+                validate_server_origin(DEFAULT_SERVER_URL)?,
+                crate::server_process::ServerSource::ManagedPackage,
+                None,
+                Some(error.to_string()),
+            ),
+        }
+    };
+    Ok(StartupConfig {
+        server_url,
+        rune_args: parsed.rune_args,
+        deterministic,
+        source,
+        managed,
+        managed_error,
+    })
 }
 
 pub fn resolve_startup<I>(
@@ -3208,15 +3348,5 @@ pub fn resolve_startup<I>(
 where
     I: IntoIterator<Item = String>,
 {
-    let parsed = parse_server_args(args)?;
-    let server_url = select_server_url(parsed.server.as_deref(), env_server, saved_preference)?;
-    let deterministic = parsed
-        .rune_args
-        .iter()
-        .any(|arg| arg == "--scene" || arg.starts_with("--scene="));
-    Ok(StartupConfig {
-        server_url,
-        rune_args: parsed.rune_args,
-        deterministic,
-    })
+    resolve_startup_plan(args, env_server, saved_preference, Ok(None))
 }
