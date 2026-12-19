@@ -1075,6 +1075,523 @@ fn supervisor_forces_only_owned_child_after_shutdown_timeout_and_drop_stops_chil
     );
 }
 
+#[test]
+fn app_managed_startup_waits_for_ready_without_blocking_or_sending_user_requests() {
+    let _guard = serial();
+    let mut fixture = TestFixture::new(
+        "app managed startup",
+        Some("slow_ready"),
+        &[("FAKE_SERVER_DELAY_MS", "900")],
+    );
+    fixture.config.startup_timeout = Duration::from_secs(5);
+    fixture.config.health_timeout = Duration::from_millis(500);
+    fixture.config.shutdown_timeout = Duration::from_secs(2);
+    let state = managed_app_state(&fixture);
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+
+    let first_frame = Instant::now();
+    rt.frame(0.0);
+    assert!(
+        first_frame.elapsed() < Duration::from_millis(550),
+        "initial frame must not block on the delayed server startup: {:?}",
+        first_frame.elapsed()
+    );
+    assert!(rt.state.managed_active);
+    assert!(!rt.state.managed_ready);
+    assert_eq!(rt.state.connection_status, ConnectionStatus::Connecting);
+    assert!(
+        rt.state.managed_server.is_configured(),
+        "managed client remains configured during startup"
+    );
+
+    let starting = Instant::now();
+    while starting.elapsed() < Duration::from_millis(220) {
+        let frame_start = Instant::now();
+        rt.frame(1.0 / 60.0);
+        assert!(
+            frame_start.elapsed() < Duration::from_millis(500),
+            "UI frames must stay responsive while the child starts"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !rt.state.managed_ready,
+        "child is still delayed and must not be treated as ready"
+    );
+    assert_eq!(rt.state.connection_status, ConnectionStatus::Connecting);
+    assert!(
+        rt.state.runtime.server_url().is_none(),
+        "runtime must not attach to the managed origin before readiness"
+    );
+    assert!(!rt.state.startup_started);
+    let during_startup = fixture.log();
+    assert!(during_startup.contains("spawn "), "{during_startup}");
+    assert!(
+        !during_startup.contains("/api/models")
+            && !during_startup.contains("/api/projects")
+            && !during_startup.contains("/api/threads"),
+        "no user-facing requests may be sent before readiness:\n{during_startup}"
+    );
+    assert!(
+        connection_label(&rt).starts_with("Connection: Connecting"),
+        "label={:?}",
+        connection_label(&rt)
+    );
+
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "managed server connected",
+        |rt| {
+            rt.state.managed_ready
+                && rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+        },
+    );
+    assert_eq!(rt.state.managed_generation, 1);
+    assert_eq!(rt.state.runtime.server_url(), Some(fixture.origin.as_str()));
+    assert_eq!(
+        rt.state.managed_origin.as_deref(),
+        Some(fixture.origin.as_str())
+    );
+    assert!(rt.state.startup_started);
+    assert_eq!(rt.state.runtime.generation(), 1);
+    assert!(matches!(
+        rt.state.managed_server.status(),
+        ManagedServerStatus::Ready {
+            generation: 1,
+            ownership: ServerOwnership::Spawned,
+            reused: false,
+            ..
+        }
+    ));
+    let log = fixture.log();
+    let ready_index = log_index(&log, "ready pid=").expect("fake server ready log");
+    let first_user_request = log_index(&log, "request GET /api/models")
+        .or_else(|| log_index(&log, "request GET /api/health"))
+        .expect("post-ready request");
+    assert!(
+        ready_index < first_user_request,
+        "user-facing requests must follow readiness marker:\n{log}"
+    );
+    let label = connection_label(&rt);
+    assert!(label.starts_with("Connection: Connected"), "{label}");
+    assert!(rt.state.runtime.next_deadline().is_none());
+    let requests_after_connect = count_log(&fixture.log(), "request ");
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        count_log(&fixture.log(), "request "),
+        requests_after_connect,
+        "idle app must not poll the managed server"
+    );
+
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    let log = fixture.log();
+    assert!(log.contains("shutdown"), "{log}");
+    assert!(log.contains("stopped"), "{log}");
+    assert!(wait_port_closed(fixture.port, Duration::from_secs(2)));
+}
+
+#[test]
+fn app_managed_failure_surfaces_error_without_requests_and_retry_recovers_with_generation_guard() {
+    let _guard = serial();
+    let fixture = TestFixture::new("app managed fail once", None, &[]);
+    let fail_once = fixture.dir.join("fail-once.marker");
+    let mut config = fixture.config.clone();
+    config.extra_env.push((
+        "FAKE_SERVER_FAIL_ONCE".to_owned(),
+        fail_once.to_string_lossy().to_string(),
+    ));
+    let mut state = AppState {
+        scene: SceneMode::Workspace,
+        ..AppState::default()
+    };
+    state.attach_managed_server_config(config);
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(8),
+        "managed startup failure surfaced",
+        |rt| matches!(rt.state.connection_status, ConnectionStatus::Error(_)),
+    );
+    assert_eq!(rt.state.managed_generation, 1);
+    assert!(!rt.state.managed_ready);
+    assert!(
+        rt.state.runtime.server_url().is_none(),
+        "failed startup must not attach runtime or dispatch requests"
+    );
+    assert!(!rt.state.startup_started);
+    assert!(matches!(rt.state.health_status, LoadState::Failed(_)));
+    assert!(connection_label(&rt).starts_with("Connection: Error"));
+    let log = fixture.log();
+    assert_eq!(count_log(&log, "spawn "), 1);
+    assert!(!log.contains("/api/models"), "{log}");
+    assert!(!log.contains("/api/threads"), "{log}");
+    assert_eq!(
+        rt.state.managed_server.status(),
+        ManagedServerStatus::Failed {
+            generation: 1,
+            message: rt
+                .state
+                .last_error
+                .as_ref()
+                .map(|error| error.message.clone())
+                .unwrap_or_default(),
+        }
+    );
+
+    assert!(rt.state.retry());
+    assert_eq!(rt.state.connection_status, ConnectionStatus::Connecting);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "retry connected after managed startup failure",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+        },
+    );
+    assert_eq!(rt.state.managed_generation, 2);
+    assert_eq!(rt.state.runtime.server_url(), Some(fixture.origin.as_str()));
+    assert_eq!(count_log(&fixture.log(), "spawn "), 2);
+    assert!(rt.state.managed_ready);
+
+    // Stale failure/exit/ready events from generation 1 must be rejected without mutating state.
+    assert!(
+        !rt.state
+            .apply_managed_server_event(ManagedServerEvent::Failed {
+                generation: 1,
+                error: ManagedServerError::new(
+                    ManagedServerErrorKind::Spawn,
+                    "stale generation failure",
+                ),
+            })
+    );
+    assert!(
+        !rt.state
+            .apply_managed_server_event(ManagedServerEvent::Exited {
+                generation: 1,
+                message: "stale generation exit".to_owned(),
+            })
+    );
+    assert!(
+        !rt.state
+            .apply_managed_server_event(ManagedServerEvent::Ready {
+                generation: 1,
+                origin: "http://127.0.0.1:4999".to_owned(),
+                pid: 1,
+                ownership: ServerOwnership::Spawned,
+                reused: false,
+            })
+    );
+    assert_eq!(rt.state.managed_generation, 2);
+    assert_eq!(rt.state.connection_status, ConnectionStatus::Connected);
+    assert_eq!(rt.state.runtime.server_url(), Some(fixture.origin.as_str()));
+    assert_eq!(
+        rt.state.managed_origin.as_deref(),
+        Some(fixture.origin.as_str())
+    );
+
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    assert!(wait_port_closed(fixture.port, Duration::from_secs(2)));
+}
+
+#[test]
+fn app_managed_crash_marks_error_and_explicit_retry_restarts_with_stale_generation_protection() {
+    let _guard = serial();
+    let fixture = TestFixture::new("app managed crash retry", None, &[]);
+    let data_root = fixture.dir.join("app data with spaces");
+    let drafts_path = data_root.join("drafts.v1");
+    let prefs_path = data_root.join("preferences.v1");
+    let mut state = managed_app_state(&fixture);
+    state.attach_draft_repository(Arc::new(FileDraftRepository::new(drafts_path.clone())));
+    state.attach_preferences_loaded(
+        Arc::new(FilePreferencesRepository::new(prefs_path.clone())),
+        Default::default(),
+        None,
+    );
+    state.set_draft_text("draft survives managed restart");
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "managed connected before crash",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+        },
+    );
+    // Flush the draft through the off-thread writer while still connected.
+    pump_until(
+        &mut rt,
+        Duration::from_secs(5),
+        "draft persisted before crash",
+        |_| {
+            load_drafts_file(&drafts_path)
+                .values()
+                .any(|value| value == "draft survives managed restart")
+        },
+    );
+    let (status, _) = http(
+        fixture.port,
+        "POST",
+        "/api/test/data",
+        Some("value-before-crash"),
+    )
+    .expect("seed data");
+    assert_eq!(status, 200);
+
+    let (status, _) = http(fixture.port, "GET", "/api/test/crash", None).expect("crash server");
+    assert_eq!(status, 200);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(5),
+        "crash surfaced as connection error",
+        |rt| {
+            matches!(rt.state.connection_status, ConnectionStatus::Error(_))
+                && !rt.state.managed_ready
+        },
+    );
+    assert_eq!(rt.state.managed_generation, 1);
+    assert!(rt.state.last_error.is_some());
+    assert!(connection_label(&rt).starts_with("Connection: Error"));
+    assert_eq!(count_log(&fixture.log(), "spawn "), 1);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        count_log(&fixture.log(), "spawn "),
+        1,
+        "crash must wait for explicit retry rather than spawning behind the UI's back"
+    );
+
+    assert!(rt.state.retry());
+    assert_eq!(rt.state.connection_status, ConnectionStatus::Connecting);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "managed reconnected after retry",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.managed_ready
+        },
+    );
+    assert_eq!(rt.state.managed_generation, 2);
+    assert_eq!(rt.state.runtime.server_url(), Some(fixture.origin.as_str()));
+    assert_eq!(count_log(&fixture.log(), "spawn "), 2);
+    let (status, body) = http(fixture.port, "GET", "/api/test/data", None).expect("read data");
+    assert_eq!(status, 200);
+    assert!(body.contains("value-before-crash"), "{body}");
+    assert!(
+        load_drafts_file(&drafts_path)
+            .values()
+            .any(|value| value == "draft survives managed restart"),
+        "drafts must survive managed server crash/restart"
+    );
+
+    assert!(
+        !rt.state
+            .apply_managed_server_event(ManagedServerEvent::Exited {
+                generation: 1,
+                message: "stale crash".to_owned(),
+            })
+    );
+    assert!(
+        !rt.state
+            .apply_managed_server_event(ManagedServerEvent::Failed {
+                generation: 1,
+                error: ManagedServerError::new(ManagedServerErrorKind::Internal, "stale"),
+            })
+    );
+    assert_eq!(rt.state.managed_generation, 2);
+    assert_eq!(rt.state.connection_status, ConnectionStatus::Connected);
+
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    let log = fixture.log();
+    assert!(log.contains("shutdown"), "{log}");
+    assert!(log.contains("stopped"), "{log}");
+    assert!(wait_port_closed(fixture.port, Duration::from_secs(2)));
+}
+
+#[test]
+fn app_explicit_external_server_is_attached_not_owned_and_survives_exit() {
+    let _guard = serial();
+    let mut external = ExternalFake::start("external attached");
+    let port = external.port;
+    let origin = external.origin.clone();
+    let mut state = AppState {
+        scene: SceneMode::Workspace,
+        managed_installation: ManagedServerInstallation::Installed(fake_package()),
+        ..AppState::default()
+    };
+    state
+        .runtime
+        .connect(&origin)
+        .expect("connect explicit external origin");
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "external server connected",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+        },
+    );
+    assert!(!rt.state.managed_active);
+    assert!(!rt.state.managed_server.is_configured());
+    assert_eq!(rt.state.runtime.server_url(), Some(origin.as_str()));
+    assert!(external.is_running());
+
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    drop(rt);
+    assert!(
+        external.is_running(),
+        "explicit external server must not be terminated on exit"
+    );
+    assert!(
+        matches!(http(port, "GET", "/api/health", None), Ok((200, body)) if body.contains("\"ok\":true")),
+        "external server must remain reachable after app exit"
+    );
+    let log = external.log();
+    assert!(!log.contains("shutdown"), "{log}");
+    assert_eq!(count_log(&log, "spawn "), 1);
+    external.stop();
+    assert!(wait_port_closed(port, Duration::from_secs(2)));
+}
+
+#[test]
+fn app_scene_isolation_and_unbundled_default_make_no_managed_spawn_or_changes() {
+    let _guard = serial();
+    let fixture = TestFixture::new("scene isolation", None, &[]);
+    let package = fake_package();
+    let scene_plan = resolve_startup_plan(
+        vec!["--scene".to_owned(), "empty".to_owned()],
+        None,
+        None,
+        Ok(Some(package)),
+    )
+    .expect("scene plan");
+    assert!(scene_plan.deterministic);
+    assert!(scene_plan.managed.is_none());
+    assert_eq!(scene_plan.source, ServerSource::DevelopmentDefault);
+
+    let mut scene_state = AppState::default();
+    scenes::empty(&mut scene_state);
+    assert!(!scene_state.managed_active);
+    assert!(!scene_state.managed_server.is_configured());
+    let mut rt = app()
+        .with_state(scene_state)
+        .headless_runtime(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!fixture.log_path.exists());
+    assert_eq!(
+        validate_server_origin(&fixture.origin).expect("valid loopback origin"),
+        fixture.origin
+    );
+}
+
+#[test]
+fn app_switch_to_external_then_reset_preference_returns_to_managed_package() {
+    let _guard = serial();
+    let fixture = TestFixture::new("app managed switch reset", None, &[]);
+    let mut external = ExternalFake::start("external switch target");
+    let external_origin = external.origin.clone();
+    let mut state = managed_app_state(&fixture);
+    state.managed_installation = ManagedServerInstallation::Installed(fake_package());
+    let mut rt = app()
+        .with_state(state)
+        .headless_runtime_with_on_ready(DEFAULT_WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "managed connected before switch",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+        },
+    );
+
+    assert!(rt.state.switch_server(&external_origin));
+    assert!(!rt.state.managed_active);
+    assert_eq!(
+        rt.state.preferences.server_url.as_deref(),
+        Some(external_origin.as_str())
+    );
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "external target connected after switch",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.catalog_status == LoadState::Ready
+                && rt.state.projects_status == LoadState::Ready
+                && rt.state.threads_status == LoadState::Ready
+                && rt.state.pending_requests.is_empty()
+        },
+    );
+    assert_eq!(
+        rt.state.runtime.server_url(),
+        Some(external_origin.as_str())
+    );
+    assert!(rt.state.managed_server.is_configured());
+    assert!(external.is_running());
+
+    assert!(rt.state.reset_server_preference());
+    assert!(rt.state.managed_active);
+    assert_eq!(rt.state.preferences.server_url, None);
+    assert_eq!(
+        rt.state.runtime.server_url(),
+        Some(external_origin.as_str()),
+        "reset must not reconnect until managed readiness is verified"
+    );
+    pump_until(
+        &mut rt,
+        Duration::from_secs(10),
+        "managed target reconnected after reset preference",
+        |rt| {
+            rt.state.connection_status == ConnectionStatus::Connected
+                && rt.state.health_status == LoadState::Ready
+                && rt.state.managed_ready
+        },
+    );
+    assert_eq!(rt.state.runtime.server_url(), Some(fixture.origin.as_str()));
+    assert_eq!(
+        count_log(&fixture.log(), "spawn "),
+        1,
+        "reset must reuse the live owned child"
+    );
+    assert!(external.is_running());
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    assert!(wait_port_closed(fixture.port, Duration::from_secs(2)));
+    assert!(external.is_running());
+    external.stop();
+}
+
 struct EnvGuard {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
