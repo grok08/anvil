@@ -1428,3 +1428,215 @@ fn release_artifacts_match_qualified_identity_checksums_and_manifest_opt_in() {
     );
     assert_no_synthetic_secret_in_tree(&stage, "qualified package stage");
 }
+
+#[test]
+#[ignore = "explicit opt-in release qualification; requires local packaging build; run cargo +1.99.1 test --manifest-path apps/desktop/Cargo.toml --locked -j 1 -p anvil-desktop --test release_check -- --include-ignored --test-threads=1"]
+fn installed_release_lifecycle_upgrade_rollback_uninstall_preserves_data_opt_in() {
+    let _guard = serial();
+    require_artifacts();
+    let root = test_root("installed lifecycle");
+    let paths = IsolatedPaths::create(&root);
+    let app_data = paths.app_data_dir();
+    fs::create_dir_all(app_data.join("server")).expect("create isolated app data server dir");
+    let user_file = app_data.join("server").join("user-keep.bin");
+    let user_bytes = b"\x00\x01release user data must survive\xff".to_vec();
+    fs::write(&user_file, &user_bytes).expect("write user data sentinel");
+    let preferences_file = app_data.join("preferences.v1");
+    fs::write(&preferences_file, "saved appearance and server preference").expect("write prefs");
+    let drafts_file = app_data.join("drafts.v1");
+    fs::write(&drafts_file, "saved drafts").expect("write drafts");
+    let data_hashes = [
+        (user_file.clone(), sha256_file(&user_file)),
+        (preferences_file.clone(), sha256_file(&preferences_file)),
+        (drafts_file.clone(), sha256_file(&drafts_file)),
+    ];
+
+    let copied_installer = copy_installer_to_fresh_dir(&paths, &root);
+    let install_dir = root.join("Installed Release With Spaces");
+    let log = root.join("install.log");
+    let installed = run_program(
+        &copied_installer,
+        &installer_args(&install_dir, &log, false),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        installed.success(),
+        "clean isolated install failed: {}",
+        installed.diagnostics()
+    );
+    assert_eq!(
+        sha256_file(&install_dir.join("anvil-desktop.exe")),
+        load_identity()["desktop_exe_sha256"],
+        "installed desktop binary must match qualified release binary"
+    );
+    assert!(install_dir.join(".anvil-install").is_file());
+    let stage_readme = fs::read_to_string(stage_dir().join("README.txt")).expect("stage README");
+    assert_eq!(
+        fs::read_to_string(install_dir.join("README.txt")).expect("installed README"),
+        stage_readme
+    );
+    for (path, hash) in &data_hashes {
+        assert_eq!(&sha256_file(path), hash, "data changed during install");
+    }
+
+    let readme_path = install_dir.join("README.txt");
+    let mut first_build_readme =
+        fs::read_to_string(&readme_path).expect("read README before marking build");
+    first_build_readme.push_str("\nFIRST_RELEASE_MARKER\n");
+    fs::write(&readme_path, &first_build_readme).expect("mark previous build README");
+    let upgrade_log = root.join("upgrade.log");
+    let upgraded = run_program(
+        &copied_installer,
+        &installer_args(&install_dir, &upgrade_log, false),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        upgraded.success(),
+        "isolated upgrade failed: {}",
+        upgraded.diagnostics()
+    );
+    assert_eq!(
+        fs::read_to_string(&readme_path).expect("upgraded README"),
+        stage_readme,
+        "upgrade must restore packaged files"
+    );
+    let backup_dir = PathBuf::from(format!("{}.anvil-backup", install_dir.display()));
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("README.txt")).expect("backup README"),
+        first_build_readme,
+        "upgrade must retain the previous working build in the backup"
+    );
+    for (path, hash) in &data_hashes {
+        assert_eq!(&sha256_file(path), hash, "data changed during upgrade");
+    }
+
+    let rollback_log = root.join("rollback.log");
+    let rolled_back = run_program(
+        &copied_installer,
+        &[
+            "/S".to_owned(),
+            "/Rollback".to_owned(),
+            format!("/InstallDir={}", install_dir.display()),
+            format!("/LogFile={}", rollback_log.display()),
+        ],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        rolled_back.success(),
+        "isolated rollback failed: {}",
+        rolled_back.diagnostics()
+    );
+    assert_eq!(
+        fs::read_to_string(&readme_path).expect("rolled-back README"),
+        first_build_readme,
+        "rollback must restore the previous build"
+    );
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("README.txt")).expect("rotated backup README"),
+        stage_readme,
+        "rollback must keep the replaced build as the new backup"
+    );
+    for (path, hash) in &data_hashes {
+        assert_eq!(&sha256_file(path), hash, "data changed during rollback");
+    }
+
+    let uninstall = run_program(
+        &install_dir.join("Uninstall.exe"),
+        &["/S".to_owned(), "/NoShellIntegration".to_owned()],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert_eq!(
+        uninstall.status.code(),
+        Some(0),
+        "uninstaller failed: {}",
+        uninstall.diagnostics()
+    );
+    for removed in [
+        install_dir.join("anvil-desktop.exe"),
+        install_dir.join("Uninstall.exe"),
+        install_dir.join("manifest.json"),
+        install_dir.join(".anvil-install"),
+        backup_dir.clone(),
+    ] {
+        wait_path_gone(
+            &format!("package file {}", removed.display()),
+            &removed,
+            Duration::from_secs(25),
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&readme_path).expect("preserved modified README"),
+        first_build_readme,
+        "uninstall must preserve a user-modified package file"
+    );
+    for (path, hash) in &data_hashes {
+        assert_eq!(
+            &sha256_file(path),
+            hash,
+            "uninstall must preserve user data"
+        );
+    }
+
+    // Isolated shell-integration install/uninstall: real .lnk shortcuts are created in isolated
+    // override folders, then removed by the owned uninstaller; no real shell folders are touched.
+    let shortcut_dir = root.join("Release Shortcut Install");
+    let shortcut_log = root.join("shortcut-install.log");
+    let shortcut_install = run_program(
+        &copied_installer,
+        &installer_args(&shortcut_dir, &shortcut_log, true),
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert!(
+        shortcut_install.success(),
+        "isolated shell-integration install failed: {}",
+        shortcut_install.diagnostics()
+    );
+    let start_menu = paths.programs.join("Anvil Desktop");
+    for shortcut in [
+        start_menu.join("Anvil Desktop.lnk"),
+        start_menu.join("Uninstall Anvil Desktop.lnk"),
+        paths.desktop.join("Anvil Desktop.lnk"),
+    ] {
+        assert!(
+            shortcut.is_file(),
+            "shortcut missing: {}",
+            shortcut.display()
+        );
+        assert!(fs::metadata(&shortcut).expect("shortcut metadata").len() > 0);
+    }
+    let shortcut_uninstall = run_program(
+        &shortcut_dir.join("Uninstall.exe"),
+        &["/S".to_owned()],
+        &paths.temp,
+        &paths.envs(&[]),
+    );
+    assert_eq!(
+        shortcut_uninstall.status.code(),
+        Some(0),
+        "shortcut uninstaller failed: {}",
+        shortcut_uninstall.diagnostics()
+    );
+    wait_path_gone(
+        "shortcut install dir",
+        &shortcut_dir,
+        Duration::from_secs(25),
+    );
+    wait_path_gone(
+        "owned Start Menu shortcuts",
+        &start_menu,
+        Duration::from_secs(10),
+    );
+    wait_path_gone(
+        "owned desktop shortcut",
+        &paths.desktop.join("Anvil Desktop.lnk"),
+        Duration::from_secs(10),
+    );
+    for (path, hash) in &data_hashes {
+        assert_eq!(&sha256_file(path), hash, "shortcut uninstall changed data");
+    }
+}
