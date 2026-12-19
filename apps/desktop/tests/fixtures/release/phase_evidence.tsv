@@ -1,0 +1,13 @@
+phase	status	tasks	primary_evidence	gaps
+00	approved	00.01-00.04	docs/desktop/PROGRESS.md#phase-00-approval; rendering_probe; theme_fonts; minimal_window	Rune GPU/rendering feasibility accepted; ICU missing CJK segmentation note and framework math fallback limits documented
+01	approved	01.01-01.06	docs/desktop/PROGRESS.md#phase-01-approval; anvil-client tests 66; validate-fixtures.ts	Bun runner stall in unrelated Pyodide/Docker test recorded; validator and isolated runs accepted
+02	approved	02.01-02.05	docs/desktop/PROGRESS.md#phase-02-approval; app_runtime; startup; sidebar; model_picker; timeline	Deterministic scenes and loopback fixtures only
+03	approved	03.01-03.07	docs/desktop/PROGRESS.md#phase-03-approval; chat_integration 12; composer/scheduler/turn_state/send_turn/steer_stop/approvals	Fixture-based provider; real accounts/providers not part of phase approval
+04	approved	04.01-04.05	docs/desktop/PROGRESS.md#phase-04-approval; markdown; citation_parser; sources; work_timeline; answer_actions	Math invalid fallback and Rune bidi/Unicode behavior documented
+05	approved	05.01-05.04	docs/desktop/PROGRESS.md#phase-05-approval; history_integration; branch_switch; fork; thread_management	Loopback/in-memory server fixture; no external accounts
+06	approved	06.01-06.05	docs/desktop/PROGRESS.md#phase-06-approval; projects; memory_mode; memory_inspector; profile_facts; memory_feedback	Memory extraction provider-backed behavior stays fixture/manual
+07	approved	07.01-07.04	docs/desktop/PROGRESS.md#phase-07-approval; attachment_transport; file_input; staging; attachment_send	Physical Explorer drag-and-drop remains manual; live picker opened/cancelled once
+08	approved	08.01-08.05	docs/desktop/PROGRESS.md#phase-08-approval; chart_data; artifact_cards; chart_views; artifact_export; html_handoff	Native Area/Pie absent in pinned Rune so labeled table fallbacks; HTML always inert source with export; OS save dialog manual
+09	approved	09.01-09.04	docs/desktop/PROGRESS.md#phase-09-approval; mcp_status; mcp_settings; copilot; quota; phase-09 review remediation	Fake local services used; no live accounts, paid calls or real credentials
+10	approved	10.01-10.04	docs/desktop/PROGRESS.md#phase-10-approval; comparison; adopt_result; shortcuts; preferences; external review remediation	Comparison/adoption and preferences verified headlessly; no 48-hour real daily-use soak
+11	pre_review_qualification	11.01-11.05	apps/desktop/reports/performance.md; accessibility.md; lifecycle.md; packaging.md; release.md	Pristine Windows VM/Sandbox absent; live screen-reader speech, real OS save dialog, interactive installer GUI, unsigned SmartScreen/signing and live-provider turns remain manual; phase decision deferred to independent review
